@@ -108,11 +108,12 @@ func (g *GoogleProvider) ListCalendars(ctx context.Context, tokens *OAuthTokens)
 	return calendars, nil
 }
 
-func (g *GoogleProvider) FindFreeSlots(ctx context.Context, tokens *OAuthTokens, calendarID string,
-	durationMinutes int, searchStart time.Time, searchEnd time.Time) ([]TimeSlot, error) {
+// BusyPeriods queries Google's free/busy API.
+func (g *GoogleProvider) BusyPeriods(ctx context.Context, tokens *OAuthTokens, calendarID string,
+	start time.Time, end time.Time) ([]TimeSlot, error) {
 	payload := map[string]any{
-		"timeMin": searchStart.Format(time.RFC3339),
-		"timeMax": searchEnd.Format(time.RFC3339),
+		"timeMin": start.UTC().Format(time.RFC3339),
+		"timeMax": end.UTC().Format(time.RFC3339),
 		"items":   []map[string]string{{"id": calendarID}},
 	}
 
@@ -128,14 +129,24 @@ func (g *GoogleProvider) FindFreeSlots(ctx context.Context, tokens *OAuthTokens,
 
 	var result struct {
 		Calendars map[string]struct {
-			Busy []busyPeriod `json:"busy"`
+			Busy   []TimeSlot `json:"busy"`
+			Errors []struct {
+				Reason string `json:"reason"`
+			} `json:"errors"`
 		} `json:"calendars"`
 	}
 	if decodeErr := json.Unmarshal(body, &result); decodeErr != nil {
 		return nil, fmt.Errorf("decode freebusy: %w", decodeErr)
 	}
 
-	return findFreeWindows(searchStart, searchEnd, result.Calendars[calendarID].Busy, durationMinutes), nil
+	cal, ok := result.Calendars[calendarID]
+	if !ok {
+		return nil, fmt.Errorf("freebusy returned no data for calendar %q", calendarID)
+	}
+	if len(cal.Errors) > 0 {
+		return nil, fmt.Errorf("freebusy error for calendar %q: %s", calendarID, cal.Errors[0].Reason)
+	}
+	return cal.Busy, nil
 }
 
 func (g *GoogleProvider) CreateEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,

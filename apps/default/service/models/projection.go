@@ -3,7 +3,7 @@ package models
 import (
 	"time"
 
-	"github.com/pitabwire/frame/v2/data"
+	"github.com/pitabwire/frame/v3/data"
 )
 
 // ProgressProjection holds the progress read model for a goal.
@@ -17,6 +17,7 @@ type ProgressProjection struct {
 	MilestonesDone int        `gorm:"column:milestones_done;not null;default:0"`
 	LastActivityAt *time.Time `gorm:"column:last_activity_at"`
 	LastEventID    string     `gorm:"column:last_event_id;not null;default:''"`
+	LastSeq        int64      `gorm:"column:last_seq;not null;default:0"`
 }
 
 // TableName returns the database table name.
@@ -36,6 +37,7 @@ type EffortProjection struct {
 	LastSessionAt    *time.Time   `gorm:"column:last_session_at"`
 	ActiveDaysBitmap data.JSONMap `gorm:"column:active_days_bitmap;type:jsonb;not null;default:'[]'"`
 	LastEventID      string       `gorm:"column:last_event_id;not null;default:''"`
+	LastSeq          int64        `gorm:"column:last_seq;not null;default:0"`
 }
 
 // TableName returns the database table name.

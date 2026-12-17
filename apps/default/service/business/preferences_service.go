@@ -3,12 +3,19 @@ package business
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
-// PreferencesService manages user preferences.
+const (
+	maxReviewSessionCount     = 50
+	defaultReviewSessionCount = 5
+	maxCalendarIDLength       = 255
+)
+
+// PreferencesService manages per-user scheduling and review settings.
 type PreferencesService struct {
 	prefsRepo repository.UserPreferencesRepository
 }
@@ -18,63 +25,93 @@ func NewPreferencesService(prefsRepo repository.UserPreferencesRepository) *Pref
 	return &PreferencesService{prefsRepo: prefsRepo}
 }
 
-// GetOrCreate returns user preferences, creating defaults if none exist.
+// GetOrCreate returns the user's preferences, creating defaults on first use.
 func (s *PreferencesService) GetOrCreate(ctx context.Context, userID string) (*models.UserPreferences, error) {
-	prefs, err := s.prefsRepo.GetByUserID(ctx, userID)
-	if err == nil {
-		return prefs, nil
-	}
-
-	prefs = &models.UserPreferences{
-		UserID: userID,
-	}
-	if createErr := s.prefsRepo.Create(ctx, prefs); createErr != nil {
-		return nil, fmt.Errorf("create default preferences: %w", createErr)
-	}
-
-	return prefs, nil
+	return getOrCreatePreferences(ctx, s.prefsRepo, userID)
 }
 
-// Update modifies user preferences.
+// PreferencesUpdate holds the fields a user may change; zero values are left unchanged.
+type PreferencesUpdate struct {
+	Timezone           string `json:"timezone"`
+	WorkingHoursStart  string `json:"working_hours_start"`
+	WorkingHoursEnd    string `json:"working_hours_end"`
+	WorkingDays        []int  `json:"working_days"`
+	CalendarID         string `json:"calendar_id"`
+	ReviewFrequency    string `json:"review_frequency"`
+	ReviewSessionCount int    `json:"review_session_count"`
+}
+
+// Update validates and applies a partial update.
 func (s *PreferencesService) Update(
 	ctx context.Context,
 	userID string,
-	updates *PreferencesUpdate,
+	u *PreferencesUpdate,
 ) (*models.UserPreferences, error) {
-	prefs, err := s.GetOrCreate(ctx, userID)
+	prefs, err := getOrCreatePreferences(ctx, s.prefsRepo, userID)
 	if err != nil {
 		return nil, err
 	}
 
 	var fields []string
+	set := func(field string, apply func()) {
+		apply()
+		fields = append(fields, field)
+	}
 
-	if updates.Timezone != "" {
-		prefs.Timezone = updates.Timezone
-		fields = append(fields, "timezone")
+	if u.Timezone != "" {
+		if _, tzErr := time.LoadLocation(u.Timezone); tzErr != nil || u.Timezone == "Local" {
+			return nil, invalidf("unknown timezone %q", u.Timezone)
+		}
+		set("timezone", func() { prefs.Timezone = u.Timezone })
 	}
-	if updates.WorkingHoursStart != "" {
-		prefs.WorkingHoursStart = updates.WorkingHoursStart
-		fields = append(fields, "working_hours_start")
+	if u.WorkingHoursStart != "" {
+		if _, _, clockErr := parseClock(u.WorkingHoursStart); clockErr != nil {
+			return nil, invalidf("working_hours_start must be HH:MM")
+		}
+		set("working_hours_start", func() { prefs.WorkingHoursStart = u.WorkingHoursStart })
 	}
-	if updates.WorkingHoursEnd != "" {
-		prefs.WorkingHoursEnd = updates.WorkingHoursEnd
-		fields = append(fields, "working_hours_end")
+	if u.WorkingHoursEnd != "" {
+		if _, _, clockErr := parseClock(u.WorkingHoursEnd); clockErr != nil {
+			return nil, invalidf("working_hours_end must be HH:MM")
+		}
+		set("working_hours_end", func() { prefs.WorkingHoursEnd = u.WorkingHoursEnd })
 	}
-	if updates.CalendarProvider != "" {
-		prefs.CalendarProvider = updates.CalendarProvider
-		fields = append(fields, "calendar_provider")
+	if u.WorkingDays != nil {
+		if len(u.WorkingDays) == 0 {
+			return nil, invalidf("working_days must not be empty")
+		}
+		for _, d := range u.WorkingDays {
+			if d < 0 || d > 7 {
+				return nil, invalidf("working_days entries must be 0-7")
+			}
+		}
+		set("working_days", func() { prefs.WorkingDays = u.WorkingDays })
 	}
-	if updates.CalendarID != "" {
-		prefs.CalendarID = updates.CalendarID
-		fields = append(fields, "calendar_id")
+	if u.CalendarID != "" {
+		if len(u.CalendarID) > maxCalendarIDLength {
+			return nil, invalidf("calendar_id is too long")
+		}
+		set("calendar_id", func() { prefs.CalendarID = u.CalendarID })
 	}
-	if updates.ReviewFrequency != "" {
-		prefs.ReviewFrequency = models.ReviewFrequency(updates.ReviewFrequency)
-		fields = append(fields, "review_frequency")
+	if u.ReviewFrequency != "" {
+		switch models.ReviewFrequency(u.ReviewFrequency) {
+		case models.ReviewFrequencyWeekly, models.ReviewFrequencyAfterNSessions, models.ReviewFrequencyManual:
+		default:
+			return nil, invalidf("review_frequency must be weekly, after_n_sessions or manual")
+		}
+		set("review_frequency", func() { prefs.ReviewFrequency = models.ReviewFrequency(u.ReviewFrequency) })
 	}
-	if updates.ReviewSessionCount > 0 {
-		prefs.ReviewSessionCount = updates.ReviewSessionCount
-		fields = append(fields, "review_session_count")
+	if u.ReviewSessionCount != 0 {
+		if u.ReviewSessionCount < 1 || u.ReviewSessionCount > maxReviewSessionCount {
+			return nil, invalidf("review_session_count must be between 1 and %d", maxReviewSessionCount)
+		}
+		set("review_session_count", func() { prefs.ReviewSessionCount = u.ReviewSessionCount })
+	}
+
+	startH, startM, _ := parseClock(prefs.WorkingHoursStart)
+	endH, endM, _ := parseClock(prefs.WorkingHoursEnd)
+	if endH*60+endM <= startH*60+startM {
+		return nil, invalidf("working_hours_end must be after working_hours_start")
 	}
 
 	if len(fields) > 0 {
@@ -82,17 +119,38 @@ func (s *PreferencesService) Update(
 			return nil, fmt.Errorf("update preferences: %w", updateErr)
 		}
 	}
-
 	return prefs, nil
 }
 
-// PreferencesUpdate holds optional preference changes.
-type PreferencesUpdate struct {
-	Timezone           string
-	WorkingHoursStart  string
-	WorkingHoursEnd    string
-	CalendarProvider   string
-	CalendarID         string
-	ReviewFrequency    string
-	ReviewSessionCount int
+// getOrCreatePreferences returns the user's preferences, creating defaults on
+// first use. A concurrent first use is resolved by the unique user_id index.
+func getOrCreatePreferences(
+	ctx context.Context,
+	prefsRepo repository.UserPreferencesRepository,
+	userID string,
+) (*models.UserPreferences, error) {
+	prefs, err := prefsRepo.GetByUserID(ctx, userID)
+	if err == nil {
+		return prefs, nil
+	}
+	if !repository.IsNotFound(err) {
+		return nil, fmt.Errorf("get preferences: %w", err)
+	}
+
+	prefs = &models.UserPreferences{
+		UserID:             userID,
+		Timezone:           "UTC",
+		WorkingHoursStart:  "09:00",
+		WorkingHoursEnd:    "17:00",
+		WorkingDays:        []int{1, 2, 3, 4, 5},
+		ReviewFrequency:    models.ReviewFrequencyWeekly,
+		ReviewSessionCount: defaultReviewSessionCount,
+	}
+	if createErr := prefsRepo.Create(ctx, prefs); createErr != nil {
+		if repository.IsUniqueViolation(createErr) {
+			return prefsRepo.GetByUserID(ctx, userID)
+		}
+		return nil, fmt.Errorf("create default preferences: %w", createErr)
+	}
+	return prefs, nil
 }

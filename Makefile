@@ -1,4 +1,4 @@
-.PHONY: tests format vet docker-setup docker-stop lint build baml-generate
+.PHONY: tests format vet docker-setup docker-stop lint build
 
 BINARY_NAME=overdo
 IMAGE_REGISTRY=ghcr.io/stawi-org
@@ -6,10 +6,10 @@ GIT_SHA=$(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 VERSION=$(shell git describe --tags --always 2>/dev/null || echo "dev")
 
 tests:
-	go test ./... -v -coverprofile=coverage.out
+	go test -race ./... -coverprofile=coverage.out
 
 format:
-	find . -name '*.go' -not -path './baml_client/*' -exec goimports -w {} +
+	find . -name '*.go' -exec goimports -w {} +
 	golangci-lint run --fix
 
 fmt:
@@ -23,9 +23,6 @@ lint:
 
 build: format vet tests
 	CGO_ENABLED=0 go build -trimpath -o bin/$(BINARY_NAME) ./apps/default/cmd/main.go
-
-baml-generate:
-	cd baml_src && baml-cli generate
 
 docker-setup:
 	docker compose up -d --remove-orphans --force-recreate

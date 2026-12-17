@@ -3,10 +3,11 @@ package repository
 import (
 	"context"
 	"fmt"
+	"time"
 
-	"github.com/pitabwire/frame/v2/datastore"
-	"github.com/pitabwire/frame/v2/datastore/pool"
-	"github.com/pitabwire/frame/v2/workerpool"
+	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/pitabwire/frame/v3/workerpool"
 
 	"stawi.org/overdo/apps/default/service/models"
 )
@@ -16,8 +17,8 @@ type CalendarEntryRepository interface {
 	Create(ctx context.Context, entry *models.CalendarEntry) error
 	GetByID(ctx context.Context, id string) (*models.CalendarEntry, error)
 	Update(ctx context.Context, entry *models.CalendarEntry, fields ...string) (int64, error)
-	GetByTaskEventID(ctx context.Context, taskEventID string) (*models.CalendarEntry, error)
-	ListUpcomingByUser(ctx context.Context, userID string, limit int) ([]*models.CalendarEntry, error)
+	GetByTaskEventID(ctx context.Context, userID, taskEventID string) (*models.CalendarEntry, error)
+	ListUpcomingByUser(ctx context.Context, userID string, now time.Time, limit int) ([]*models.CalendarEntry, error)
 }
 
 type calendarEntryRepository struct {
@@ -55,20 +56,22 @@ func (r *calendarEntryRepository) Update(
 
 func (r *calendarEntryRepository) GetByTaskEventID(
 	ctx context.Context,
-	taskEventID string,
+	userID, taskEventID string,
 ) (*models.CalendarEntry, error) {
-	return r.BaseRepository.GetLastestBy(ctx, map[string]any{"task_event_id": taskEventID})
+	return r.BaseRepository.GetLastestBy(ctx, map[string]any{columnUserID: userID, "task_event_id": taskEventID})
 }
 
 func (r *calendarEntryRepository) ListUpcomingByUser(
 	ctx context.Context,
 	userID string,
+	now time.Time,
 	limit int,
 ) ([]*models.CalendarEntry, error) {
 	db := r.Pool().DB(ctx, true)
 
 	var entries []*models.CalendarEntry
-	result := db.Where("user_id = ? AND status = ? AND deleted_at IS NULL", userID, models.CalendarStatusScheduled).
+	result := db.Where("user_id = ? AND status = ? AND ends_at > ? AND deleted_at IS NULL",
+		userID, models.CalendarStatusScheduled, now).
 		Order("starts_at ASC").
 		Limit(limit).
 		Find(&entries)

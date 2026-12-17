@@ -3,9 +3,9 @@ package repository
 import (
 	"context"
 
-	"github.com/pitabwire/frame/v2/datastore"
-	"github.com/pitabwire/frame/v2/datastore/pool"
-	"github.com/pitabwire/frame/v2/workerpool"
+	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/pitabwire/frame/v3/workerpool"
 
 	"stawi.org/overdo/apps/default/service/models"
 )
@@ -45,8 +45,8 @@ func (r *oauthTokenRepository) GetByUserAndProvider(
 	provider models.CalendarProvider,
 ) (*models.OAuthToken, error) {
 	return r.BaseRepository.GetLastestBy(ctx, map[string]any{
-		"user_id":  userID,
-		"provider": string(provider),
+		columnUserID: userID,
+		"provider":   string(provider),
 	})
 }
 

@@ -1,7 +1,7 @@
 -- Overdo initial schema
 -- Event-sourced goal coaching system
 
--- Goals table (convenience projection, derivable from events).
+-- Goals table (current goal metadata; history lives in events).
 CREATE TABLE IF NOT EXISTS goals (
     id           VARCHAR(50)  PRIMARY KEY,
     tenant_id    VARCHAR(50)  NOT NULL,
@@ -13,14 +13,16 @@ CREATE TABLE IF NOT EXISTS goals (
     status       VARCHAR(50)  NOT NULL DEFAULT 'active',
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by  VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by  VARCHAR(50)  NOT NULL DEFAULT '',
     deleted_at   TIMESTAMPTZ,
-    version      BIGINT       NOT NULL DEFAULT 1
+    version      BIGINT       NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_goals_tenant ON goals(tenant_id);
 CREATE INDEX IF NOT EXISTS idx_goals_user ON goals(user_id);
 CREATE INDEX IF NOT EXISTS idx_goals_status ON goals(status);
-CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_user_title ON goals(user_id, title) WHERE deleted_at IS NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_goals_user_open_title ON goals(user_id, title) WHERE deleted_at IS NULL AND status IN ('active', 'paused');
 
 -- Events table (append-only source of truth).
 CREATE TABLE IF NOT EXISTS events (
@@ -29,67 +31,21 @@ CREATE TABLE IF NOT EXISTS events (
     partition_id VARCHAR(50)  NOT NULL DEFAULT '',
     access_id    VARCHAR(50)  NOT NULL DEFAULT '',
     user_id      VARCHAR(50)  NOT NULL,
-    goal_id      VARCHAR(50),
+    goal_id      VARCHAR(50)  NOT NULL,
     type         VARCHAR(100) NOT NULL,
     payload      JSONB        NOT NULL DEFAULT '{}',
     seq          BIGINT       NOT NULL,
     created_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at  TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by  VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by  VARCHAR(50)  NOT NULL DEFAULT '',
     deleted_at   TIMESTAMPTZ,
-    version      BIGINT       NOT NULL DEFAULT 1
+    version      BIGINT       NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_tenant ON events(tenant_id);
-CREATE INDEX IF NOT EXISTS idx_events_user ON events(user_id);
-CREATE INDEX IF NOT EXISTS idx_events_goal ON events(goal_id);
-CREATE INDEX IF NOT EXISTS idx_events_type ON events(type);
-CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_user_type_created ON events(user_id, type, created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_goal_seq ON events(goal_id, seq);
-
--- Progress projection table.
-CREATE TABLE IF NOT EXISTS progress_projections (
-    id               VARCHAR(50) PRIMARY KEY,
-    tenant_id        VARCHAR(50) NOT NULL,
-    partition_id     VARCHAR(50) NOT NULL DEFAULT '',
-    access_id        VARCHAR(50) NOT NULL DEFAULT '',
-    goal_id          VARCHAR(50) NOT NULL UNIQUE,
-    completed_tasks  INTEGER     NOT NULL DEFAULT 0,
-    open_tasks       INTEGER     NOT NULL DEFAULT 0,
-    total_tasks      INTEGER     NOT NULL DEFAULT 0,
-    milestones_done  INTEGER     NOT NULL DEFAULT 0,
-    last_activity_at TIMESTAMPTZ,
-    last_event_id    VARCHAR(50) NOT NULL DEFAULT '',
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    modified_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at       TIMESTAMPTZ,
-    version          BIGINT      NOT NULL DEFAULT 1,
-    CONSTRAINT fk_progress_goal FOREIGN KEY (goal_id) REFERENCES goals(id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_progress_goal ON progress_projections(goal_id);
-
--- Effort projection table.
-CREATE TABLE IF NOT EXISTS effort_projections (
-    id                  VARCHAR(50) PRIMARY KEY,
-    tenant_id           VARCHAR(50) NOT NULL,
-    partition_id        VARCHAR(50) NOT NULL DEFAULT '',
-    access_id           VARCHAR(50) NOT NULL DEFAULT '',
-    goal_id             VARCHAR(50) NOT NULL UNIQUE,
-    total_time_spent    INTEGER     NOT NULL DEFAULT 0,
-    work_sessions       INTEGER     NOT NULL DEFAULT 0,
-    active_days         INTEGER     NOT NULL DEFAULT 0,
-    retry_count         INTEGER     NOT NULL DEFAULT 0,
-    last_session_at     TIMESTAMPTZ,
-    active_days_bitmap  JSONB       NOT NULL DEFAULT '[]',
-    last_event_id       VARCHAR(50) NOT NULL DEFAULT '',
-    created_at          TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    modified_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    deleted_at          TIMESTAMPTZ,
-    version             BIGINT      NOT NULL DEFAULT 1,
-    CONSTRAINT fk_effort_goal FOREIGN KEY (goal_id) REFERENCES goals(id)
-);
-
-CREATE INDEX IF NOT EXISTS idx_effort_goal ON effort_projections(goal_id);
 
 -- Calendar entries table (reference to external calendar events).
 CREATE TABLE IF NOT EXISTS calendar_entries (
@@ -108,14 +64,17 @@ CREATE TABLE IF NOT EXISTS calendar_entries (
     status            VARCHAR(50)  NOT NULL DEFAULT 'scheduled',
     created_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by       VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by       VARCHAR(50)  NOT NULL DEFAULT '',
     deleted_at        TIMESTAMPTZ,
-    version           BIGINT       NOT NULL DEFAULT 1,
+    version           BIGINT       NOT NULL DEFAULT 0,
     CONSTRAINT fk_cal_goal FOREIGN KEY (goal_id) REFERENCES goals(id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_cal_user ON calendar_entries(user_id);
 CREATE INDEX IF NOT EXISTS idx_cal_goal ON calendar_entries(goal_id);
 CREATE INDEX IF NOT EXISTS idx_cal_status ON calendar_entries(status);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cal_task_event ON calendar_entries(task_event_id) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_cal_starts ON calendar_entries(starts_at);
 
 -- OAuth tokens table (encrypted calendar provider tokens).
@@ -133,12 +92,13 @@ CREATE TABLE IF NOT EXISTS oauth_tokens (
     scopes        TEXT         NOT NULL DEFAULT '',
     created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by   VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by   VARCHAR(50)  NOT NULL DEFAULT '',
     deleted_at    TIMESTAMPTZ,
-    version       BIGINT       NOT NULL DEFAULT 1
+    version       BIGINT       NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_oauth_user_provider ON oauth_tokens(user_id, provider) WHERE deleted_at IS NULL;
-CREATE INDEX IF NOT EXISTS idx_oauth_user ON oauth_tokens(user_id);
 
 -- User preferences table.
 CREATE TABLE IF NOT EXISTS user_preferences (
@@ -157,8 +117,10 @@ CREATE TABLE IF NOT EXISTS user_preferences (
     review_session_count INTEGER      NOT NULL DEFAULT 5,
     created_at           TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by          VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by          VARCHAR(50)  NOT NULL DEFAULT '',
     deleted_at           TIMESTAMPTZ,
-    version              BIGINT       NOT NULL DEFAULT 1
+    version              BIGINT       NOT NULL DEFAULT 0
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_prefs_user ON user_preferences(user_id) WHERE deleted_at IS NULL;

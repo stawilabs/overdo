@@ -2,17 +2,20 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"net/http"
+	"strings"
 
-	"github.com/pitabwire/frame/v2"
-	"github.com/pitabwire/frame/v2/config"
-	"github.com/pitabwire/frame/v2/datastore"
+	"github.com/pitabwire/frame/v3"
+	"github.com/pitabwire/frame/v3/client"
+	"github.com/pitabwire/frame/v3/config"
+	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/security"
+	"github.com/pitabwire/frame/v3/security/interceptors/httptor"
+	"github.com/pitabwire/frame/v3/setup"
 	"github.com/pitabwire/util"
 
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/business"
-	appevents "stawi.org/overdo/apps/default/service/events"
 	"stawi.org/overdo/apps/default/service/handlers"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
@@ -20,7 +23,7 @@ import (
 	"stawi.org/overdo/pkg/llm"
 )
 
-const aesKeySize = 32
+const migrationsDir = "migrations/0001"
 
 func main() {
 	ctx := context.Background()
@@ -30,120 +33,123 @@ func main() {
 		util.Log(ctx).WithError(err).Fatal("failed to load configuration")
 	}
 
-	// Build HTTP handler mux.
-	mux := http.NewServeMux()
-
-	// Health check.
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		if _, writeErr := w.Write([]byte(`{"status":"ok"}`)); writeErr != nil {
-			util.Log(context.Background()).WithError(writeErr).Debug("healthz write failed")
-		}
-	})
-
-	// Create Frame service.
 	ctx, svc := frame.NewServiceWithContext(ctx,
 		frame.WithName("overdo"),
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
-		frame.WithCacheManager(),
-		frame.WithHTTPHandler(mux),
 	)
+	defer svc.Stop(ctx)
 
-	// Run migrations.
-	if migrateErr := repository.Migrate(ctx, svc.DatastoreManager(), "migrations/0001"); migrateErr != nil {
-		util.Log(ctx).WithError(migrateErr).Fatal("failed to run migrations")
+	// Setup process (argv "setup"/"migrate", DO_SETUP, DO_MIGRATION): migrate, then exit.
+	svc.Setup().RegisterFunc(setup.NameMigrate, func(ctx context.Context) error {
+		return repository.Migrate(ctx, svc.DatastoreManager(), migrationsDir)
+	})
+	if frame.ShouldRunSetup(&cfg) {
+		if setupErr := svc.RunSetupForProcess(ctx, &cfg); setupErr != nil {
+			util.Log(ctx).WithError(setupErr).Fatal("setup failed")
+		}
+		util.Log(ctx).Info("setup complete")
+		return
 	}
 
-	// Initialize repositories.
+	if validateErr := cfg.ValidateRuntime(); validateErr != nil {
+		util.Log(ctx).WithError(validateErr).Fatal("invalid configuration")
+	}
+
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 	repos := repository.NewRepositories(ctx, dbPool, svc.WorkManager())
 
-	// Initialize calendar providers.
-	httpClient := svc.HTTPClientManager().Client(ctx)
-	calProviders := buildCalendarProviders(&cfg, httpClient)
+	coach := llm.NewCoach(llm.Config{
+		APIKey:     cfg.LLMAPIKey,
+		BaseURL:    cfg.LLMBaseURL,
+		Model:      cfg.LLMModel,
+		FastModel:  cfg.FastModel(),
+		Timeout:    cfg.LLMRequestTimeout,
+		MaxRetries: cfg.LLMMaxRetries,
+		JSONMode:   cfg.LLMJSONMode,
+		HTTPClient: client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.LLMRequestTimeout)),
+	})
 
-	// Encryption key.
-	encKey, err := hex.DecodeString(cfg.TokenEncryptionKey)
-	if err != nil {
-		util.Log(ctx).Warn("invalid TOKEN_ENCRYPTION_KEY, calendar encryption disabled")
-		encKey = make([]byte, aesKeySize)
+	var calSvc *business.CalendarService
+	var scheduler business.WorkScheduler
+	if cfg.CalendarEnabled() {
+		calSvc = buildCalendarService(ctx, &cfg, repos)
+		scheduler = calSvc
 	}
 
-	// Initialize BAML coach.
-	coach := llm.NewBAMLCoach()
-
-	// Initialize business services.
-	goalSvc := business.NewGoalService(repos.Goal, repos.Event, svc.EventsManager())
-	coachSvc := business.NewCoachService(
-		repos.Event, repos.Goal,
-		repos.ProgressProjection, repos.EffortProjection,
-		coach, svc.EventsManager(),
-	)
-	reviewSvc := business.NewReviewService(
-		repos.Event, repos.Goal,
-		repos.ProgressProjection, repos.EffortProjection,
-		coach, svc.EventsManager(),
-	)
-	calSvc := business.NewCalendarService(
-		repos.CalendarEntry, repos.OAuthToken, repos.UserPreferences,
-		calProviders, encKey,
-	)
+	goalSvc := business.NewGoalService(repos.Goal, repos.Event)
+	coachSvc := business.NewCoachService(repos.Event, repos.Goal, coach, scheduler, cfg.LLMDailyCallsPerUser)
+	reviewSvc := business.NewReviewService(repos.Event, repos.Goal, coach, cfg.LLMDailyCallsPerUser)
 	prefsSvc := business.NewPreferencesService(repos.UserPreferences)
 
-	// Initialize event handlers.
-	projUpdater := appevents.NewProjectionUpdater(repos.ProgressProjection, repos.EffortProjection)
-	dispatcher := appevents.NewDispatcher(projUpdater)
+	mux := http.NewServeMux()
+	handlers.NewGoalHandler(goalSvc, coachSvc).RegisterRoutes(mux)
+	handlers.NewCoachHandler(coachSvc).RegisterRoutes(mux)
+	handlers.NewReviewHandler(reviewSvc).RegisterRoutes(mux)
+	handlers.NewPreferencesHandler(prefsSvc).RegisterRoutes(mux)
+	if calSvc != nil {
+		handlers.NewCalendarHandler(calSvc).RegisterRoutes(mux)
+	}
 
-	// Register event handlers with Frame.
+	authenticator := svc.SecurityManager().GetAuthenticator(ctx)
 	svc.Init(ctx,
-		frame.WithRegisterEvents(dispatcher),
+		frame.WithHTTPRequestTimeout(cfg.HTTPRequestTimeout),
+		frame.WithHTTPMiddleware(requireAuthentication(authenticator)),
+		frame.WithHTTPHandler(mux),
 	)
 
-	// Register HTTP handlers.
-	goalHandler := handlers.NewGoalHandler(goalSvc, coachSvc)
-	goalHandler.RegisterRoutes(mux)
-
-	coachHandler := handlers.NewCoachHandler(coachSvc)
-	coachHandler.RegisterRoutes(mux)
-
-	sessionHandler := handlers.NewSessionHandler(coachSvc)
-	sessionHandler.RegisterRoutes(mux)
-
-	reviewHandler := handlers.NewReviewHandler(reviewSvc)
-	reviewHandler.RegisterRoutes(mux)
-
-	calHandler := handlers.NewCalendarHandler(calSvc, prefsSvc)
-	calHandler.RegisterRoutes(mux)
-
-	prefsHandler := handlers.NewPreferencesHandler(prefsSvc)
-	prefsHandler.RegisterRoutes(mux)
-
-	util.Log(ctx).Info("overdo service starting")
-
-	// Run the service.
-	if runErr := svc.Run(ctx, cfg.HTTPPort()); runErr != nil {
+	util.Log(ctx).Info("overdo service starting",
+		"calendar_enabled", calSvc != nil, "llm_model", cfg.LLMModel)
+	if runErr := svc.Run(ctx, ""); runErr != nil {
 		util.Log(ctx).WithError(runErr).Fatal("service stopped with error")
 	}
 }
 
-func buildCalendarProviders(
-	cfg *appconfig.Config,
-	httpClient *http.Client,
-) map[models.CalendarProvider]calendar.Provider {
-	providers := make(map[models.CalendarProvider]calendar.Provider)
+// requireAuthentication verifies the bearer JWT on every application route
+// except the OAuth provider redirects, which carry a signed state instead.
+// Frame serves /healthz, /livez and /readyz outside this handler chain.
+func requireAuthentication(authenticator security.Authenticator) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		authed := httptor.AuthenticationMiddleware(next, authenticator)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, handlers.OAuthCallbackPrefix) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			authed.ServeHTTP(w, r)
+		})
+	}
+}
 
+func buildCalendarService(
+	ctx context.Context,
+	cfg *appconfig.Config,
+	repos *repository.Repositories,
+) *business.CalendarService {
+	encKey, err := cfg.EncryptionKey()
+	if err != nil {
+		util.Log(ctx).WithError(err).Fatal("invalid token encryption key")
+	}
+	stateSecret, err := cfg.StateSecret()
+	if err != nil {
+		util.Log(ctx).WithError(err).Fatal("invalid oauth state secret")
+	}
+
+	httpClient := client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.CalendarHTTPTimeout))
+	providers := make(map[models.CalendarProvider]calendar.Provider)
 	if cfg.GoogleClientID != "" {
 		providers[models.CalendarProviderGoogle] = calendar.NewGoogleProvider(
-			cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURI, httpClient,
-		)
+			cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURI, httpClient)
 	}
-
 	if cfg.MicrosoftClientID != "" {
 		providers[models.CalendarProviderMicrosoft] = calendar.NewMicrosoftProvider(
-			cfg.MicrosoftClientID, cfg.MicrosoftClientSecret, cfg.MicrosoftRedirectURI, httpClient,
-		)
+			cfg.MicrosoftClientID, cfg.MicrosoftClientSecret, cfg.MicrosoftRedirectURI, httpClient)
 	}
 
-	return providers
+	return business.NewCalendarService(
+		repos.CalendarEntry, repos.OAuthToken, repos.UserPreferences,
+		providers, encKey,
+		business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
+		cfg.SchedulerSearchWindowDays,
+	)
 }

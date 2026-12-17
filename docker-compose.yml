@@ -15,20 +15,5 @@ services:
       timeout: 5s
       retries: 5
 
-  nats:
-    image: nats:2-alpine
-    command: ["--jetstream", "--store_dir=/data"]
-    ports:
-      - "4222:4222"
-      - "8222:8222"
-    volumes:
-      - natsdata:/data
-
-  valkey:
-    image: valkey/valkey:8-alpine
-    ports:
-      - "6379:6379"
-
 volumes:
   pgdata:
-  natsdata:

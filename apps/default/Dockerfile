@@ -1,8 +1,9 @@
+# build-platforms: linux/amd64
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
 
 # ---------- Builder ----------
-FROM --platform=$BUILDPLATFORM golang:1.25 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.26 AS builder
 ARG TARGETOS
 ARG TARGETARCH
 
@@ -18,8 +19,6 @@ RUN go mod download
 
 COPY ./apps/default ./apps/default
 COPY ./pkg ./pkg
-COPY ./baml_client ./baml_client
-COPY ./baml_src ./baml_src
 
 # Build static binary for target platform
 RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
@@ -38,7 +37,7 @@ LABEL maintainer="Stawi <dev@stawi.org>"
 
 USER 65532:65532
 
-EXPOSE 80
+EXPOSE 8080
 
 ARG REPOSITORY
 ARG VERSION
@@ -54,6 +53,5 @@ WORKDIR /
 
 COPY --from=builder /app/binary /overdo
 COPY --from=builder /app/apps/default/migrations /migrations
-COPY --from=builder /app/baml_src /baml_src
 
 ENTRYPOINT ["/overdo"]

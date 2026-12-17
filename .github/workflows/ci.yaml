@@ -1,0 +1,16 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+jobs:
+  test:
+    permissions:
+      contents: read
+      packages: read
+    uses: antinvestor/common/.github/workflows/go-test.yml@main
+  lint:
+    permissions:
+      contents: read
+    uses: antinvestor/common/.github/workflows/golangci-lint.yml@main

@@ -3,9 +3,9 @@ package repository
 import (
 	"context"
 
-	"github.com/pitabwire/frame/v2/datastore"
-	"github.com/pitabwire/frame/v2/datastore/pool"
-	"github.com/pitabwire/frame/v2/workerpool"
+	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/pitabwire/frame/v3/workerpool"
 
 	"stawi.org/overdo/apps/default/service/models"
 )
@@ -39,7 +39,7 @@ func (r *userPreferencesRepository) Create(ctx context.Context, prefs *models.Us
 }
 
 func (r *userPreferencesRepository) GetByUserID(ctx context.Context, userID string) (*models.UserPreferences, error) {
-	return r.BaseRepository.GetLastestBy(ctx, map[string]any{"user_id": userID})
+	return r.BaseRepository.GetLastestBy(ctx, map[string]any{columnUserID: userID})
 }
 
 func (r *userPreferencesRepository) Update(

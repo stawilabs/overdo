@@ -3,7 +3,7 @@ package models
 import (
 	"encoding/json"
 
-	"github.com/pitabwire/frame/v2/data"
+	"github.com/pitabwire/frame/v3/data"
 )
 
 // Event type constants.
@@ -42,6 +42,8 @@ const (
 	EventReviewStarted             = "review.started"
 	EventReviewCompleted           = "review.completed"
 	EventReviewImprovementProposed = "review.improvement_proposed"
+
+	EventEncouragementGenerated = "coach.encouragement_generated"
 )
 
 // Event represents a domain event in the append-only event store.
@@ -70,7 +72,7 @@ type TaskProposedPayload struct {
 // TaskAcceptedPayload is the payload for task.accepted events.
 type TaskAcceptedPayload struct {
 	DurationMinutes int    `json:"duration_minutes"`
-	ScheduledAt     string `json:"scheduled_at,omitempty"`
+	TaskEventID     string `json:"task_event_id,omitempty"`
 }
 
 // SessionCompletedPayload is the payload for session.completed events.
@@ -84,6 +86,7 @@ type SessionCompletedPayload struct {
 type TaskCompletedPayload struct {
 	Notes         string `json:"notes,omitempty"`
 	ActualMinutes int    `json:"actual_minutes,omitempty"`
+	TaskEventID   string `json:"task_event_id,omitempty"`
 }
 
 // BlockedReportedPayload is the payload for blocked.reported events.
@@ -94,10 +97,11 @@ type BlockedReportedPayload struct {
 
 // CalendarCreatedPayload is the payload for calendar.event_created events.
 type CalendarCreatedPayload struct {
-	Provider   string `json:"provider"`
-	ExternalID string `json:"external_id"`
-	StartsAt   string `json:"starts_at"`
-	EndsAt     string `json:"ends_at"`
+	Provider    string `json:"provider"`
+	ExternalID  string `json:"external_id"`
+	TaskEventID string `json:"task_event_id,omitempty"`
+	StartsAt    string `json:"starts_at"`
+	EndsAt      string `json:"ends_at"`
 }
 
 // ReviewCompletedPayload is the payload for review.completed events.

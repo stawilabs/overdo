@@ -3,218 +3,131 @@ package business
 import (
 	"context"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
-	"github.com/pitabwire/frame/v2/events"
 	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
-// ReviewService handles the review loop.
+// ReviewService runs the review loop: answers → one process change → one next action.
 type ReviewService struct {
-	eventRepo    repository.EventRepository
-	goalRepo     repository.GoalRepository
-	progressRepo repository.ProgressProjectionRepository
-	effortRepo   repository.EffortProjectionRepository
-	coach        CoachProvider
-	eventsMgr    events.Manager
+	eventRepo  repository.EventRepository
+	goalRepo   repository.GoalRepository
+	coach      CoachProvider
+	dailyQuota int
 }
 
 // NewReviewService creates a review service.
 func NewReviewService(
 	eventRepo repository.EventRepository,
 	goalRepo repository.GoalRepository,
-	progressRepo repository.ProgressProjectionRepository,
-	effortRepo repository.EffortProjectionRepository,
 	coach CoachProvider,
-	eventsMgr events.Manager,
+	dailyQuota int,
 ) *ReviewService {
 	return &ReviewService{
-		eventRepo:    eventRepo,
-		goalRepo:     goalRepo,
-		progressRepo: progressRepo,
-		effortRepo:   effortRepo,
-		coach:        coach,
-		eventsMgr:    eventsMgr,
+		eventRepo:  eventRepo,
+		goalRepo:   goalRepo,
+		coach:      coach,
+		dailyQuota: dailyQuota,
 	}
 }
 
-// StartReview emits a review.started event.
+// StartReview records that the user opened a review.
 func (s *ReviewService) StartReview(ctx context.Context, userID, goalID string) error {
-	payload, _ := repository.MarshalPayload(map[string]string{})
-
-	seq, err := s.eventRepo.NextSeq(ctx, goalID)
-	if err != nil {
-		return fmt.Errorf("get next seq: %w", err)
+	if _, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID); err != nil {
+		return err
 	}
-
-	event := &models.Event{
-		UserID:  userID,
-		GoalID:  goalID,
-		Type:    models.EventReviewStarted,
-		Payload: payload,
-		Seq:     seq,
-	}
-
-	if appendErr := s.eventRepo.Append(ctx, event); appendErr != nil {
-		return fmt.Errorf("append review started: %w", appendErr)
-	}
-
-	return nil
+	_, err := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventReviewStarted,
+		map[string]string{})
+	return err
 }
 
-// SubmitReview processes the user's review answers through the LLM and creates improvement actions.
+// SubmitReview stores the answers, asks the coach for one improvement, and
+// records the improvement and its next action as the goal's open proposal.
 func (s *ReviewService) SubmitReview(
 	ctx context.Context,
 	userID, goalID string,
 	answers *ReviewAnswers,
 ) (*ReviewImprovement, error) {
-	log := util.Log(ctx)
-
-	if err := s.persistReviewAnswers(ctx, userID, goalID, answers); err != nil {
+	if err := validateReview(answers); err != nil {
 		return nil, err
 	}
 
-	improvement, err := s.requestReviewImprovement(ctx, goalID, answers)
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
 		return nil, err
 	}
-
-	if emitErr := s.emitImprovementEvents(ctx, userID, goalID, improvement); emitErr != nil {
-		return nil, emitErr
+	if activeErr := requireActive(goal); activeErr != nil {
+		return nil, activeErr
+	}
+	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+		return nil, quotaErr
 	}
 
-	log.Info("review completed", "goal_id", goalID, "improvement", improvement.ProcessChange)
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventReviewCompleted,
+		&models.ReviewCompletedPayload{
+			WhatWentWell: answers.WhatWentWell,
+			WhatWasHard:  answers.WhatWasHard,
+			WhatToChange: answers.WhatToChange,
+			Confidence:   answers.Confidence,
+		}); appendErr != nil {
+		return nil, appendErr
+	}
 
-	return improvement, nil
-}
-
-func (s *ReviewService) persistReviewAnswers(
-	ctx context.Context,
-	userID, goalID string,
-	answers *ReviewAnswers,
-) error {
-	reviewPayload, _ := repository.MarshalPayload(&models.ReviewCompletedPayload{
-		WhatWentWell: answers.WhatWentWell,
-		WhatWasHard:  answers.WhatWasHard,
-		WhatToChange: answers.WhatToChange,
-		Confidence:   answers.Confidence,
-	})
-
-	seq, err := s.eventRepo.NextSeq(ctx, goalID)
+	input, err := assembleCoachInput(ctx, s.eventRepo, goal, "")
 	if err != nil {
-		return fmt.Errorf("get next seq: %w", err)
-	}
-
-	reviewEvent := &models.Event{
-		UserID:  userID,
-		GoalID:  goalID,
-		Type:    models.EventReviewCompleted,
-		Payload: reviewPayload,
-		Seq:     seq,
-	}
-
-	if appendErr := s.eventRepo.Append(ctx, reviewEvent); appendErr != nil {
-		return fmt.Errorf("append review completed: %w", appendErr)
-	}
-	return nil
-}
-
-func (s *ReviewService) requestReviewImprovement(
-	ctx context.Context,
-	goalID string,
-	answers *ReviewAnswers,
-) (*ReviewImprovement, error) {
-	log := util.Log(ctx)
-
-	goal, err := s.goalRepo.GetByID(ctx, goalID)
-	if err != nil {
-		return nil, fmt.Errorf("get goal: %w", err)
-	}
-
-	progress, _ := s.progressRepo.GetByGoalID(ctx, goalID)
-	if progress == nil {
-		progress = &models.ProgressProjection{}
-	}
-
-	effort, _ := s.effortRepo.GetByGoalID(ctx, goalID)
-	if effort == nil {
-		effort = &models.EffortProjection{}
-	}
-
-	recentEvents, _ := s.eventRepo.ListByGoal(ctx, goalID, recentEventsLimit)
-	signals := computeSignals(progress, effort)
-
-	input := &CoachInput{
-		Goal:         goal,
-		Progress:     progress,
-		Effort:       effort,
-		Signals:      signals,
-		RecentEvents: recentEvents,
+		return nil, err
 	}
 
 	improvement, err := s.coach.ReviewAndImprove(ctx, input, answers)
 	if err != nil {
-		log.WithError(err).Error("LLM review failed", "goal_id", goalID)
-		return nil, fmt.Errorf("review and improve: %w", err)
+		util.Log(ctx).WithError(err).Error("LLM review failed", "goal_id", goalID)
+		return nil, fmt.Errorf("%w: review and improve: %w", ErrUnavailable, err)
 	}
+	improvement.EstimatedMinutes = clampEstimate(improvement.EstimatedMinutes)
+
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID,
+		models.EventReviewImprovementProposed, &models.ReviewImprovementPayload{
+			ProcessChange:    improvement.ProcessChange,
+			NextAction:       improvement.NextAction,
+			EstimatedMinutes: improvement.EstimatedMinutes,
+		}); appendErr != nil {
+		return nil, appendErr
+	}
+
+	task, err := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskProposed,
+		&models.TaskProposedPayload{
+			Description:      improvement.NextAction,
+			EstimatedMinutes: improvement.EstimatedMinutes,
+			Rationale:        "From review: " + improvement.ProcessChange,
+		})
+	if err != nil {
+		return nil, err
+	}
+	improvement.TaskEventID = task.GetID()
+
+	util.Log(ctx).Info("review completed", "goal_id", goalID)
 	return improvement, nil
 }
 
-func (s *ReviewService) emitImprovementEvents(
-	ctx context.Context,
-	userID, goalID string,
-	improvement *ReviewImprovement,
-) error {
-	improvPayload, _ := repository.MarshalPayload(&models.ReviewImprovementPayload{
-		ProcessChange:    improvement.ProcessChange,
-		NextAction:       improvement.NextAction,
-		EstimatedMinutes: improvement.EstimatedMinutes,
-	})
-
-	seq2, _ := s.eventRepo.NextSeq(ctx, goalID)
-	improvEvent := &models.Event{
-		UserID:  userID,
-		GoalID:  goalID,
-		Type:    models.EventReviewImprovementProposed,
-		Payload: improvPayload,
-		Seq:     seq2,
-	}
-	if appendErr := s.eventRepo.Append(ctx, improvEvent); appendErr != nil {
-		return fmt.Errorf("append improvement: %w", appendErr)
-	}
-
-	// The improvement becomes a task proposal, re-entering the normal loop.
-	taskPayload, _ := repository.MarshalPayload(&models.TaskProposedPayload{
-		Description:      improvement.NextAction,
-		EstimatedMinutes: improvement.EstimatedMinutes,
-		Rationale:        "From review: " + improvement.ProcessChange,
-	})
-
-	seq3, _ := s.eventRepo.NextSeq(ctx, goalID)
-	taskEvent := &models.Event{
-		UserID:  userID,
-		GoalID:  goalID,
-		Type:    models.EventTaskProposed,
-		Payload: taskPayload,
-		Seq:     seq3,
-	}
-	if appendErr := s.eventRepo.Append(ctx, taskEvent); appendErr != nil {
-		return fmt.Errorf("append review task: %w", appendErr)
-	}
-
-	if s.eventsMgr != nil {
-		emitPayload := &EventEmitPayload{
-			EventID: taskEvent.GetID(),
-			UserID:  userID,
-			GoalID:  goalID,
-			Type:    models.EventTaskProposed,
-			Payload: taskPayload,
-			Seq:     seq3,
+func validateReview(a *ReviewAnswers) error {
+	a.WhatWentWell = strings.TrimSpace(a.WhatWentWell)
+	a.WhatWasHard = strings.TrimSpace(a.WhatWasHard)
+	a.WhatToChange = strings.TrimSpace(a.WhatToChange)
+	for name, v := range map[string]string{
+		"what_went_well": a.WhatWentWell,
+		"what_was_hard":  a.WhatWasHard,
+		"what_to_change": a.WhatToChange,
+	} {
+		if utf8.RuneCountInString(v) > MaxMessageChars {
+			return invalidf("%s must be at most %d characters", name, MaxMessageChars)
 		}
-		_ = s.eventsMgr.Emit(ctx, models.EventTaskProposed, emitPayload)
 	}
-
+	if a.Confidence < 1 || a.Confidence > 5 {
+		return invalidf("confidence must be between 1 and 5")
+	}
 	return nil
 }

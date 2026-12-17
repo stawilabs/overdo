@@ -3,37 +3,64 @@ package business
 import (
 	"context"
 	"fmt"
+	"strings"
+	"unicode/utf8"
 
-	"github.com/pitabwire/frame/v2/events"
 	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
+// Goal field limits (title matches the VARCHAR(500) column).
+const (
+	MaxGoalTitleChars       = 500
+	MaxGoalDescriptionChars = 4000
+	MaxActiveGoalsPerUser   = 20
+)
+
+// allowedTransitions lists the statuses each status may move to.
+var allowedTransitions = map[models.GoalStatus][]models.GoalStatus{
+	models.GoalStatusActive:    {models.GoalStatusPaused, models.GoalStatusCompleted, models.GoalStatusAbandoned},
+	models.GoalStatusPaused:    {models.GoalStatusActive, models.GoalStatusCompleted, models.GoalStatusAbandoned},
+	models.GoalStatusCompleted: {},
+	models.GoalStatusAbandoned: {},
+}
+
 // GoalService handles goal lifecycle operations.
 type GoalService struct {
 	goalRepo  repository.GoalRepository
 	eventRepo repository.EventRepository
-	eventsMgr events.Manager
 }
 
 // NewGoalService creates a goal service.
 func NewGoalService(
 	goalRepo repository.GoalRepository,
 	eventRepo repository.EventRepository,
-	eventsMgr events.Manager,
 ) *GoalService {
-	return &GoalService{
-		goalRepo:  goalRepo,
-		eventRepo: eventRepo,
-		eventsMgr: eventsMgr,
-	}
+	return &GoalService{goalRepo: goalRepo, eventRepo: eventRepo}
 }
 
-// CreateGoal creates a new goal and emits a GoalCreated event.
+// CreateGoal creates a new goal and records GoalCreated.
 func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description string) (*models.Goal, error) {
-	log := util.Log(ctx)
+	title, description, err := validateGoalText(title, description, true)
+	if err != nil {
+		return nil, err
+	}
+
+	open, err := s.goalRepo.ListByUser(ctx, userID, "")
+	if err != nil {
+		return nil, fmt.Errorf("list goals: %w", err)
+	}
+	activeCount := 0
+	for _, g := range open {
+		if g.Status == models.GoalStatusActive || g.Status == models.GoalStatusPaused {
+			activeCount++
+		}
+	}
+	if activeCount >= MaxActiveGoalsPerUser {
+		return nil, fmt.Errorf("%w: at most %d open goals", ErrConflict, MaxActiveGoalsPerUser)
+	}
 
 	goal := &models.Goal{
 		UserID:      userID,
@@ -41,52 +68,47 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 		Description: description,
 		Status:      models.GoalStatusActive,
 	}
-
-	if err := s.goalRepo.Create(ctx, goal); err != nil {
-		log.WithError(err).Error("failed to create goal")
-		return nil, fmt.Errorf("create goal: %w", err)
+	if createErr := s.goalRepo.Create(ctx, goal); createErr != nil {
+		if repository.IsUniqueViolation(createErr) {
+			return nil, fmt.Errorf("%w: a goal with this title already exists", ErrConflict)
+		}
+		return nil, fmt.Errorf("create goal: %w", createErr)
 	}
 
-	payload, err := repository.MarshalPayload(map[string]string{
-		"title":       title,
-		"description": description,
-	})
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goal.GetID(), models.EventGoalCreated,
+		map[string]string{"title": title, "description": description}); appendErr != nil {
+		return nil, appendErr
+	}
+
+	util.Log(ctx).Info("goal created", "goal_id", goal.GetID())
+	return goal, nil
+}
+
+// GetGoal returns a goal the user owns.
+func (s *GoalService) GetGoal(ctx context.Context, userID, goalID string) (*models.Goal, error) {
+	return loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
+}
+
+// ListGoals returns the user's goals, optionally filtered by status.
+func (s *GoalService) ListGoals(ctx context.Context, userID, status string) ([]*models.Goal, error) {
+	switch models.GoalStatus(status) {
+	case "", models.GoalStatusActive, models.GoalStatusPaused, models.GoalStatusCompleted, models.GoalStatusAbandoned:
+	default:
+		return nil, invalidf("unknown status %q", status)
+	}
+	return s.goalRepo.ListByUser(ctx, userID, status)
+}
+
+// UpdateGoal updates goal title and/or description.
+func (s *GoalService) UpdateGoal(ctx context.Context, userID, goalID, title, description string) (*models.Goal, error) {
+	title, description, err := validateGoalText(title, description, false)
 	if err != nil {
 		return nil, err
 	}
 
-	if appendErr := appendGoalEvent(
-		ctx,
-		s.eventRepo,
-		s.eventsMgr,
-		userID,
-		goal.GetID(),
-		models.EventGoalCreated,
-		payload,
-	); appendErr != nil {
-		return nil, appendErr
-	}
-
-	log.Info("goal created", "goal_id", goal.GetID(), "user_id", userID)
-
-	return goal, nil
-}
-
-// GetGoal retrieves a goal by ID.
-func (s *GoalService) GetGoal(ctx context.Context, goalID string) (*models.Goal, error) {
-	return s.goalRepo.GetByID(ctx, goalID)
-}
-
-// ListGoals returns all goals for a user, optionally filtered by status.
-func (s *GoalService) ListGoals(ctx context.Context, userID string, status string) ([]*models.Goal, error) {
-	return s.goalRepo.ListByUser(ctx, userID, status)
-}
-
-// UpdateGoal updates goal details.
-func (s *GoalService) UpdateGoal(ctx context.Context, userID, goalID, title, description string) (*models.Goal, error) {
-	goal, err := s.goalRepo.GetByID(ctx, goalID)
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
-		return nil, fmt.Errorf("get goal: %w", err)
+		return nil, err
 	}
 
 	if title != "" {
@@ -97,41 +119,41 @@ func (s *GoalService) UpdateGoal(ctx context.Context, userID, goalID, title, des
 	}
 
 	if _, updateErr := s.goalRepo.Update(ctx, goal, "title", "description"); updateErr != nil {
+		if repository.IsUniqueViolation(updateErr) {
+			return nil, fmt.Errorf("%w: a goal with this title already exists", ErrConflict)
+		}
 		return nil, fmt.Errorf("update goal: %w", updateErr)
 	}
 
-	payload, _ := repository.MarshalPayload(map[string]string{
-		"title":       goal.Title,
-		"description": goal.Description,
-	})
-
-	if appendErr := appendGoalEvent(
-		ctx,
-		s.eventRepo,
-		s.eventsMgr,
-		userID,
-		goalID,
-		models.EventGoalUpdated,
-		payload,
-	); appendErr != nil {
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventGoalUpdated,
+		map[string]string{"title": goal.Title, "description": goal.Description}); appendErr != nil {
 		return nil, appendErr
 	}
 
 	return goal, nil
 }
 
-// TransitionGoal changes goal status and emits the corresponding event.
+// TransitionGoal changes goal status and records the corresponding event.
 func (s *GoalService) TransitionGoal(
 	ctx context.Context,
 	userID, goalID string,
 	newStatus models.GoalStatus,
 	reason string,
 ) (*models.Goal, error) {
-	log := util.Log(ctx)
+	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > MaxMessageChars {
+		return nil, invalidf("reason must be at most %d characters", MaxMessageChars)
+	}
 
-	goal, err := s.goalRepo.GetByID(ctx, goalID)
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
-		return nil, fmt.Errorf("get goal: %w", err)
+		return nil, err
+	}
+	if goal.Status == newStatus {
+		return goal, nil
+	}
+	if !transitionAllowed(goal.Status, newStatus) {
+		return nil, fmt.Errorf("%w: cannot move a %s goal to %s", ErrConflict, goal.Status, newStatus)
 	}
 
 	goal.Status = newStatus
@@ -139,18 +161,37 @@ func (s *GoalService) TransitionGoal(
 		return nil, fmt.Errorf("update goal status: %w", updateErr)
 	}
 
-	eventType := statusToEventType(newStatus)
-	payload, _ := repository.MarshalPayload(map[string]string{"reason": reason})
-
-	if appendErr := appendGoalEvent(
-		ctx, s.eventRepo, s.eventsMgr, userID, goalID, eventType, payload,
-	); appendErr != nil {
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID,
+		statusToEventType(newStatus), map[string]string{"reason": reason}); appendErr != nil {
 		return nil, appendErr
 	}
 
-	log.Info("goal transitioned", "goal_id", goalID, "new_status", string(newStatus))
-
+	util.Log(ctx).Info("goal transitioned", "goal_id", goalID, "new_status", string(newStatus))
 	return goal, nil
+}
+
+func validateGoalText(title, description string, titleRequired bool) (string, string, error) {
+	title = strings.TrimSpace(title)
+	description = strings.TrimSpace(description)
+	if titleRequired && title == "" {
+		return "", "", invalidf("title is required")
+	}
+	if utf8.RuneCountInString(title) > MaxGoalTitleChars {
+		return "", "", invalidf("title must be at most %d characters", MaxGoalTitleChars)
+	}
+	if utf8.RuneCountInString(description) > MaxGoalDescriptionChars {
+		return "", "", invalidf("description must be at most %d characters", MaxGoalDescriptionChars)
+	}
+	return title, description, nil
+}
+
+func transitionAllowed(from, to models.GoalStatus) bool {
+	for _, s := range allowedTransitions[from] {
+		if s == to {
+			return true
+		}
+	}
+	return false
 }
 
 func statusToEventType(status models.GoalStatus) string {
