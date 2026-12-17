@@ -243,8 +243,10 @@ func (s *Suite) TestDailyQuota() {
 
 		_, err = e.coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
 		require.NoError(t, err)
+		_, err = e.review.SubmitReview(ctx, "alice", goal.GetID(), &business.ReviewAnswers{Confidence: 3})
+		require.NoError(t, err, "a review is one call, not two")
 		_, err = e.coach.GetEncouragement(ctx, "alice", goal.GetID())
-		require.NoError(t, err)
+		require.ErrorIs(t, err, business.ErrRateLimited)
 		_, err = e.coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
 		require.ErrorIs(t, err, business.ErrRateLimited)
 		require.Equal(t, 2, e.llm.calls, "the quota is checked before calling the LLM")

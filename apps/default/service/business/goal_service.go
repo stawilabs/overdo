@@ -153,7 +153,7 @@ func (s *GoalService) TransitionGoal(
 		return goal, nil
 	}
 	if !transitionAllowed(goal.Status, newStatus) {
-		return nil, fmt.Errorf("%w: cannot move a %s goal to %s", ErrConflict, goal.Status, newStatus)
+		return nil, fmt.Errorf("%w: cannot move a goal from %s to %s", ErrConflict, goal.Status, newStatus)
 	}
 
 	goal.Status = newStatus

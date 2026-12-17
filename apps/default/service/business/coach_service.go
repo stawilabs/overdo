@@ -117,12 +117,12 @@ const (
 	quotaWindow         = 24 * time.Hour
 )
 
-// llmMeteredEvents are the events written once per LLM call; counting them
-// enforces the per-user daily quota without extra state.
+// llmMeteredEvents are the events written exactly once per successful LLM call
+// (a review's call ends in a task.proposed); counting them enforces the
+// per-user daily quota without extra state.
 var llmMeteredEvents = []string{
 	models.EventTaskProposed,
 	models.EventEncouragementGenerated,
-	models.EventReviewCompleted,
 }
 
 // CoachService coordinates between projections, events, and the LLM.
@@ -538,8 +538,10 @@ func computeSignals(
 
 	signals.Stuck = signals.EffortLevel == "high" && progress.CompletedTasks == 0
 
-	signals.Momentum = "fading"
+	// "new" until the first session; afterwards momentum fades with time since the last one.
+	signals.Momentum = "new"
 	if effort.LastSessionAt != nil {
+		signals.Momentum = "fading"
 		daysSince := now.Sub(*effort.LastSessionAt).Hours() / hoursPerDay
 		switch {
 		case daysSince <= float64(risingMomentumDays):

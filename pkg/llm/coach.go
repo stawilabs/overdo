@@ -200,7 +200,8 @@ Rules:
 2. The task must be concrete and actionable and start with a verb.
 3. The time estimate must be realistic: 15 to 120 minutes.
 4. If the user is stuck (high effort, low progress), suggest a smaller scope or a different approach.
-5. If momentum is fading, suggest a quick-win task to rebuild confidence.
+5. If momentum is fading, suggest a quick-win task to rebuild confidence. If it is new, the user has not logged any
+   work yet: suggest a small, easy first step.
 6. Base the suggestion on the actual data, not assumptions.
 
 ` + untrustedNote + `

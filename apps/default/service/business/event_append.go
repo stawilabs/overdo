@@ -3,13 +3,20 @@ package business
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
+	"time"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
-// maxSeqAttempts bounds retries when concurrent writers race for the same seq.
-const maxSeqAttempts = 5
+// maxSeqAttempts bounds retries when concurrent writers race for the same seq;
+// a jittered pause between attempts spreads the writers out. Running out of
+// attempts is ErrConflict (409), which the client may retry.
+const (
+	maxSeqAttempts = 12
+	seqRetryJitter = 5 * time.Millisecond
+)
 
 // appendGoalEvent stores an event with the next per-goal sequence number.
 //
@@ -44,8 +51,20 @@ func appendGoalEvent(
 		if appendErr == nil {
 			return event, nil
 		}
-		if !repository.IsUniqueViolation(appendErr) || attempt >= maxSeqAttempts {
+		if !repository.IsUniqueViolation(appendErr) {
 			return nil, fmt.Errorf("append %s event: %w", eventType, appendErr)
+		}
+		if attempt >= maxSeqAttempts {
+			return nil, fmt.Errorf("append %s event: %w", eventType, ErrConflict)
+		}
+
+		jitter := rand.Int64N(int64(seqRetryJitter) * int64(attempt)) //nolint:gosec // retry jitter, not security
+		pause := time.NewTimer(time.Duration(jitter))
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			return nil, ctx.Err()
+		case <-pause.C:
 		}
 	}
 }

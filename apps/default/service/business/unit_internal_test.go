@@ -1,6 +1,7 @@
 package business
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,18 @@ func TestComputeSignals(t *testing.T) {
 	require.Equal(t, "high", s.EffortLevel)
 	require.True(t, s.Stuck)
 	require.Equal(t, "fading", s.Momentum)
+
+	require.Equal(t, "new", computeSignals(&models.ProgressProjection{}, &models.EffortProjection{}, now).Momentum)
+}
+
+func TestAPIShapesHideTenancy(t *testing.T) {
+	g := models.Goal{Title: "Run", Status: models.GoalStatusActive}
+	g.ID, g.TenantID, g.AccessID = "g1", "tenant", "access"
+	out, err := json.Marshal(&g)
+	require.NoError(t, err)
+	require.Contains(t, string(out), `"id":"g1"`)
+	require.NotContains(t, string(out), "tenant")
+	require.NotContains(t, string(out), "access")
 }
 
 func TestOAuthState(t *testing.T) {
