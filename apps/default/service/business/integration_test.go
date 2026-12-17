@@ -253,8 +253,8 @@ func (s *Suite) TestDailyQuota() {
 	})
 }
 
-func (s *Suite) TestLLMFailureRecordsNothing() {
-	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+func (s *Suite) TestLLMFailureIsMetered() {
+	s.run(1, func(t *testing.T, ctx context.Context, e *env) {
 		goal, err := e.goals.CreateGoal(ctx, "alice", "Ship", "")
 		require.NoError(t, err)
 		e.llm.err = errors.New("upstream 503")
@@ -264,7 +264,12 @@ func (s *Suite) TestLLMFailureRecordsNothing() {
 
 		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
 		require.NoError(t, err)
-		require.Len(t, events, 1, "only goal.created")
+		require.Len(t, events, 2, "goal.created and the failure; no proposal")
+		require.Equal(t, models.EventLLMFailed, events[1].Type)
+
+		e.llm.err = nil
+		_, err = e.coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
+		require.ErrorIs(t, err, business.ErrRateLimited, "a failed call uses the quota")
 	})
 }
 

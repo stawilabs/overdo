@@ -44,6 +44,7 @@ const (
 	EventReviewImprovementProposed = "review.improvement_proposed"
 
 	EventEncouragementGenerated = "coach.encouragement_generated"
+	EventLLMFailed              = "coach.llm_failed"
 )
 
 // Event represents a domain event in the append-only event store.

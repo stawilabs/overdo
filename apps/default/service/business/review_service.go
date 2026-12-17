@@ -2,7 +2,6 @@ package business
 
 import (
 	"context"
-	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -84,8 +83,7 @@ func (s *ReviewService) SubmitReview(
 
 	improvement, err := s.coach.ReviewAndImprove(ctx, input, answers)
 	if err != nil {
-		util.Log(ctx).WithError(err).Error("LLM review failed", "goal_id", goalID)
-		return nil, fmt.Errorf("%w: review and improve: %w", ErrUnavailable, err)
+		return nil, llmFailed(ctx, s.eventRepo, userID, goalID, "review and improve", err)
 	}
 	improvement.EstimatedMinutes = clampEstimate(improvement.EstimatedMinutes)
 

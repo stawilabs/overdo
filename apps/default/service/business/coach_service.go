@@ -117,12 +117,14 @@ const (
 	quotaWindow         = 24 * time.Hour
 )
 
-// llmMeteredEvents are the events written exactly once per successful LLM call
-// (a review's call ends in a task.proposed); counting them enforces the
-// per-user daily quota without extra state.
+// llmMeteredEvents are the events written exactly once per LLM call: one per
+// success (a review's call ends in a task.proposed) and coach.llm_failed per
+// failure, so calls that fail still count. Counting them enforces the per-user
+// daily quota without extra state.
 var llmMeteredEvents = []string{
 	models.EventTaskProposed,
 	models.EventEncouragementGenerated,
+	models.EventLLMFailed,
 }
 
 // CoachService coordinates between projections, events, and the LLM.
@@ -180,8 +182,7 @@ func (s *CoachService) ProposeNextAction(
 
 	proposal, err := s.coach.ProposeNextAction(ctx, input)
 	if err != nil {
-		util.Log(ctx).WithError(err).Error("LLM propose failed", "goal_id", goalID)
-		return nil, fmt.Errorf("%w: propose next action: %w", ErrUnavailable, err)
+		return nil, llmFailed(ctx, s.eventRepo, userID, goalID, "propose next action", err)
 	}
 	proposal.EstimatedMinutes = clampEstimate(proposal.EstimatedMinutes)
 
@@ -412,7 +413,7 @@ func (s *CoachService) GetEncouragement(ctx context.Context, userID, goalID stri
 
 	encouragement, err := s.coach.GenerateEncouragement(ctx, input)
 	if err != nil {
-		return "", fmt.Errorf("%w: generate encouragement: %w", ErrUnavailable, err)
+		return "", llmFailed(ctx, s.eventRepo, userID, goalID, "generate encouragement", err)
 	}
 
 	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID,
@@ -484,6 +485,17 @@ func assembleCoachInput(
 }
 
 // checkQuota enforces the per-user rolling-24h LLM call limit.
+// llmFailed meters a failed LLM call against the user's quota and returns
+// ErrUnavailable. Metering is best effort: the caller gets the LLM error either way.
+func llmFailed(ctx context.Context, eventRepo repository.EventRepository, userID, goalID, op string, err error) error {
+	util.Log(ctx).WithError(err).Error("LLM call failed", "operation", op, "goal_id", goalID)
+	if _, appendErr := appendGoalEvent(ctx, eventRepo, userID, goalID, models.EventLLMFailed,
+		map[string]string{"operation": op}); appendErr != nil {
+		util.Log(ctx).WithError(appendErr).Warn("could not meter failed LLM call")
+	}
+	return fmt.Errorf("%w: %s: %w", ErrUnavailable, op, err)
+}
+
 func checkQuota(ctx context.Context, eventRepo repository.EventRepository, userID string, quota int) error {
 	if quota <= 0 {
 		return nil
