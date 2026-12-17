@@ -2,13 +2,14 @@ package calendar
 
 import (
 	"context"
+	"slices"
 	"time"
 )
 
 // TimeSlot represents an available time window.
 type TimeSlot struct {
-	Start time.Time
-	End   time.Time
+	Start time.Time `json:"start"`
+	End   time.Time `json:"end"`
 }
 
 // Event represents an event to create in an external calendar.
@@ -50,9 +51,9 @@ type Provider interface {
 	// ListCalendars returns the user's available calendars.
 	ListCalendars(ctx context.Context, tokens *OAuthTokens) ([]ExternalCalendar, error)
 
-	// FindFreeSlots finds available time slots in the user's calendar.
-	FindFreeSlots(ctx context.Context, tokens *OAuthTokens, calendarID string,
-		durationMinutes int, searchStart time.Time, searchEnd time.Time) ([]TimeSlot, error)
+	// BusyPeriods returns the busy intervals of the calendar within [start, end).
+	BusyPeriods(ctx context.Context, tokens *OAuthTokens, calendarID string,
+		start time.Time, end time.Time) ([]TimeSlot, error)
 
 	// CreateEvent creates a calendar event and returns the external event ID.
 	CreateEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
@@ -65,4 +66,32 @@ type Provider interface {
 	// DeleteEvent removes a calendar event.
 	DeleteEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		externalEventID string) error
+}
+
+// FirstFreeSlot returns the earliest slot of the given duration that lies
+// inside one of windows and overlaps none of busy. windows must be sorted and
+// non-overlapping; busy may be in any order.
+func FirstFreeSlot(windows, busy []TimeSlot, duration time.Duration) (TimeSlot, bool) {
+	sorted := slices.Clone(busy)
+	slices.SortFunc(sorted, func(a, b TimeSlot) int { return a.Start.Compare(b.Start) })
+
+	for _, w := range windows {
+		cursor := w.Start
+		for _, b := range sorted {
+			if !b.End.After(cursor) {
+				continue
+			}
+			if !b.Start.Before(w.End) {
+				break
+			}
+			if b.Start.Sub(cursor) >= duration {
+				return TimeSlot{Start: cursor, End: cursor.Add(duration)}, true
+			}
+			cursor = b.End
+		}
+		if w.End.Sub(cursor) >= duration {
+			return TimeSlot{Start: cursor, End: cursor.Add(duration)}, true
+		}
+	}
+	return TimeSlot{}, false
 }

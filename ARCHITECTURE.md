@@ -2,8 +2,20 @@
 
 > A goal coach that automatically schedules work on your calendar and recognizes real effort.
 
-**Status**: Proposed
-**Date**: 2026-02-20
+**Status**: Proposed design (2026-02-20). The launched service differs; see below.
+
+> **As built for launch** (where this document disagrees, the code wins):
+> - **No NATS, Valkey or projection tables.** Events are appended to Postgres with a per-goal `seq` (unique
+>   `(goal_id, seq)`, optimistic retry). Progress and effort are folded from the goal's event log on read
+>   (`business/projection.go`).
+> - **LLM**: any OpenAI-compatible Chat Completions API through the official `openai-go` SDK (`pkg/llm`), configured
+>   by `LLM_BASE_URL`, `LLM_MODEL` and `LLM_API_KEY`. BAML was removed (it needs CGO). In the cluster it calls the
+>   AI gateway's `stawi-chat` model.
+> - **Auth**: every `/api/v1` route needs a verified JWT (Frame); the subject is the user. Goals are owner-checked
+>   on every call. Calls that reach the LLM are capped per user per day (`LLM_DAILY_CALLS_PER_USER`).
+> - **Calendar**: optional. Accepting a task books a slot inside the user's working hours and days; a calendar
+>   failure is recorded and never fails the accept. OAuth state is HMAC-signed and expires.
+> - **Deployment**: `stawi-org/deployment.manifests`, `domains/platform/overdo` (the migration Job runs `setup`).
 
 ---
 

@@ -14,21 +14,27 @@ import (
 )
 
 const (
-	slotSearchDaysAhead = 7
-	defaultWorkHour     = 9
-	timeStrHourLen      = 2
-	timeStrMinuteEnd    = 5
-	decimalBase         = 10
-	tokenRefreshBuffer  = 5 * time.Minute
+	tokenRefreshBuffer = 5 * time.Minute
+	slotAlignment      = 15 * time.Minute
+	// schedulingLeadTime keeps a new block from starting the moment it is accepted.
+	schedulingLeadTime = 15 * time.Minute
+	maxEventTitleRunes = 200
+	daysPerWeek        = 7
 )
 
-// CalendarService manages calendar integration.
+// ErrCalendarNotConnected means the user has no usable calendar connection.
+var ErrCalendarNotConnected = errors.New("calendar not connected")
+
+// CalendarService connects calendars and places accepted tasks on them.
 type CalendarService struct {
 	calEntryRepo  repository.CalendarEntryRepository
 	oauthRepo     repository.OAuthTokenRepository
 	prefsRepo     repository.UserPreferencesRepository
 	providers     map[models.CalendarProvider]calendar.Provider
 	encryptionKey []byte
+	stateSigner   *OAuthStateSigner
+	searchDays    int
+	now           func() time.Time
 }
 
 // NewCalendarService creates a calendar service.
@@ -38,6 +44,8 @@ func NewCalendarService(
 	prefsRepo repository.UserPreferencesRepository,
 	providers map[models.CalendarProvider]calendar.Provider,
 	encryptionKey []byte,
+	stateSigner *OAuthStateSigner,
+	searchDays int,
 ) *CalendarService {
 	return &CalendarService{
 		calEntryRepo:  calEntryRepo,
@@ -45,134 +53,169 @@ func NewCalendarService(
 		prefsRepo:     prefsRepo,
 		providers:     providers,
 		encryptionKey: encryptionKey,
+		stateSigner:   stateSigner,
+		searchDays:    searchDays,
+		now:           time.Now,
 	}
 }
 
-// GetAuthURL returns the OAuth authorization URL for the given provider.
-func (s *CalendarService) GetAuthURL(provider models.CalendarProvider, state string) (string, error) {
+// Enabled reports whether any calendar provider is configured.
+func (s *CalendarService) Enabled() bool {
+	return len(s.providers) > 0
+}
+
+// GetAuthURL starts the OAuth flow for userID.
+func (s *CalendarService) GetAuthURL(userID string, provider models.CalendarProvider) (string, error) {
 	p, ok := s.providers[provider]
 	if !ok {
-		return "", fmt.Errorf("unsupported calendar provider: %s", provider)
+		return "", invalidf("calendar provider %q is not available", provider)
+	}
+	state, err := s.stateSigner.Sign(userID, string(provider))
+	if err != nil {
+		return "", err
 	}
 	return p.GetAuthURL(state), nil
 }
 
-// HandleOAuthCallback exchanges the authorization code for tokens and stores them.
+// HandleOAuthCallback verifies state, exchanges the code and stores the
+// encrypted tokens for the user who started the flow.
 func (s *CalendarService) HandleOAuthCallback(
 	ctx context.Context,
-	userID string,
 	provider models.CalendarProvider,
-	code string,
+	state, code string,
 ) error {
-	log := util.Log(ctx)
-
 	p, ok := s.providers[provider]
 	if !ok {
-		return fmt.Errorf("unsupported calendar provider: %s", provider)
+		return invalidf("calendar provider %q is not available", provider)
+	}
+	userID, err := s.stateSigner.Verify(state, string(provider))
+	if err != nil {
+		return err
 	}
 
 	tokens, err := p.ExchangeCode(ctx, code)
 	if err != nil {
-		return fmt.Errorf("exchange code: %w", err)
+		return fmt.Errorf("%w: exchange code: %w", ErrUnavailable, err)
+	}
+	if tokens.RefreshToken == "" {
+		// Without a refresh token the connection dies within the hour.
+		return fmt.Errorf("%w: provider returned no refresh token", ErrUnavailable)
 	}
 
-	// Encrypt tokens before storage.
-	encAccess, err := util.EncryptValue(s.encryptionKey, []byte(tokens.AccessToken))
+	encAccess, encRefresh, err := s.encryptTokens(tokens)
 	if err != nil {
-		return fmt.Errorf("encrypt access token: %w", err)
-	}
-	encRefresh, err := util.EncryptValue(s.encryptionKey, []byte(tokens.RefreshToken))
-	if err != nil {
-		return fmt.Errorf("encrypt refresh token: %w", err)
+		return err
 	}
 
-	// Upsert token.
 	existing, err := s.oauthRepo.GetByUserAndProvider(ctx, userID, provider)
-	if err == nil && existing != nil {
-		existing.AccessToken = string(encAccess)
-		existing.RefreshToken = string(encRefresh)
+	switch {
+	case err == nil:
+		existing.AccessToken = encAccess
+		existing.RefreshToken = encRefresh
 		existing.TokenType = tokens.TokenType
 		existing.ExpiresAt = tokens.ExpiresAt
-		if _, updateErr := s.oauthRepo.Update(ctx, existing); updateErr != nil {
+		if _, updateErr := s.oauthRepo.Update(ctx, existing,
+			"access_token", "refresh_token", "token_type", "expires_at"); updateErr != nil {
 			return fmt.Errorf("update oauth token: %w", updateErr)
 		}
-	} else {
-		oauthToken := &models.OAuthToken{
+	case repository.IsNotFound(err):
+		if createErr := s.oauthRepo.Create(ctx, &models.OAuthToken{
 			UserID:       userID,
 			Provider:     provider,
-			AccessToken:  string(encAccess),
-			RefreshToken: string(encRefresh),
+			AccessToken:  encAccess,
+			RefreshToken: encRefresh,
 			TokenType:    tokens.TokenType,
 			ExpiresAt:    tokens.ExpiresAt,
-		}
-		if createErr := s.oauthRepo.Create(ctx, oauthToken); createErr != nil {
+		}); createErr != nil {
 			return fmt.Errorf("create oauth token: %w", createErr)
 		}
+	default:
+		return fmt.Errorf("get oauth token: %w", err)
 	}
 
-	log.Info("calendar connected", "user_id", userID, "provider", string(provider))
+	prefs, err := getOrCreatePreferences(ctx, s.prefsRepo, userID)
+	if err != nil {
+		return err
+	}
+	prefs.CalendarProvider = string(provider)
+	if _, updateErr := s.prefsRepo.Update(ctx, prefs, "calendar_provider"); updateErr != nil {
+		return fmt.Errorf("set calendar provider: %w", updateErr)
+	}
 
+	util.Log(ctx).Info("calendar connected", "provider", string(provider))
 	return nil
 }
 
-// ScheduleWorkSession finds a free slot and creates a calendar event.
-func (s *CalendarService) ScheduleWorkSession(ctx context.Context, userID, goalID, goalTitle, taskEventID string,
-	durationMinutes int) (*models.CalendarEntry, error) {
-	log := util.Log(ctx)
+// ScheduleWorkSession books the first free slot inside the user's working
+// hours. It returns ErrCalendarNotConnected when the user has no calendar
+// connected, and the existing entry when the task was already scheduled.
+func (s *CalendarService) ScheduleWorkSession(
+	ctx context.Context,
+	userID, goalID, goalTitle, taskEventID, taskTitle string,
+	durationMinutes int,
+) (*models.CalendarEntry, error) {
+	if existing, err := s.calEntryRepo.GetByTaskEventID(ctx, userID, taskEventID); err == nil {
+		if existing.Status == models.CalendarStatusScheduled {
+			return existing, nil
+		}
+	} else if !repository.IsNotFound(err) {
+		return nil, fmt.Errorf("get calendar entry: %w", err)
+	}
 
 	prefs, err := s.prefsRepo.GetByUserID(ctx, userID)
 	if err != nil {
+		if repository.IsNotFound(err) {
+			return nil, ErrCalendarNotConnected
+		}
 		return nil, fmt.Errorf("get preferences: %w", err)
 	}
-
 	provider := models.CalendarProvider(prefs.CalendarProvider)
-	if provider == "" {
-		return nil, fmt.Errorf("no calendar provider configured for user %s", userID)
-	}
-
 	calProvider, ok := s.providers[provider]
 	if !ok {
-		return nil, fmt.Errorf("unsupported calendar provider: %s", provider)
+		return nil, ErrCalendarNotConnected
 	}
 
 	tokens, err := s.getDecryptedTokens(ctx, userID, provider, calProvider)
 	if err != nil {
+		if repository.IsNotFound(err) {
+			return nil, ErrCalendarNotConnected
+		}
 		return nil, err
 	}
 
-	// Find free slot starting tomorrow.
-	loc, err := time.LoadLocation(prefs.Timezone)
+	windows, err := WorkingWindows(prefs, s.now(), s.searchDays)
 	if err != nil {
-		loc = time.UTC
+		return nil, err
 	}
-
-	now := time.Now().In(loc)
-	searchStart := time.Date(now.Year(), now.Month(), now.Day()+1,
-		parseHour(prefs.WorkingHoursStart), parseMinute(prefs.WorkingHoursStart), 0, 0, loc)
-	searchEnd := searchStart.AddDate(0, 0, slotSearchDaysAhead)
+	if len(windows) == 0 {
+		return nil, errors.New("no working hours configured")
+	}
 
 	calendarID := prefs.CalendarID
 	if calendarID == "" {
 		calendarID = "primary"
 	}
 
-	slots, err := calProvider.FindFreeSlots(ctx, tokens, calendarID, durationMinutes, searchStart, searchEnd)
+	busy, err := calProvider.BusyPeriods(ctx, tokens, calendarID, windows[0].Start, windows[len(windows)-1].End)
 	if err != nil {
-		return nil, fmt.Errorf("find free slots: %w", err)
+		return nil, fmt.Errorf("read busy periods: %w", err)
 	}
 
-	if len(slots) == 0 {
-		return nil, errors.New("no available slots found in the next 7 days")
+	duration := time.Duration(durationMinutes) * time.Minute
+	slot, found := calendar.FirstFreeSlot(windows, busy, duration)
+	if !found {
+		return nil, fmt.Errorf("no free %d-minute slot in the next %d days", durationMinutes, s.searchDays)
 	}
 
-	slot := slots[0]
-
-	// Create calendar event.
+	title := taskTitle
+	if title == "" {
+		title = "Work on " + goalTitle
+	}
 	event := &calendar.Event{
-		Title:       fmt.Sprintf("Work on %s", goalTitle),
-		Description: fmt.Sprintf("goal_id:%s task_event_id:%s", goalID, taskEventID),
+		Title:       truncateRunes(title, maxEventTitleRunes),
+		Description: fmt.Sprintf("Overdo: %s", goalTitle),
 		Start:       slot.Start,
-		End:         slot.Start.Add(time.Duration(durationMinutes) * time.Minute),
+		End:         slot.End,
 	}
 
 	externalID, err := calProvider.CreateEvent(ctx, tokens, calendarID, event)
@@ -180,7 +223,6 @@ func (s *CalendarService) ScheduleWorkSession(ctx context.Context, userID, goalI
 		return nil, fmt.Errorf("create calendar event: %w", err)
 	}
 
-	// Persist reference.
 	entry := &models.CalendarEntry{
 		UserID:          userID,
 		GoalID:          goalID,
@@ -188,60 +230,101 @@ func (s *CalendarService) ScheduleWorkSession(ctx context.Context, userID, goalI
 		Provider:        provider,
 		ExternalEventID: externalID,
 		CalendarID:      calendarID,
-		StartsAt:        event.Start,
-		EndsAt:          event.End,
+		StartsAt:        slot.Start,
+		EndsAt:          slot.End,
 		Status:          models.CalendarStatusScheduled,
 	}
-
 	if createErr := s.calEntryRepo.Create(ctx, entry); createErr != nil {
+		// Do not leave an untracked event behind.
+		if delErr := calProvider.DeleteEvent(ctx, tokens, calendarID, externalID); delErr != nil {
+			util.Log(ctx).WithError(delErr).Warn("failed to roll back calendar event")
+		}
+		if repository.IsUniqueViolation(createErr) {
+			return s.calEntryRepo.GetByTaskEventID(ctx, userID, taskEventID)
+		}
 		return nil, fmt.Errorf("persist calendar entry: %w", createErr)
 	}
 
-	log.Info("work session scheduled",
-		"goal_id", goalID,
-		"starts_at", event.Start.Format(time.RFC3339),
-		"duration", durationMinutes,
-	)
-
+	util.Log(ctx).Info("work session scheduled", "goal_id", goalID, "starts_at", slot.Start.Format(time.RFC3339))
 	return entry, nil
 }
 
-// CancelCalendarEntry removes a scheduled calendar event.
-func (s *CalendarService) CancelCalendarEntry(ctx context.Context, userID, taskEventID string) error {
-	entry, err := s.calEntryRepo.GetByTaskEventID(ctx, taskEventID)
+// CancelForTask removes the calendar block of a task, if one exists.
+func (s *CalendarService) CancelForTask(ctx context.Context, userID, taskEventID string) error {
+	entry, err := s.calEntryRepo.GetByTaskEventID(ctx, userID, taskEventID)
 	if err != nil {
+		if repository.IsNotFound(err) {
+			return nil
+		}
 		return fmt.Errorf("get calendar entry: %w", err)
 	}
-
-	calProvider, ok := s.providers[entry.Provider]
-	if !ok {
-		return fmt.Errorf("unsupported provider: %s", entry.Provider)
+	if entry.Status != models.CalendarStatusScheduled {
+		return nil
 	}
 
-	tokens, err := s.getDecryptedTokens(ctx, userID, entry.Provider, calProvider)
-	if err != nil {
-		return err
-	}
-
-	if delErr := calProvider.DeleteEvent(ctx, tokens, entry.CalendarID, entry.ExternalEventID); delErr != nil {
-		util.Log(ctx).WithError(delErr).Warn("failed to delete calendar event", "external_id", entry.ExternalEventID)
+	if calProvider, ok := s.providers[entry.Provider]; ok {
+		tokens, tokErr := s.getDecryptedTokens(ctx, userID, entry.Provider, calProvider)
+		if tokErr == nil {
+			tokErr = calProvider.DeleteEvent(ctx, tokens, entry.CalendarID, entry.ExternalEventID)
+		}
+		if tokErr != nil {
+			util.Log(ctx).WithError(tokErr).Warn("failed to delete calendar event")
+		}
 	}
 
 	entry.Status = models.CalendarStatusCancelled
 	if _, updateErr := s.calEntryRepo.Update(ctx, entry, "status"); updateErr != nil {
 		return fmt.Errorf("update calendar entry: %w", updateErr)
 	}
-
 	return nil
 }
 
-// ListUpcoming returns upcoming scheduled events for a user.
+// ListUpcoming returns the user's scheduled entries.
 func (s *CalendarService) ListUpcoming(ctx context.Context, userID string, limit int) ([]*models.CalendarEntry, error) {
-	return s.calEntryRepo.ListUpcomingByUser(ctx, userID, limit)
+	return s.calEntryRepo.ListUpcomingByUser(ctx, userID, s.now(), limit)
 }
 
-func (s *CalendarService) getDecryptedTokens(ctx context.Context, userID string,
-	provider models.CalendarProvider, calProvider calendar.Provider) (*calendar.OAuthTokens, error) {
+// Disconnect forgets the user's stored tokens for provider.
+func (s *CalendarService) Disconnect(ctx context.Context, userID string, provider models.CalendarProvider) error {
+	token, err := s.oauthRepo.GetByUserAndProvider(ctx, userID, provider)
+	if err != nil {
+		if repository.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("get oauth token: %w", err)
+	}
+	if delErr := s.oauthRepo.Delete(ctx, token.GetID()); delErr != nil {
+		return fmt.Errorf("delete oauth token: %w", delErr)
+	}
+
+	prefs, err := s.prefsRepo.GetByUserID(ctx, userID)
+	if err == nil && prefs.CalendarProvider == string(provider) {
+		prefs.CalendarProvider = ""
+		if _, updateErr := s.prefsRepo.Update(ctx, prefs, "calendar_provider"); updateErr != nil {
+			return fmt.Errorf("clear calendar provider: %w", updateErr)
+		}
+	}
+	return nil
+}
+
+func (s *CalendarService) encryptTokens(tokens *calendar.OAuthTokens) (string, string, error) {
+	encAccess, err := util.EncryptValue(s.encryptionKey, []byte(tokens.AccessToken))
+	if err != nil {
+		return "", "", fmt.Errorf("encrypt access token: %w", err)
+	}
+	encRefresh, err := util.EncryptValue(s.encryptionKey, []byte(tokens.RefreshToken))
+	if err != nil {
+		return "", "", fmt.Errorf("encrypt refresh token: %w", err)
+	}
+	return string(encAccess), string(encRefresh), nil
+}
+
+func (s *CalendarService) getDecryptedTokens(
+	ctx context.Context,
+	userID string,
+	provider models.CalendarProvider,
+	calProvider calendar.Provider,
+) (*calendar.OAuthTokens, error) {
 	stored, err := s.oauthRepo.GetByUserAndProvider(ctx, userID, provider)
 	if err != nil {
 		return nil, fmt.Errorf("get oauth token: %w", err)
@@ -262,48 +345,100 @@ func (s *CalendarService) getDecryptedTokens(ctx context.Context, userID string,
 		TokenType:    stored.TokenType,
 		ExpiresAt:    stored.ExpiresAt,
 	}
-
-	// Refresh if expired or about to expire.
-	if time.Now().Add(tokenRefreshBuffer).After(tokens.ExpiresAt) {
-		refreshed, refreshErr := calProvider.RefreshToken(ctx, tokens.RefreshToken)
-		if refreshErr != nil {
-			return nil, fmt.Errorf("refresh token: %w", refreshErr)
-		}
-
-		encAccess, _ := util.EncryptValue(s.encryptionKey, []byte(refreshed.AccessToken))
-		encRefresh, _ := util.EncryptValue(s.encryptionKey, []byte(refreshed.RefreshToken))
-
-		stored.AccessToken = string(encAccess)
-		stored.RefreshToken = string(encRefresh)
-		stored.ExpiresAt = refreshed.ExpiresAt
-		if _, updateErr := s.oauthRepo.Update(ctx, stored); updateErr != nil {
-			util.Log(ctx).WithError(updateErr).Warn("failed to update refreshed token")
-		}
-
-		tokens = refreshed
+	if s.now().Add(tokenRefreshBuffer).Before(tokens.ExpiresAt) {
+		return tokens, nil
 	}
 
-	return tokens, nil
+	refreshed, err := calProvider.RefreshToken(ctx, tokens.RefreshToken)
+	if err != nil {
+		return nil, fmt.Errorf("refresh token: %w", err)
+	}
+	if refreshed.RefreshToken == "" {
+		refreshed.RefreshToken = tokens.RefreshToken
+	}
+
+	encAccess, encRefresh, err := s.encryptTokens(refreshed)
+	if err != nil {
+		return nil, err
+	}
+	stored.AccessToken = encAccess
+	stored.RefreshToken = encRefresh
+	stored.ExpiresAt = refreshed.ExpiresAt
+	if _, updateErr := s.oauthRepo.Update(
+		ctx,
+		stored,
+		"access_token",
+		"refresh_token",
+		"expires_at",
+	); updateErr != nil {
+		// The refreshed token still works for this call; persisting is retried next time.
+		util.Log(ctx).WithError(updateErr).Warn("failed to persist refreshed token")
+	}
+
+	return refreshed, nil
 }
 
-func parseHour(timeStr string) int {
-	if len(timeStr) >= timeStrHourLen {
-		h := 0
-		for _, c := range timeStr[:timeStrHourLen] {
-			h = h*decimalBase + int(c-'0')
-		}
-		return h
+// WorkingWindows returns the user's working-hour intervals from now over the
+// next `days` days, in ascending order, honouring timezone and working days.
+func WorkingWindows(prefs *models.UserPreferences, now time.Time, days int) ([]calendar.TimeSlot, error) {
+	loc, err := time.LoadLocation(prefs.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("load timezone %q: %w", prefs.Timezone, err)
 	}
-	return defaultWorkHour
+	startH, startM, err := parseClock(prefs.WorkingHoursStart)
+	if err != nil {
+		return nil, err
+	}
+	endH, endM, err := parseClock(prefs.WorkingHoursEnd)
+	if err != nil {
+		return nil, err
+	}
+
+	workdays := map[time.Weekday]bool{}
+	for _, d := range prefs.WorkingDays {
+		workdays[time.Weekday(d%daysPerWeek)] = true
+	}
+
+	earliest := now.Add(schedulingLeadTime).Truncate(slotAlignment)
+	if earliest.Before(now.Add(schedulingLeadTime)) {
+		earliest = earliest.Add(slotAlignment)
+	}
+
+	local := now.In(loc)
+	var windows []calendar.TimeSlot
+	for i := 0; i <= days; i++ {
+		day := time.Date(local.Year(), local.Month(), local.Day()+i, 0, 0, 0, 0, loc)
+		if !workdays[day.Weekday()] {
+			continue
+		}
+		start := time.Date(day.Year(), day.Month(), day.Day(), startH, startM, 0, 0, loc)
+		end := time.Date(day.Year(), day.Month(), day.Day(), endH, endM, 0, 0, loc)
+		if start.Before(earliest) {
+			start = earliest
+		}
+		if end.After(start) {
+			windows = append(windows, calendar.TimeSlot{Start: start, End: end})
+		}
+	}
+	return windows, nil
 }
 
-func parseMinute(timeStr string) int {
-	if len(timeStr) >= timeStrMinuteEnd {
-		m := 0
-		for _, c := range timeStr[3:timeStrMinuteEnd] {
-			m = m*decimalBase + int(c-'0')
-		}
-		return m
+// parseClock parses "HH:MM" or "HH:MM:SS".
+func parseClock(v string) (int, int, error) {
+	if len(v) >= len("15:04:05") {
+		v = v[:len("15:04")]
 	}
-	return 0
+	t, err := time.Parse("15:04", v)
+	if err != nil {
+		return 0, 0, fmt.Errorf("invalid time of day %q: %w", v, err)
+	}
+	return t.Hour(), t.Minute(), nil
+}
+
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }

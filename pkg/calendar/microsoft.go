@@ -3,9 +3,11 @@ package calendar
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -95,58 +97,72 @@ func (m *MicrosoftProvider) ListCalendars(ctx context.Context, tokens *OAuthToke
 	return calendars, nil
 }
 
-func (m *MicrosoftProvider) FindFreeSlots(ctx context.Context, tokens *OAuthTokens, _ string,
-	durationMinutes int, searchStart time.Time, searchEnd time.Time) ([]TimeSlot, error) {
-	payload := map[string]any{
-		"schedules": []string{"me"},
-		"startTime": map[string]string{
-			jsonKeyDateTime: searchStart.Format(time.RFC3339),
-			jsonKeyTimeZone: timeZoneUTC,
-		},
-		"endTime": map[string]string{
-			jsonKeyDateTime: searchEnd.Format(time.RFC3339),
-			jsonKeyTimeZone: timeZoneUTC,
-		},
-		"availabilityViewInterval": durationMinutes,
+// BusyPeriods lists the user's non-free events through Graph's calendarView.
+// Graph returns times as zone-less local strings in the zone named by the
+// Prefer header, so UTC is requested explicitly.
+func (m *MicrosoftProvider) BusyPeriods(ctx context.Context, tokens *OAuthTokens, _ string,
+	start time.Time, end time.Time) ([]TimeSlot, error) {
+	query := url.Values{
+		"startDateTime": {start.UTC().Format(time.RFC3339)},
+		"endDateTime":   {end.UTC().Format(time.RFC3339)},
+		"$select":       {"start,end,showAs,isCancelled"},
+		"$top":          {"500"},
 	}
+	apiURL := microsoftGraphAPI + "/me/calendarView?" + query.Encode()
 
-	status, body, err := authorizedJSONRequest(
-		ctx, m.httpClient, http.MethodPost,
-		microsoftGraphAPI+"/me/calendar/getSchedule", tokens.AccessToken, payload,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("schedule query: %w", err)
-	}
-	if status != http.StatusOK {
-		return nil, fmt.Errorf("schedule query failed (%d): %s", status, body)
-	}
-
-	var result struct {
-		Value []struct {
-			ScheduleItems []struct {
-				Start struct {
-					DateTime string `json:"dateTime"`
-				} `json:"start"`
-				End struct {
-					DateTime string `json:"dateTime"`
-				} `json:"end"`
-			} `json:"scheduleItems"`
-		} `json:"value"`
-	}
-	if decodeErr := json.Unmarshal(body, &result); decodeErr != nil {
-		return nil, fmt.Errorf("decode schedule: %w", decodeErr)
-	}
-
-	var busy []busyPeriod
-	for _, sched := range result.Value {
-		for _, item := range sched.ScheduleItems {
-			start, _ := time.Parse(time.RFC3339, item.Start.DateTime)
-			end, _ := time.Parse(time.RFC3339, item.End.DateTime)
-			busy = append(busy, busyPeriod{Start: start, End: end})
+	var busy []TimeSlot
+	for apiURL != "" {
+		body, err := authorizedGETWithHeaders(ctx, m.httpClient, apiURL, tokens.AccessToken,
+			map[string]string{"Prefer": `outlook.timezone="UTC"`})
+		if err != nil {
+			return nil, fmt.Errorf("calendar view: %w", err)
 		}
+
+		var page struct {
+			Value []struct {
+				ShowAs      string        `json:"showAs"`
+				IsCancelled bool          `json:"isCancelled"`
+				Start       graphDateTime `json:"start"`
+				End         graphDateTime `json:"end"`
+			} `json:"value"`
+			NextLink string `json:"@odata.nextLink"`
+		}
+		if decodeErr := json.Unmarshal(body, &page); decodeErr != nil {
+			return nil, fmt.Errorf("decode calendar view: %w", decodeErr)
+		}
+
+		for _, item := range page.Value {
+			if item.IsCancelled || item.ShowAs == "free" {
+				continue
+			}
+			s, sErr := item.Start.UTC()
+			e, eErr := item.End.UTC()
+			if sErr != nil || eErr != nil {
+				return nil, fmt.Errorf("parse event time: %w", errors.Join(sErr, eErr))
+			}
+			busy = append(busy, TimeSlot{Start: s, End: e})
+		}
+		apiURL = page.NextLink
 	}
 
-	return findFreeWindows(searchStart, searchEnd, busy, durationMinutes), nil
+	return busy, nil
+}
+
+// graphDateTime is Graph's dateTimeTimeZone resource.
+type graphDateTime struct {
+	DateTime string `json:"dateTime"`
+	TimeZone string `json:"timeZone"`
+}
+
+// graphLayout is the zone-less layout Graph uses (up to 7 fractional digits).
+const graphLayout = "2006-01-02T15:04:05.9999999"
+
+// UTC parses the value, which must be expressed in UTC.
+func (d graphDateTime) UTC() (time.Time, error) {
+	if d.TimeZone != "" && !strings.EqualFold(d.TimeZone, timeZoneUTC) {
+		return time.Time{}, fmt.Errorf("unexpected time zone %q", d.TimeZone)
+	}
+	return time.ParseInLocation(graphLayout, d.DateTime, time.UTC)
 }
 
 func (m *MicrosoftProvider) CreateEvent(ctx context.Context, tokens *OAuthTokens, _ string,
@@ -213,11 +229,11 @@ func microsoftEventBody(event *Event) map[string]any {
 		"subject": event.Title,
 		"body":    map[string]string{"contentType": "text", "content": event.Description},
 		jsonKeyStart: map[string]string{
-			jsonKeyDateTime: event.Start.Format(time.RFC3339),
+			jsonKeyDateTime: event.Start.UTC().Format(graphLayout),
 			jsonKeyTimeZone: timeZoneUTC,
 		},
 		jsonKeyEnd: map[string]string{
-			jsonKeyDateTime: event.End.Format(time.RFC3339),
+			jsonKeyDateTime: event.End.UTC().Format(graphLayout),
 			jsonKeyTimeZone: timeZoneUTC,
 		},
 	}

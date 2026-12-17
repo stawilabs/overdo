@@ -2,67 +2,69 @@ package business
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"math/rand/v2"
 	"time"
-
-	"github.com/pitabwire/frame/v2/events"
-	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
-// appendGoalEvent creates an event in the store and emits it for async projection updates.
+// maxSeqAttempts bounds retries when concurrent writers race for the same seq;
+// a jittered pause between attempts spreads the writers out. Running out of
+// attempts is ErrConflict (409), which the client may retry.
+const (
+	maxSeqAttempts = 12
+	seqRetryJitter = 5 * time.Millisecond
+)
+
+// appendGoalEvent stores an event with the next per-goal sequence number.
+//
+// Sequence allocation is optimistic: the (goal_id, seq) unique index rejects
+// a concurrent writer, which then retries with a fresh sequence number.
 func appendGoalEvent(
 	ctx context.Context,
 	eventRepo repository.EventRepository,
-	eventsMgr events.Manager,
 	userID, goalID, eventType string,
-	payload json.RawMessage,
-) error {
-	seq, err := eventRepo.NextSeq(ctx, goalID)
+	payload any,
+) (*models.Event, error) {
+	raw, err := repository.MarshalPayload(payload)
 	if err != nil {
-		return fmt.Errorf("get next seq: %w", err)
+		return nil, err
 	}
 
-	event := &models.Event{
-		UserID:  userID,
-		GoalID:  goalID,
-		Type:    eventType,
-		Payload: payload,
-		Seq:     seq,
-	}
+	for attempt := 1; ; attempt++ {
+		seq, seqErr := eventRepo.NextSeq(ctx, goalID)
+		if seqErr != nil {
+			return nil, fmt.Errorf("get next seq: %w", seqErr)
+		}
 
-	if appendErr := eventRepo.Append(ctx, event); appendErr != nil {
-		return fmt.Errorf("append event: %w", appendErr)
-	}
-
-	if eventsMgr != nil {
-		emitPayload := &EventEmitPayload{
-			EventID: event.GetID(),
+		event := &models.Event{
 			UserID:  userID,
 			GoalID:  goalID,
 			Type:    eventType,
-			Payload: payload,
+			Payload: raw,
 			Seq:     seq,
-			At:      time.Now(),
 		}
-		if emitErr := eventsMgr.Emit(ctx, eventType, emitPayload); emitErr != nil {
-			util.Log(ctx).WithError(emitErr).Warn("failed to emit event", "type", eventType)
+
+		appendErr := eventRepo.Append(ctx, event)
+		if appendErr == nil {
+			return event, nil
+		}
+		if !repository.IsUniqueViolation(appendErr) {
+			return nil, fmt.Errorf("append %s event: %w", eventType, appendErr)
+		}
+		if attempt >= maxSeqAttempts {
+			return nil, fmt.Errorf("append %s event: %w", eventType, ErrConflict)
+		}
+
+		jitter := rand.Int64N(int64(seqRetryJitter) * int64(attempt)) //nolint:gosec // retry jitter, not security
+		pause := time.NewTimer(time.Duration(jitter))
+		select {
+		case <-ctx.Done():
+			pause.Stop()
+			return nil, ctx.Err()
+		case <-pause.C:
 		}
 	}
-
-	return nil
-}
-
-// EventEmitPayload is the payload published to NATS for async processing.
-type EventEmitPayload struct {
-	EventID string          `json:"event_id"`
-	UserID  string          `json:"user_id"`
-	GoalID  string          `json:"goal_id"`
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload"`
-	Seq     int64           `json:"seq"`
-	At      time.Time       `json:"at"`
 }

@@ -3,16 +3,23 @@ package repository
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
-	"github.com/pitabwire/frame/v2/datastore"
-	"github.com/pitabwire/frame/v2/datastore/pool"
-	"github.com/pitabwire/frame/v2/workerpool"
+	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/pitabwire/frame/v3/workerpool"
 )
 
 // Migrate runs database migrations from the given directory.
 func Migrate(ctx context.Context, dm datastore.Manager, migrationsDir string) error {
+	// Frame treats a missing or empty directory as nothing to do; for this
+	// service that always means a wrong path, so fail the setup instead.
+	files, err := filepath.Glob(filepath.Join(migrationsDir, "*.sql"))
+	if err != nil || len(files) == 0 {
+		return fmt.Errorf("no migrations found in %q", migrationsDir)
+	}
 	dbPool := dm.GetPool(ctx, datastore.DefaultPoolName)
-	if err := dm.Migrate(ctx, dbPool, migrationsDir); err != nil {
+	if err = dm.Migrate(ctx, dbPool, migrationsDir); err != nil {
 		return fmt.Errorf("run migrations: %w", err)
 	}
 	return nil
@@ -20,24 +27,20 @@ func Migrate(ctx context.Context, dm datastore.Manager, migrationsDir string) er
 
 // Repositories holds all repository instances.
 type Repositories struct {
-	Event              EventRepository
-	Goal               GoalRepository
-	ProgressProjection ProgressProjectionRepository
-	EffortProjection   EffortProjectionRepository
-	CalendarEntry      CalendarEntryRepository
-	OAuthToken         OAuthTokenRepository
-	UserPreferences    UserPreferencesRepository
+	Event           EventRepository
+	Goal            GoalRepository
+	CalendarEntry   CalendarEntryRepository
+	OAuthToken      OAuthTokenRepository
+	UserPreferences UserPreferencesRepository
 }
 
 // NewRepositories creates all repositories from a database pool.
 func NewRepositories(ctx context.Context, dbPool pool.Pool, workMan workerpool.Manager) *Repositories {
 	return &Repositories{
-		Event:              NewEventRepository(ctx, dbPool, workMan),
-		Goal:               NewGoalRepository(ctx, dbPool, workMan),
-		ProgressProjection: NewProgressProjectionRepository(ctx, dbPool, workMan),
-		EffortProjection:   NewEffortProjectionRepository(ctx, dbPool, workMan),
-		CalendarEntry:      NewCalendarEntryRepository(ctx, dbPool, workMan),
-		OAuthToken:         NewOAuthTokenRepository(ctx, dbPool, workMan),
-		UserPreferences:    NewUserPreferencesRepository(ctx, dbPool, workMan),
+		Event:           NewEventRepository(ctx, dbPool, workMan),
+		Goal:            NewGoalRepository(ctx, dbPool, workMan),
+		CalendarEntry:   NewCalendarEntryRepository(ctx, dbPool, workMan),
+		OAuthToken:      NewOAuthTokenRepository(ctx, dbPool, workMan),
+		UserPreferences: NewUserPreferencesRepository(ctx, dbPool, workMan),
 	}
 }

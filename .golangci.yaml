@@ -160,9 +160,6 @@ linters:
     presets:
       - std-error-handling
       - common-false-positives
-    # Generated BAML client — never hand-edit; re-run `make baml-generate`.
-    paths:
-      - baml_client
     rules:
       - source: 'TODO'
         linters: [godot]

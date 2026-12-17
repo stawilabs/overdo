@@ -1,18 +1,13 @@
 package handlers
 
 import (
-	"context"
-	"encoding/json"
 	"net/http"
-
-	"github.com/pitabwire/frame/v2/security"
-	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 )
 
-// GoalHandler handles goal-related HTTP endpoints.
+// GoalHandler handles goal endpoints.
 type GoalHandler struct {
 	goalSvc  *business.GoalService
 	coachSvc *business.CoachService
@@ -23,163 +18,119 @@ func NewGoalHandler(goalSvc *business.GoalService, coachSvc *business.CoachServi
 	return &GoalHandler{goalSvc: goalSvc, coachSvc: coachSvc}
 }
 
-// RegisterRoutes registers goal routes on the given mux.
+// RegisterRoutes registers goal routes on mux.
 func (h *GoalHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/goals", h.CreateGoal)
 	mux.HandleFunc("GET /api/v1/goals", h.ListGoals)
 	mux.HandleFunc("GET /api/v1/goals/{id}", h.GetGoal)
 	mux.HandleFunc("PUT /api/v1/goals/{id}", h.UpdateGoal)
-	mux.HandleFunc("POST /api/v1/goals/{id}/pause", h.PauseGoal)
-	mux.HandleFunc("POST /api/v1/goals/{id}/resume", h.ResumeGoal)
-	mux.HandleFunc("POST /api/v1/goals/{id}/complete", h.CompleteGoal)
-	mux.HandleFunc("POST /api/v1/goals/{id}/abandon", h.AbandonGoal)
+	mux.HandleFunc("POST /api/v1/goals/{id}/pause", h.transition(models.GoalStatusPaused))
+	mux.HandleFunc("POST /api/v1/goals/{id}/resume", h.transition(models.GoalStatusActive))
+	mux.HandleFunc("POST /api/v1/goals/{id}/complete", h.transition(models.GoalStatusCompleted))
+	mux.HandleFunc("POST /api/v1/goals/{id}/abandon", h.transition(models.GoalStatusAbandoned))
 	mux.HandleFunc("GET /api/v1/goals/{id}/dashboard", h.GetDashboard)
 }
 
+type goalRequest struct {
+	Title       string `json:"title"`
+	Description string `json:"description"`
+}
+
+// CreateGoal creates a goal.
 func (h *GoalHandler) CreateGoal(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-
-	var req struct {
-		Title       string `json:"title"`
-		Description string `json:"description"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
-	if req.Title == "" {
-		writeError(w, http.StatusBadRequest, "title is required")
+	var req goalRequest
+	if !decodeBody(w, r, &req, false) {
 		return
 	}
-
-	goal, err := h.goalSvc.CreateGoal(ctx, userID, req.Title, req.Description)
+	goal, err := h.goalSvc.CreateGoal(r.Context(), uid, req.Title, req.Description)
 	if err != nil {
-		util.Log(ctx).WithError(err).Error("create goal failed")
-		writeError(w, http.StatusInternalServerError, "failed to create goal")
+		writeServiceError(w, r, err)
 		return
 	}
-
 	writeJSON(w, http.StatusCreated, goal)
 }
 
+// ListGoals lists the caller's goals.
 func (h *GoalHandler) ListGoals(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-	status := r.URL.Query().Get("status")
-
-	goals, err := h.goalSvc.ListGoals(ctx, userID, status)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to list goals")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
+	goals, err := h.goalSvc.ListGoals(r.Context(), uid, r.URL.Query().Get("status"))
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"goals": goals})
 }
 
+// GetGoal returns one of the caller's goals.
 func (h *GoalHandler) GetGoal(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	goalID := r.PathValue("id")
-
-	goal, err := h.goalSvc.GetGoal(ctx, goalID)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "goal not found")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
+	goal, err := h.goalSvc.GetGoal(r.Context(), uid, r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, goal)
 }
 
+// UpdateGoal changes title and/or description.
 func (h *GoalHandler) UpdateGoal(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-	goalID := r.PathValue("id")
-
-	var req struct {
-		Title       string `json:"title"`
-		Description string `json:"description"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
-	goal, err := h.goalSvc.UpdateGoal(ctx, userID, goalID, req.Title, req.Description)
+	var req goalRequest
+	if !decodeBody(w, r, &req, false) {
+		return
+	}
+	goal, err := h.goalSvc.UpdateGoal(r.Context(), uid, r.PathValue("id"), req.Title, req.Description)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to update goal")
+		writeServiceError(w, r, err)
 		return
 	}
-
 	writeJSON(w, http.StatusOK, goal)
 }
 
-func (h *GoalHandler) PauseGoal(w http.ResponseWriter, r *http.Request) {
-	h.transitionGoal(w, r, models.GoalStatusPaused)
-}
-
-func (h *GoalHandler) ResumeGoal(w http.ResponseWriter, r *http.Request) {
-	h.transitionGoal(w, r, models.GoalStatusActive)
-}
-
-func (h *GoalHandler) CompleteGoal(w http.ResponseWriter, r *http.Request) {
-	h.transitionGoal(w, r, models.GoalStatusCompleted)
-}
-
-func (h *GoalHandler) AbandonGoal(w http.ResponseWriter, r *http.Request) {
-	h.transitionGoal(w, r, models.GoalStatusAbandoned)
-}
-
-func (h *GoalHandler) transitionGoal(w http.ResponseWriter, r *http.Request, status models.GoalStatus) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-	goalID := r.PathValue("id")
-
-	var req struct {
-		Reason string `json:"reason"`
+func (h *GoalHandler) transition(status models.GoalStatus) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := requireUser(w, r)
+		if !ok {
+			return
+		}
+		var req struct {
+			Reason string `json:"reason"`
+		}
+		if !decodeBody(w, r, &req, true) {
+			return
+		}
+		goal, err := h.goalSvc.TransitionGoal(r.Context(), uid, r.PathValue("id"), status, req.Reason)
+		if err != nil {
+			writeServiceError(w, r, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, goal)
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	goal, err := h.goalSvc.TransitionGoal(ctx, userID, goalID, status, req.Reason)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to transition goal")
-		return
-	}
-
-	writeJSON(w, http.StatusOK, goal)
 }
 
+// GetDashboard returns progress, effort, signals and the current task.
 func (h *GoalHandler) GetDashboard(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	goalID := r.PathValue("id")
-
-	dashboard, err := h.coachSvc.GetGoalDashboard(ctx, goalID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to get dashboard")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
+	dashboard, err := h.coachSvc.GetGoalDashboard(r.Context(), uid, r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, dashboard)
-}
-
-func getUserID(ctx context.Context) string {
-	claims := security.ClaimsFromContext(ctx)
-	if claims != nil {
-		sub, _ := claims.GetSubject()
-		return sub
-	}
-	return ""
-}
-
-func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(v); err != nil {
-		// Headers already sent; best-effort log only.
-		util.Log(context.Background()).WithError(err).Debug("failed to encode JSON response")
-	}
-}
-
-func writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, map[string]string{"error": msg})
 }

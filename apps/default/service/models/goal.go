@@ -1,7 +1,7 @@
 package models
 
 import (
-	"github.com/pitabwire/frame/v2/data"
+	"github.com/pitabwire/frame/v3/data"
 )
 
 // GoalStatus represents the lifecycle state of a goal.

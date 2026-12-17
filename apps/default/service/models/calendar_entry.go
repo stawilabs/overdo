@@ -3,7 +3,7 @@ package models
 import (
 	"time"
 
-	"github.com/pitabwire/frame/v2/data"
+	"github.com/pitabwire/frame/v3/data"
 )
 
 // CalendarEntryStatus represents the state of a calendar entry.

@@ -1,7 +1,7 @@
 package handlers
 
 import (
-	"encoding/json"
+	"html"
 	"net/http"
 
 	"github.com/pitabwire/util"
@@ -12,110 +12,108 @@ import (
 
 const upcomingEventsLimit = 10
 
-// CalendarHandler handles calendar integration endpoints.
+// OAuthCallbackPrefix is the path prefix of the provider redirects. These are
+// browser redirects without a bearer token; the signed state authenticates them.
+const OAuthCallbackPrefix = "/auth/"
+
+// CalendarHandler handles calendar connection and listing.
 type CalendarHandler struct {
-	calSvc  *business.CalendarService
-	prefSvc *business.PreferencesService
+	calSvc *business.CalendarService
 }
 
 // NewCalendarHandler creates a calendar handler.
-func NewCalendarHandler(calSvc *business.CalendarService, prefSvc *business.PreferencesService) *CalendarHandler {
-	return &CalendarHandler{calSvc: calSvc, prefSvc: prefSvc}
+func NewCalendarHandler(calSvc *business.CalendarService) *CalendarHandler {
+	return &CalendarHandler{calSvc: calSvc}
 }
 
-// RegisterRoutes registers calendar routes on the given mux.
+// RegisterRoutes registers calendar routes on mux.
 func (h *CalendarHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/calendar/connect", h.ConnectCalendar)
+	mux.HandleFunc("POST /api/v1/calendar/disconnect", h.DisconnectCalendar)
 	mux.HandleFunc("GET /api/v1/calendar/upcoming", h.ListUpcoming)
-	mux.HandleFunc("GET /auth/google/callback", h.GoogleCallback)
-	mux.HandleFunc("GET /auth/microsoft/callback", h.MicrosoftCallback)
+	mux.HandleFunc("GET "+OAuthCallbackPrefix+"google/callback", h.callback(models.CalendarProviderGoogle))
+	mux.HandleFunc("GET "+OAuthCallbackPrefix+"microsoft/callback", h.callback(models.CalendarProviderMicrosoft))
 }
 
+type providerRequest struct {
+	Provider string `json:"provider"`
+}
+
+// ConnectCalendar returns the provider authorization URL for the caller.
 func (h *CalendarHandler) ConnectCalendar(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Provider string `json:"provider"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
-	provider := models.CalendarProvider(req.Provider)
-	if provider != models.CalendarProviderGoogle && provider != models.CalendarProviderMicrosoft {
-		writeError(w, http.StatusBadRequest, "provider must be 'google' or 'microsoft'")
+	var req providerRequest
+	if !decodeBody(w, r, &req, false) {
 		return
 	}
-
-	userID := getUserID(r.Context())
-	state := userID + ":" + req.Provider
-
-	authURL, err := h.calSvc.GetAuthURL(provider, state)
+	authURL, err := h.calSvc.GetAuthURL(uid, models.CalendarProvider(req.Provider))
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to get auth URL")
+		writeServiceError(w, r, err)
 		return
 	}
-
 	writeJSON(w, http.StatusOK, map[string]string{"auth_url": authURL})
 }
 
-func (h *CalendarHandler) GoogleCallback(w http.ResponseWriter, r *http.Request) {
-	h.handleCallback(w, r, models.CalendarProviderGoogle)
-}
-
-func (h *CalendarHandler) MicrosoftCallback(w http.ResponseWriter, r *http.Request) {
-	h.handleCallback(w, r, models.CalendarProviderMicrosoft)
-}
-
-func (h *CalendarHandler) handleCallback(w http.ResponseWriter, r *http.Request, provider models.CalendarProvider) {
-	ctx := r.Context()
-	code := r.URL.Query().Get("code")
-	state := r.URL.Query().Get("state")
-
-	if code == "" {
-		writeError(w, http.StatusBadRequest, "missing authorization code")
+// DisconnectCalendar forgets the caller's tokens for a provider.
+func (h *CalendarHandler) DisconnectCalendar(w http.ResponseWriter, r *http.Request) {
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
-	// Extract userID from state (format: "userID:provider").
-	userID := state
-	for i, c := range state {
-		if c == ':' {
-			userID = state[:i]
-			break
-		}
-	}
-
-	if err := h.calSvc.HandleOAuthCallback(ctx, userID, provider, code); err != nil {
-		util.Log(ctx).WithError(err).Error("oauth callback failed", "provider", string(provider))
-		writeError(w, http.StatusInternalServerError, "failed to connect calendar")
+	var req providerRequest
+	if !decodeBody(w, r, &req, false) {
 		return
 	}
-
-	// Update user preferences with the connected provider.
-	if _, err := h.prefSvc.Update(ctx, userID, &business.PreferencesUpdate{
-		CalendarProvider: string(provider),
-	}); err != nil {
-		util.Log(ctx).WithError(err).Warn("failed to update calendar preference")
+	if err := h.calSvc.Disconnect(r.Context(), uid, models.CalendarProvider(req.Provider)); err != nil {
+		writeServiceError(w, r, err)
+		return
 	}
-
-	w.Header().Set("Content-Type", "text/html")
-	w.WriteHeader(http.StatusOK)
-	if _, writeErr := w.Write(
-		[]byte("<html><body><h1>Calendar connected!</h1><p>You can close this window.</p></body></html>"),
-	); writeErr != nil {
-		util.Log(ctx).WithError(writeErr).Debug("oauth success page write failed")
-	}
+	writeJSON(w, http.StatusOK, map[string]bool{"disconnected": true})
 }
 
+// ListUpcoming lists the caller's scheduled work blocks.
 func (h *CalendarHandler) ListUpcoming(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-
-	entries, err := h.calSvc.ListUpcoming(ctx, userID, upcomingEventsLimit)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to list upcoming")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
-
+	entries, err := h.calSvc.ListUpcoming(r.Context(), uid, upcomingEventsLimit)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
+}
+
+func (h *CalendarHandler) callback(provider models.CalendarProvider) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if providerErr := q.Get("error"); providerErr != "" {
+			writeCallbackPage(w, http.StatusBadRequest, "Calendar not connected: "+providerErr)
+			return
+		}
+		code, state := q.Get("code"), q.Get("state")
+		if code == "" || state == "" {
+			writeCallbackPage(w, http.StatusBadRequest, "Calendar not connected: the link is incomplete.")
+			return
+		}
+		if err := h.calSvc.HandleOAuthCallback(r.Context(), provider, state, code); err != nil {
+			util.Log(r.Context()).WithError(err).Warn("oauth callback failed", "provider", string(provider))
+			writeCallbackPage(w, http.StatusBadRequest,
+				"Calendar not connected. The link may have expired; start again from the app.")
+			return
+		}
+		writeCallbackPage(w, http.StatusOK, "Calendar connected. You can close this window.")
+	}
+}
+
+func writeCallbackPage(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'")
+	w.WriteHeader(status)
+	_, _ = w.Write([]byte("<!DOCTYPE html><html><body><p>" + html.EscapeString(msg) + "</p></body></html>"))
 }

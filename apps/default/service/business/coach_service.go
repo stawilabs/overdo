@@ -2,11 +2,14 @@ package business
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
+	"unicode/utf8"
 
-	"github.com/pitabwire/frame/v2/events"
 	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/models"
@@ -18,6 +21,14 @@ type CoachProvider interface {
 	ProposeNextAction(ctx context.Context, input *CoachInput) (*TaskProposal, error)
 	GenerateEncouragement(ctx context.Context, input *CoachInput) (string, error)
 	ReviewAndImprove(ctx context.Context, input *CoachInput, review *ReviewAnswers) (*ReviewImprovement, error)
+}
+
+// WorkScheduler places an accepted task on the user's calendar.
+type WorkScheduler interface {
+	// ScheduleWorkSession returns ErrCalendarNotConnected when the user has no calendar connected.
+	ScheduleWorkSession(ctx context.Context, userID, goalID, goalTitle, taskEventID, taskTitle string,
+		durationMinutes int) (*models.CalendarEntry, error)
+	CancelForTask(ctx context.Context, userID, taskEventID string) error
 }
 
 // CoachInput assembles all context for the LLM.
@@ -32,6 +43,7 @@ type CoachInput struct {
 
 // TaskProposal is the LLM's suggested next action.
 type TaskProposal struct {
+	TaskEventID      string `json:"task_event_id,omitempty"`
 	NextAction       string `json:"next_action"`
 	EstimatedMinutes int    `json:"estimated_minutes"`
 	Rationale        string `json:"rationale"`
@@ -47,42 +59,53 @@ type ReviewAnswers struct {
 
 // ReviewImprovement is the LLM's review-based improvement.
 type ReviewImprovement struct {
+	TaskEventID      string `json:"task_event_id,omitempty"`
 	ProcessChange    string `json:"process_change"`
 	NextAction       string `json:"next_action"`
 	EstimatedMinutes int    `json:"estimated_minutes"`
 }
 
-// CoachService coordinates between projections, events, and the LLM.
-type CoachService struct {
-	eventRepo    repository.EventRepository
-	goalRepo     repository.GoalRepository
-	progressRepo repository.ProgressProjectionRepository
-	effortRepo   repository.EffortProjectionRepository
-	coach        CoachProvider
-	eventsMgr    events.Manager
+// AcceptResult reports what accepting a proposal did.
+type AcceptResult struct {
+	TaskEventID string                `json:"task_event_id"`
+	Scheduled   *models.CalendarEntry `json:"scheduled,omitempty"`
+	// ScheduleError explains why a connected calendar could not be updated.
+	ScheduleError string `json:"schedule_error,omitempty"`
 }
 
-// NewCoachService creates a coach service.
-func NewCoachService(
-	eventRepo repository.EventRepository,
-	goalRepo repository.GoalRepository,
-	progressRepo repository.ProgressProjectionRepository,
-	effortRepo repository.EffortProjectionRepository,
-	coach CoachProvider,
-	eventsMgr events.Manager,
-) *CoachService {
-	return &CoachService{
-		eventRepo:    eventRepo,
-		goalRepo:     goalRepo,
-		progressRepo: progressRepo,
-		effortRepo:   effortRepo,
-		coach:        coach,
-		eventsMgr:    eventsMgr,
-	}
+// GoalDashboard aggregates all goal data for display.
+type GoalDashboard struct {
+	Goal         *models.Goal               `json:"goal"`
+	Progress     *models.ProgressProjection `json:"progress"`
+	Effort       *models.EffortProjection   `json:"effort"`
+	Signals      *models.DerivedSignals     `json:"signals"`
+	CurrentTask  *CurrentTaskView           `json:"current_task,omitempty"`
+	RecentEvents []*models.Event            `json:"recent_events"`
 }
+
+// CurrentTaskView is the goal's open task.
+type CurrentTaskView struct {
+	TaskEventID      string    `json:"task_event_id"`
+	Description      string    `json:"description"`
+	EstimatedMinutes int       `json:"estimated_minutes"`
+	Rationale        string    `json:"rationale,omitempty"`
+	Accepted         bool      `json:"accepted"`
+	ProposedAt       time.Time `json:"proposed_at"`
+}
+
+// Input limits. They bound prompt size (cost) and stored payloads.
+const (
+	MaxMessageChars   = 2000
+	MaxNotesChars     = 4000
+	MaxCategoryChars  = 50
+	MinSessionMinutes = 1
+	MaxSessionMinutes = 720
+	MinTaskMinutes    = 5
+	MaxTaskMinutes    = 240
+)
 
 const (
-	recentEventsLimit   = 10
+	recentEventsLimit   = 15
 	minEstimateMinutes  = 15
 	maxEstimateMinutes  = 120
 	hoursPerDay         = 24
@@ -91,73 +114,205 @@ const (
 	mediumEffortMinutes = 30
 	risingMomentumDays  = 3
 	steadyMomentumDays  = 7
+	quotaWindow         = 24 * time.Hour
 )
 
-// ProposeNextAction asks the LLM for the next action and emits a TaskProposed event.
+// llmMeteredEvents are the events written exactly once per LLM call: one per
+// success (a review's call ends in a task.proposed) and coach.llm_failed per
+// failure, so calls that fail still count. Counting them enforces the per-user
+// daily quota without extra state.
+var llmMeteredEvents = []string{
+	models.EventTaskProposed,
+	models.EventEncouragementGenerated,
+	models.EventLLMFailed,
+}
+
+// CoachService coordinates between projections, events, and the LLM.
+type CoachService struct {
+	eventRepo  repository.EventRepository
+	goalRepo   repository.GoalRepository
+	coach      CoachProvider
+	scheduler  WorkScheduler
+	dailyQuota int
+}
+
+// NewCoachService creates a coach service. scheduler may be nil when no
+// calendar provider is configured; dailyQuota 0 disables the LLM quota.
+func NewCoachService(
+	eventRepo repository.EventRepository,
+	goalRepo repository.GoalRepository,
+	coach CoachProvider,
+	scheduler WorkScheduler,
+	dailyQuota int,
+) *CoachService {
+	return &CoachService{
+		eventRepo:  eventRepo,
+		goalRepo:   goalRepo,
+		coach:      coach,
+		scheduler:  scheduler,
+		dailyQuota: dailyQuota,
+	}
+}
+
+// ProposeNextAction asks the LLM for the next action and records it.
 func (s *CoachService) ProposeNextAction(
 	ctx context.Context,
 	userID, goalID, userMessage string,
 ) (*TaskProposal, error) {
-	log := util.Log(ctx)
+	userMessage = strings.TrimSpace(userMessage)
+	if utf8.RuneCountInString(userMessage) > MaxMessageChars {
+		return nil, invalidf("message must be at most %d characters", MaxMessageChars)
+	}
 
-	input, err := s.assembleCoachInput(ctx, goalID, userMessage)
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
-		return nil, fmt.Errorf("assemble coach input: %w", err)
+		return nil, err
+	}
+	if activeErr := requireActive(goal); activeErr != nil {
+		return nil, activeErr
+	}
+	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+		return nil, quotaErr
+	}
+
+	input, err := assembleCoachInput(ctx, s.eventRepo, goal, userMessage)
+	if err != nil {
+		return nil, err
 	}
 
 	proposal, err := s.coach.ProposeNextAction(ctx, input)
 	if err != nil {
-		log.WithError(err).Error("LLM propose failed", "goal_id", goalID)
-		return nil, fmt.Errorf("propose next action: %w", err)
+		return nil, llmFailed(ctx, s.eventRepo, userID, goalID, "propose next action", err)
 	}
+	proposal.EstimatedMinutes = clampEstimate(proposal.EstimatedMinutes)
 
-	// Clamp estimate to valid range.
-	if proposal.EstimatedMinutes < minEstimateMinutes {
-		proposal.EstimatedMinutes = minEstimateMinutes
+	event, err := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskProposed,
+		&models.TaskProposedPayload{
+			Description:      proposal.NextAction,
+			EstimatedMinutes: proposal.EstimatedMinutes,
+			Rationale:        proposal.Rationale,
+		})
+	if err != nil {
+		return nil, err
 	}
-	if proposal.EstimatedMinutes > maxEstimateMinutes {
-		proposal.EstimatedMinutes = maxEstimateMinutes
-	}
+	proposal.TaskEventID = event.GetID()
 
-	payload, _ := repository.MarshalPayload(&models.TaskProposedPayload{
-		Description:      proposal.NextAction,
-		EstimatedMinutes: proposal.EstimatedMinutes,
-		Rationale:        proposal.Rationale,
-	})
-
-	if appendErr := appendGoalEvent(
-		ctx,
-		s.eventRepo,
-		s.eventsMgr,
-		userID,
-		goalID,
-		models.EventTaskProposed,
-		payload,
-	); appendErr != nil {
-		return nil, appendErr
-	}
-
-	log.Info("task proposed", "goal_id", goalID, "minutes", proposal.EstimatedMinutes)
-
+	util.Log(ctx).Info("task proposed", "goal_id", goalID, "minutes", proposal.EstimatedMinutes)
 	return proposal, nil
 }
 
-// AcceptProposal marks the last proposed task as accepted and emits TaskAccepted.
-func (s *CoachService) AcceptProposal(ctx context.Context, userID, goalID string, durationMinutes int) error {
-	payload, _ := repository.MarshalPayload(&models.TaskAcceptedPayload{
-		DurationMinutes: durationMinutes,
-	})
+// AcceptProposal accepts the goal's open proposal and, when the user has a
+// calendar connected, schedules it. Accepting an already accepted proposal is
+// a no-op that returns the existing schedule state.
+func (s *CoachService) AcceptProposal(
+	ctx context.Context,
+	userID, goalID string,
+	durationMinutes int,
+) (*AcceptResult, error) {
+	if durationMinutes != 0 && (durationMinutes < MinTaskMinutes || durationMinutes > MaxTaskMinutes) {
+		return nil, invalidf("duration_minutes must be between %d and %d", MinTaskMinutes, MaxTaskMinutes)
+	}
 
-	return appendGoalEvent(ctx, s.eventRepo, s.eventsMgr, userID, goalID, models.EventTaskAccepted, payload)
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
+	if err != nil {
+		return nil, err
+	}
+	if activeErr := requireActive(goal); activeErr != nil {
+		return nil, activeErr
+	}
+
+	allEvents, err := s.eventRepo.ListAllByGoal(ctx, goalID)
+	if err != nil {
+		return nil, fmt.Errorf("load goal events: %w", err)
+	}
+	task := CurrentTask(allEvents)
+	if task.Proposal == nil {
+		return nil, fmt.Errorf("%w: there is no open proposal to accept", ErrConflict)
+	}
+	taskEventID := task.Proposal.GetID()
+	result := &AcceptResult{TaskEventID: taskEventID}
+	if task.Accepted {
+		return result, nil
+	}
+
+	proposed := decodeProposal(task.Proposal)
+	if durationMinutes == 0 {
+		durationMinutes = proposed.EstimatedMinutes
+	}
+	if durationMinutes == 0 {
+		durationMinutes = minEstimateMinutes
+	}
+
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskAccepted,
+		&models.TaskAcceptedPayload{DurationMinutes: durationMinutes, TaskEventID: taskEventID}); appendErr != nil {
+		return nil, appendErr
+	}
+
+	if s.scheduler == nil {
+		return result, nil
+	}
+
+	entry, schedErr := s.scheduler.ScheduleWorkSession(ctx, userID, goalID, goal.Title, taskEventID,
+		proposed.Description, durationMinutes)
+	switch {
+	case errors.Is(schedErr, ErrCalendarNotConnected):
+		// Nothing to schedule into; the task is still accepted.
+	case schedErr != nil:
+		// The task stays accepted; the calendar is a reminder surface, not the source of truth.
+		util.Log(ctx).WithError(schedErr).Warn("calendar scheduling failed", "goal_id", goalID)
+		result.ScheduleError = "could not add this task to your calendar"
+		_, _ = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventCalendarSyncFailed,
+			map[string]string{"task_event_id": taskEventID})
+	case entry != nil:
+		result.Scheduled = entry
+		_, _ = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventCalendarCreated,
+			&models.CalendarCreatedPayload{
+				Provider:    string(entry.Provider),
+				ExternalID:  entry.ExternalEventID,
+				TaskEventID: taskEventID,
+				StartsAt:    entry.StartsAt.Format(time.RFC3339),
+				EndsAt:      entry.EndsAt.Format(time.RFC3339),
+			})
+	}
+
+	return result, nil
 }
 
-// RejectProposal marks the last proposed task as rejected.
+// RejectProposal rejects the goal's open proposal.
 func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reason string) error {
-	payload, _ := repository.MarshalPayload(map[string]string{"reason": reason})
-	return appendGoalEvent(ctx, s.eventRepo, s.eventsMgr, userID, goalID, models.EventTaskRejected, payload)
+	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > MaxMessageChars {
+		return invalidf("reason must be at most %d characters", MaxMessageChars)
+	}
+
+	if _, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID); err != nil {
+		return err
+	}
+
+	allEvents, err := s.eventRepo.ListAllByGoal(ctx, goalID)
+	if err != nil {
+		return fmt.Errorf("load goal events: %w", err)
+	}
+	task := CurrentTask(allEvents)
+	if task.Proposal == nil {
+		return fmt.Errorf("%w: there is no open proposal to reject", ErrConflict)
+	}
+	taskEventID := task.Proposal.GetID()
+
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskRejected,
+		map[string]string{"reason": reason, "task_event_id": taskEventID}); appendErr != nil {
+		return appendErr
+	}
+
+	if task.Accepted && s.scheduler != nil {
+		if cancelErr := s.scheduler.CancelForTask(ctx, userID, taskEventID); cancelErr != nil {
+			util.Log(ctx).WithError(cancelErr).Warn("failed to cancel calendar entry", "task_event_id", taskEventID)
+		}
+	}
+	return nil
 }
 
-// CompleteSession records a completed work session.
+// CompleteSession records a completed work session, optionally completing the open task.
 func (s *CoachService) CompleteSession(
 	ctx context.Context,
 	userID, goalID string,
@@ -165,38 +320,50 @@ func (s *CoachService) CompleteSession(
 	notes string,
 	taskCompleted bool,
 ) error {
-	sessionPayload, _ := repository.MarshalPayload(&models.SessionCompletedPayload{
-		DurationMinutes: durationMinutes,
-		Notes:           notes,
-	})
+	if durationMinutes < MinSessionMinutes || durationMinutes > MaxSessionMinutes {
+		return invalidf("duration_minutes must be between %d and %d", MinSessionMinutes, MaxSessionMinutes)
+	}
+	notes = strings.TrimSpace(notes)
+	if utf8.RuneCountInString(notes) > MaxNotesChars {
+		return invalidf("notes must be at most %d characters", MaxNotesChars)
+	}
 
-	if err := appendGoalEvent(
-		ctx,
-		s.eventRepo,
-		s.eventsMgr,
-		userID,
-		goalID,
-		models.EventSessionCompleted,
-		sessionPayload,
-	); err != nil {
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
+	if err != nil {
 		return err
+	}
+	if activeErr := requireActive(goal); activeErr != nil {
+		return activeErr
+	}
+
+	var taskEventID string
+	if taskCompleted {
+		allEvents, listErr := s.eventRepo.ListAllByGoal(ctx, goalID)
+		if listErr != nil {
+			return fmt.Errorf("load goal events: %w", listErr)
+		}
+		if task := CurrentTask(allEvents); task.Proposal != nil {
+			taskEventID = task.Proposal.GetID()
+		}
+	}
+
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventSessionCompleted,
+		&models.SessionCompletedPayload{
+			DurationMinutes: durationMinutes,
+			TaskEventID:     taskEventID,
+			Notes:           notes,
+		}); appendErr != nil {
+		return appendErr
 	}
 
 	if taskCompleted {
-		taskPayload, _ := repository.MarshalPayload(&models.TaskCompletedPayload{
-			Notes:         notes,
-			ActualMinutes: durationMinutes,
-		})
-		if err := appendGoalEvent(
-			ctx,
-			s.eventRepo,
-			s.eventsMgr,
-			userID,
-			goalID,
-			models.EventTaskCompleted,
-			taskPayload,
-		); err != nil {
-			return err
+		if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskCompleted,
+			&models.TaskCompletedPayload{
+				Notes:         notes,
+				ActualMinutes: durationMinutes,
+				TaskEventID:   taskEventID,
+			}); appendErr != nil {
+			return appendErr
 		}
 	}
 
@@ -205,107 +372,170 @@ func (s *CoachService) CompleteSession(
 
 // ReportBlocked records a blocker.
 func (s *CoachService) ReportBlocked(ctx context.Context, userID, goalID, description, category string) error {
-	payload, _ := repository.MarshalPayload(&models.BlockedReportedPayload{
-		Description: description,
-		Category:    category,
-	})
-	return appendGoalEvent(ctx, s.eventRepo, s.eventsMgr, userID, goalID, models.EventBlockedReported, payload)
+	description = strings.TrimSpace(description)
+	if description == "" {
+		return invalidf("description is required")
+	}
+	if utf8.RuneCountInString(description) > MaxMessageChars {
+		return invalidf("description must be at most %d characters", MaxMessageChars)
+	}
+	if utf8.RuneCountInString(category) > MaxCategoryChars {
+		return invalidf("category must be at most %d characters", MaxCategoryChars)
+	}
+
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
+	if err != nil {
+		return err
+	}
+	if activeErr := requireActive(goal); activeErr != nil {
+		return activeErr
+	}
+
+	_, err = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventBlockedReported,
+		&models.BlockedReportedPayload{Description: description, Category: strings.TrimSpace(category)})
+	return err
 }
 
 // GetEncouragement asks the LLM for effort recognition.
-func (s *CoachService) GetEncouragement(ctx context.Context, goalID string) (string, error) {
-	input, err := s.assembleCoachInput(ctx, goalID, "")
+func (s *CoachService) GetEncouragement(ctx context.Context, userID, goalID string) (string, error) {
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
-		return "", fmt.Errorf("assemble coach input: %w", err)
+		return "", err
+	}
+	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+		return "", quotaErr
+	}
+
+	input, err := assembleCoachInput(ctx, s.eventRepo, goal, "")
+	if err != nil {
+		return "", err
 	}
 
 	encouragement, err := s.coach.GenerateEncouragement(ctx, input)
 	if err != nil {
-		return "", fmt.Errorf("generate encouragement: %w", err)
+		return "", llmFailed(ctx, s.eventRepo, userID, goalID, "generate encouragement", err)
+	}
+
+	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID,
+		models.EventEncouragementGenerated, map[string]string{"text": encouragement}); appendErr != nil {
+		return "", appendErr
 	}
 
 	return encouragement, nil
 }
 
 // GetGoalDashboard returns all data needed for the goal dashboard view.
-func (s *CoachService) GetGoalDashboard(ctx context.Context, goalID string) (*GoalDashboard, error) {
-	goal, err := s.goalRepo.GetByID(ctx, goalID)
+func (s *CoachService) GetGoalDashboard(ctx context.Context, userID, goalID string) (*GoalDashboard, error) {
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
-		return nil, fmt.Errorf("get goal: %w", err)
+		return nil, err
 	}
 
-	progress, err := s.progressRepo.GetByGoalID(ctx, goalID)
+	allEvents, err := s.eventRepo.ListAllByGoal(ctx, goalID)
 	if err != nil {
-		progress = &models.ProgressProjection{}
+		return nil, fmt.Errorf("load goal events: %w", err)
 	}
+	progress, effort := BuildProjections(goalID, allEvents)
 
-	effort, err := s.effortRepo.GetByGoalID(ctx, goalID)
-	if err != nil {
-		effort = &models.EffortProjection{}
-	}
-
-	recentEvents, err := s.eventRepo.ListByGoal(ctx, goalID, recentEventsLimit)
-	if err != nil {
-		recentEvents = nil
-	}
-
-	signals := computeSignals(progress, effort)
-
-	return &GoalDashboard{
+	dashboard := &GoalDashboard{
 		Goal:         goal,
 		Progress:     progress,
 		Effort:       effort,
-		Signals:      signals,
-		RecentEvents: recentEvents,
-	}, nil
+		Signals:      computeSignals(progress, effort, time.Now()),
+		RecentEvents: tail(allEvents, recentEventsLimit),
+	}
+
+	if task := CurrentTask(allEvents); task.Proposal != nil {
+		p := decodeProposal(task.Proposal)
+		dashboard.CurrentTask = &CurrentTaskView{
+			TaskEventID:      task.Proposal.GetID(),
+			Description:      p.Description,
+			EstimatedMinutes: p.EstimatedMinutes,
+			Rationale:        p.Rationale,
+			Accepted:         task.Accepted,
+			ProposedAt:       task.Proposal.CreatedAt,
+		}
+	}
+
+	return dashboard, nil
 }
 
-// GoalDashboard aggregates all goal data for display.
-type GoalDashboard struct {
-	Goal         *models.Goal
-	Progress     *models.ProgressProjection
-	Effort       *models.EffortProjection
-	Signals      *models.DerivedSignals
-	RecentEvents []*models.Event
-}
-
-func (s *CoachService) assembleCoachInput(ctx context.Context, goalID, userMessage string) (*CoachInput, error) {
-	goal, err := s.goalRepo.GetByID(ctx, goalID)
+// assembleCoachInput builds LLM context from the goal's event log. Projections
+// are folded on read so the coach never sees a stale read model.
+func assembleCoachInput(
+	ctx context.Context,
+	eventRepo repository.EventRepository,
+	goal *models.Goal,
+	userMessage string,
+) (*CoachInput, error) {
+	allEvents, err := eventRepo.ListAllByGoal(ctx, goal.GetID())
 	if err != nil {
-		return nil, fmt.Errorf("get goal: %w", err)
+		return nil, fmt.Errorf("load goal events: %w", err)
 	}
-
-	progress, err := s.progressRepo.GetByGoalID(ctx, goalID)
-	if err != nil {
-		progress = &models.ProgressProjection{}
-	}
-
-	effort, err := s.effortRepo.GetByGoalID(ctx, goalID)
-	if err != nil {
-		effort = &models.EffortProjection{}
-	}
-
-	recentEvents, err := s.eventRepo.ListByGoal(ctx, goalID, recentEventsLimit)
-	if err != nil {
-		recentEvents = nil
-	}
-
-	signals := computeSignals(progress, effort)
+	progress, effort := BuildProjections(goal.GetID(), allEvents)
 
 	return &CoachInput{
 		Goal:         goal,
 		Progress:     progress,
 		Effort:       effort,
-		Signals:      signals,
-		RecentEvents: recentEvents,
+		Signals:      computeSignals(progress, effort, time.Now()),
+		RecentEvents: tail(allEvents, recentEventsLimit),
 		UserMessage:  userMessage,
 	}, nil
 }
 
-func computeSignals(progress *models.ProgressProjection, effort *models.EffortProjection) *models.DerivedSignals {
+// checkQuota enforces the per-user rolling-24h LLM call limit.
+// llmFailed meters a failed LLM call against the user's quota and returns
+// ErrUnavailable. Metering is best effort: the caller gets the LLM error either way.
+func llmFailed(ctx context.Context, eventRepo repository.EventRepository, userID, goalID, op string, err error) error {
+	util.Log(ctx).WithError(err).Error("LLM call failed", "operation", op, "goal_id", goalID)
+	if _, appendErr := appendGoalEvent(ctx, eventRepo, userID, goalID, models.EventLLMFailed,
+		map[string]string{"operation": op}); appendErr != nil {
+		util.Log(ctx).WithError(appendErr).Warn("could not meter failed LLM call")
+	}
+	return fmt.Errorf("%w: %s: %w", ErrUnavailable, op, err)
+}
+
+func checkQuota(ctx context.Context, eventRepo repository.EventRepository, userID string, quota int) error {
+	if quota <= 0 {
+		return nil
+	}
+	used, err := eventRepo.CountByUserTypesSince(ctx, userID, llmMeteredEvents, time.Now().Add(-quotaWindow))
+	if err != nil {
+		return fmt.Errorf("check llm quota: %w", err)
+	}
+	if used >= int64(quota) {
+		return fmt.Errorf("%w: daily coaching limit of %d reached", ErrRateLimited, quota)
+	}
+	return nil
+}
+
+func decodeProposal(e *models.Event) models.TaskProposedPayload {
+	var p models.TaskProposedPayload
+	if err := json.Unmarshal(e.Payload, &p); err != nil {
+		return models.TaskProposedPayload{}
+	}
+	return p
+}
+
+func clampEstimate(minutes int) int {
+	return min(max(minutes, minEstimateMinutes), maxEstimateMinutes)
+}
+
+func tail(events []*models.Event, n int) []*models.Event {
+	if len(events) <= n {
+		return events
+	}
+	return events[len(events)-n:]
+}
+
+func computeSignals(
+	progress *models.ProgressProjection,
+	effort *models.EffortProjection,
+	now time.Time,
+) *models.DerivedSignals {
 	signals := &models.DerivedSignals{}
 
-	// Effort level.
 	switch {
 	case effort.TotalTimeSpent > highEffortMinutes && effort.WorkSessions > highEffortSessions:
 		signals.EffortLevel = "high"
@@ -315,26 +545,22 @@ func computeSignals(progress *models.ProgressProjection, effort *models.EffortPr
 		signals.EffortLevel = "low"
 	}
 
-	// Progress rate.
 	activeDays := math.Max(float64(effort.ActiveDays), 1)
 	signals.ProgressRate = float64(progress.CompletedTasks) / activeDays
 
-	// Stuck signal.
 	signals.Stuck = signals.EffortLevel == "high" && progress.CompletedTasks == 0
 
-	// Momentum.
+	// "new" until the first session; afterwards momentum fades with time since the last one.
+	signals.Momentum = "new"
 	if effort.LastSessionAt != nil {
-		daysSinceLastSession := time.Since(*effort.LastSessionAt).Hours() / hoursPerDay
-		switch {
-		case daysSinceLastSession <= float64(risingMomentumDays):
-			signals.Momentum = "rising"
-		case daysSinceLastSession <= float64(steadyMomentumDays):
-			signals.Momentum = "steady"
-		default:
-			signals.Momentum = "fading"
-		}
-	} else {
 		signals.Momentum = "fading"
+		daysSince := now.Sub(*effort.LastSessionAt).Hours() / hoursPerDay
+		switch {
+		case daysSince <= float64(risingMomentumDays):
+			signals.Momentum = "rising"
+		case daysSince <= float64(steadyMomentumDays):
+			signals.Momentum = "steady"
+		}
 	}
 
 	return signals

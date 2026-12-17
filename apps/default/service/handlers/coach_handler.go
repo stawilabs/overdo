@@ -1,15 +1,12 @@
 package handlers
 
 import (
-	"encoding/json"
 	"net/http"
-
-	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/business"
 )
 
-// CoachHandler handles coach-related HTTP endpoints.
+// CoachHandler handles proposals, sessions, blockers and encouragement.
 type CoachHandler struct {
 	coachSvc *business.CoachService
 }
@@ -19,82 +16,127 @@ func NewCoachHandler(coachSvc *business.CoachService) *CoachHandler {
 	return &CoachHandler{coachSvc: coachSvc}
 }
 
-// RegisterRoutes registers coach routes on the given mux.
+// RegisterRoutes registers coach routes on mux.
 func (h *CoachHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/goals/{id}/propose", h.ProposeNextAction)
 	mux.HandleFunc("POST /api/v1/goals/{id}/accept", h.AcceptProposal)
 	mux.HandleFunc("POST /api/v1/goals/{id}/reject", h.RejectProposal)
 	mux.HandleFunc("GET /api/v1/goals/{id}/encourage", h.GetEncouragement)
+	mux.HandleFunc("POST /api/v1/goals/{id}/sessions/complete", h.CompleteSession)
+	mux.HandleFunc("POST /api/v1/goals/{id}/blocked", h.ReportBlocked)
 }
 
+// ProposeNextAction asks the coach for the next action.
 func (h *CoachHandler) ProposeNextAction(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-	goalID := r.PathValue("id")
-
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Message string `json:"message"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	proposal, err := h.coachSvc.ProposeNextAction(ctx, userID, goalID, req.Message)
-	if err != nil {
-		util.Log(ctx).WithError(err).Error("propose next action failed")
-		writeError(w, http.StatusInternalServerError, "failed to propose action")
+	if !decodeBody(w, r, &req, true) {
 		return
 	}
-
+	proposal, err := h.coachSvc.ProposeNextAction(r.Context(), uid, r.PathValue("id"), req.Message)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, proposal)
 }
 
+// AcceptProposal accepts the open proposal and schedules it when a calendar is connected.
 func (h *CoachHandler) AcceptProposal(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-	goalID := r.PathValue("id")
-
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		DurationMinutes int `json:"duration_minutes"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeBody(w, r, &req, true) {
 		return
 	}
-
-	if err := h.coachSvc.AcceptProposal(ctx, userID, goalID, req.DurationMinutes); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to accept proposal")
+	result, err := h.coachSvc.AcceptProposal(r.Context(), uid, r.PathValue("id"), req.DurationMinutes)
+	if err != nil {
+		writeServiceError(w, r, err)
 		return
 	}
-
-	writeJSON(w, http.StatusOK, map[string]bool{"accepted": true})
+	writeJSON(w, http.StatusOK, result)
 }
 
+// RejectProposal rejects the open proposal.
 func (h *CoachHandler) RejectProposal(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	userID := getUserID(ctx)
-	goalID := r.PathValue("id")
-
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
-
-	if err := h.coachSvc.RejectProposal(ctx, userID, goalID, req.Reason); err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to reject proposal")
+	if !decodeBody(w, r, &req, true) {
 		return
 	}
-
+	if err := h.coachSvc.RejectProposal(r.Context(), uid, r.PathValue("id"), req.Reason); err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"rejected": true})
 }
 
+// GetEncouragement returns effort-based recognition.
 func (h *CoachHandler) GetEncouragement(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	goalID := r.PathValue("id")
-
-	encouragement, err := h.coachSvc.GetEncouragement(ctx, goalID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to generate encouragement")
+	uid, ok := requireUser(w, r)
+	if !ok {
 		return
 	}
+	text, err := h.coachSvc.GetEncouragement(r.Context(), uid, r.PathValue("id"))
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"encouragement": text})
+}
 
-	writeJSON(w, http.StatusOK, map[string]string{"encouragement": encouragement})
+// CompleteSession records a work session.
+func (h *CoachHandler) CompleteSession(w http.ResponseWriter, r *http.Request) {
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		DurationMinutes int    `json:"duration_minutes"`
+		Notes           string `json:"notes"`
+		TaskCompleted   bool   `json:"task_completed"`
+	}
+	if !decodeBody(w, r, &req, false) {
+		return
+	}
+	if err := h.coachSvc.CompleteSession(r.Context(), uid, r.PathValue("id"),
+		req.DurationMinutes, req.Notes, req.TaskCompleted); err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"completed": true})
+}
+
+// ReportBlocked records a blocker.
+func (h *CoachHandler) ReportBlocked(w http.ResponseWriter, r *http.Request) {
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Description string `json:"description"`
+		Category    string `json:"category"`
+	}
+	if !decodeBody(w, r, &req, false) {
+		return
+	}
+	if err := h.coachSvc.ReportBlocked(r.Context(), uid, r.PathValue("id"), req.Description, req.Category); err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"reported": true})
 }

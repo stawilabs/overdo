@@ -1,6 +1,19 @@
 package config
 
-import "github.com/pitabwire/frame/v2/config"
+import (
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/pitabwire/frame/v3/config"
+)
+
+const (
+	tokenEncryptionKeyBytes = 32
+	minStateSecretBytes     = 32
+)
 
 // Config holds all configuration for the Overdo service.
 type Config struct {
@@ -16,18 +29,149 @@ type Config struct {
 	MicrosoftClientSecret string `env:"MICROSOFT_CLIENT_SECRET"`
 	MicrosoftRedirectURI  string `env:"MICROSOFT_REDIRECT_URI"`
 
-	// Token encryption key (32-byte hex-encoded).
+	// TokenEncryptionKey encrypts calendar OAuth tokens at rest (32-byte hex-encoded).
 	TokenEncryptionKey string `env:"TOKEN_ENCRYPTION_KEY"`
 
-	// LLM configuration.
-	AnthropicAPIKey string `env:"ANTHROPIC_API_KEY"`
+	// OAuthStateSecret signs the calendar OAuth "state" parameter (hex-encoded, >= 32 bytes).
+	OAuthStateSecret string `env:"OAUTH_STATE_SECRET"`
+	// OAuthStateTTL bounds how long a calendar connect link stays valid.
+	OAuthStateTTL time.Duration `env:"OAUTH_STATE_TTL" envDefault:"15m"`
+
+	// LLM configuration. Any OpenAI-compatible Chat Completions endpoint works.
+	LLMAPIKey  string `env:"LLM_API_KEY"`
+	LLMBaseURL string `env:"LLM_BASE_URL"` // empty → https://api.openai.com/v1
+	// LLMModel is used for proposals and reviews.
+	LLMModel string `env:"LLM_MODEL"`
+	// LLMFastModel is used for encouragement; defaults to LLMModel.
+	LLMFastModel string `env:"LLM_FAST_MODEL"`
+	// LLMRequestTimeout is the client-level timeout for one LLM call.
+	LLMRequestTimeout time.Duration `env:"LLM_REQUEST_TIMEOUT" envDefault:"45s"`
+	// LLMMaxRetries is the SDK retry count for transient LLM failures.
+	LLMMaxRetries int `env:"LLM_MAX_RETRIES" envDefault:"2"`
+	// LLMJSONMode requests response_format=json_object. Disable for endpoints that reject it.
+	LLMJSONMode bool `env:"LLM_JSON_MODE" envDefault:"true"`
+
+	// LLMDailyCallsPerUser caps LLM-backed requests per user per rolling 24h (0 disables).
+	LLMDailyCallsPerUser int `env:"LLM_DAILY_CALLS_PER_USER" envDefault:"60"`
+
+	// CalendarHTTPTimeout bounds every call to Google/Microsoft.
+	CalendarHTTPTimeout time.Duration `env:"CALENDAR_HTTP_TIMEOUT" envDefault:"15s"`
+
+	// HTTPRequestTimeout bounds every inbound API request.
+	HTTPRequestTimeout time.Duration `env:"HTTP_REQUEST_TIMEOUT" envDefault:"90s"`
 
 	// Review defaults.
 	DefaultReviewFrequency    string `env:"DEFAULT_REVIEW_FREQUENCY"     envDefault:"weekly"`
 	DefaultReviewSessionCount int    `env:"DEFAULT_REVIEW_SESSION_COUNT" envDefault:"5"`
 
-	// Scheduler defaults.
+	// SchedulerSearchWindowDays is how many days ahead to look for a free working slot.
 	SchedulerSearchWindowDays int `env:"SCHEDULER_SEARCH_WINDOW_DAYS" envDefault:"7"`
-	SchedulerMaxSearchDays    int `env:"SCHEDULER_MAX_SEARCH_DAYS"    envDefault:"28"`
-	SchedulerSlotAlignMinutes int `env:"SCHEDULER_SLOT_ALIGN_MINUTES" envDefault:"30"`
+}
+
+// FastModel returns the model for low-stakes generations.
+func (c *Config) FastModel() string {
+	if c.LLMFastModel != "" {
+		return c.LLMFastModel
+	}
+	return c.LLMModel
+}
+
+// EncryptionKey decodes and validates TokenEncryptionKey.
+func (c *Config) EncryptionKey() ([]byte, error) {
+	key, err := hex.DecodeString(strings.TrimSpace(c.TokenEncryptionKey))
+	if err != nil {
+		return nil, fmt.Errorf("TOKEN_ENCRYPTION_KEY must be hex: %w", err)
+	}
+	if len(key) != tokenEncryptionKeyBytes {
+		return nil, fmt.Errorf(
+			"TOKEN_ENCRYPTION_KEY must decode to %d bytes, got %d",
+			tokenEncryptionKeyBytes,
+			len(key),
+		)
+	}
+	if isAllZero(key) {
+		return nil, errors.New("TOKEN_ENCRYPTION_KEY must not be all zeros")
+	}
+	return key, nil
+}
+
+// StateSecret decodes and validates OAuthStateSecret.
+func (c *Config) StateSecret() ([]byte, error) {
+	secret, err := hex.DecodeString(strings.TrimSpace(c.OAuthStateSecret))
+	if err != nil {
+		return nil, fmt.Errorf("OAUTH_STATE_SECRET must be hex: %w", err)
+	}
+	if len(secret) < minStateSecretBytes {
+		return nil, fmt.Errorf("OAUTH_STATE_SECRET must decode to at least %d bytes", minStateSecretBytes)
+	}
+	if isAllZero(secret) {
+		return nil, errors.New("OAUTH_STATE_SECRET must not be all zeros")
+	}
+	return secret, nil
+}
+
+// CalendarEnabled reports whether any calendar provider is configured.
+func (c *Config) CalendarEnabled() bool {
+	return c.GoogleClientID != "" || c.MicrosoftClientID != ""
+}
+
+// ValidateRuntime checks the configuration the serving process needs. It is
+// strict so that a misconfigured deploy fails at start instead of at first use.
+func (c *Config) ValidateRuntime() error {
+	var errs []error
+
+	if strings.TrimSpace(c.LLMAPIKey) == "" {
+		errs = append(errs, errors.New("LLM_API_KEY is required"))
+	}
+	if strings.TrimSpace(c.LLMModel) == "" {
+		errs = append(errs, errors.New("LLM_MODEL is required"))
+	}
+	if c.LLMRequestTimeout <= 0 {
+		errs = append(errs, errors.New("LLM_REQUEST_TIMEOUT must be positive"))
+	}
+	if c.LLMDailyCallsPerUser < 0 {
+		errs = append(errs, errors.New("LLM_DAILY_CALLS_PER_USER must not be negative"))
+	}
+	if c.SchedulerSearchWindowDays <= 0 {
+		errs = append(errs, errors.New("SCHEDULER_SEARCH_WINDOW_DAYS must be positive"))
+	}
+
+	if c.CalendarEnabled() {
+		errs = append(errs, c.validateCalendar()...)
+	}
+
+	return errors.Join(errs...)
+}
+
+func (c *Config) validateCalendar() []error {
+	var errs []error
+	if _, err := c.EncryptionKey(); err != nil {
+		errs = append(errs, err)
+	}
+	if _, err := c.StateSecret(); err != nil {
+		errs = append(errs, err)
+	}
+	if c.OAuthStateTTL <= 0 {
+		errs = append(errs, errors.New("OAUTH_STATE_TTL must be positive"))
+	}
+	if c.GoogleClientID != "" && (c.GoogleClientSecret == "" || c.GoogleRedirectURI == "") {
+		errs = append(
+			errs,
+			errors.New("GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI are required with GOOGLE_CLIENT_ID"),
+		)
+	}
+	if c.MicrosoftClientID != "" && (c.MicrosoftClientSecret == "" || c.MicrosoftRedirectURI == "") {
+		errs = append(errs,
+			errors.New("MICROSOFT_CLIENT_SECRET and MICROSOFT_REDIRECT_URI are required with MICROSOFT_CLIENT_ID"))
+	}
+	return errs
+}
+
+func isAllZero(b []byte) bool {
+	for _, v := range b {
+		if v != 0 {
+			return false
+		}
+	}
+	return true
 }

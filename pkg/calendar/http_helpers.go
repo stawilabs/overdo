@@ -31,8 +31,8 @@ func exchangeOAuthToken(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("token request failed (%d): %s", resp.StatusCode, body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+		return nil, fmt.Errorf("token request failed (%d): %s", resp.StatusCode, truncate(body))
 	}
 
 	var tokenResp struct {
@@ -55,11 +55,24 @@ func exchangeOAuthToken(
 
 // authorizedGET performs an authenticated GET and returns the response body on success.
 func authorizedGET(ctx context.Context, client *http.Client, apiURL, accessToken string) ([]byte, error) {
+	return authorizedGETWithHeaders(ctx, client, apiURL, accessToken, nil)
+}
+
+// authorizedGETWithHeaders is authorizedGET with extra request headers.
+func authorizedGETWithHeaders(
+	ctx context.Context,
+	client *http.Client,
+	apiURL, accessToken string,
+	headers map[string]string,
+) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
 	}
 	req.Header.Set(headerAuthorization, bearerPrefix+accessToken)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -67,12 +80,12 @@ func authorizedGET(ctx context.Context, client *http.Client, apiURL, accessToken
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("request failed (%d): %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("request failed (%d): %s", resp.StatusCode, truncate(body))
 	}
 	return body, nil
 }
@@ -108,37 +121,25 @@ func authorizedJSONRequest(
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return 0, nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		body = truncate(body)
 	}
 	return resp.StatusCode, body, nil
 }
 
-// busyPeriod is a time range when the calendar is busy.
-type busyPeriod struct {
-	Start time.Time `json:"start"`
-	End   time.Time `json:"end"`
-}
+// maxResponseBytes caps provider response bodies read into memory.
+const maxResponseBytes = 4 << 20
 
-// findFreeWindows computes available slots between busy periods.
-func findFreeWindows(start, end time.Time, busy []busyPeriod, durationMinutes int) []TimeSlot {
-	duration := time.Duration(durationMinutes) * time.Minute
-	var slots []TimeSlot
+// maxErrorBodyBytes caps provider error bodies kept in error messages.
+const maxErrorBodyBytes = 512
 
-	cursor := start
-	for _, b := range busy {
-		if b.Start.After(cursor) && b.Start.Sub(cursor) >= duration {
-			slots = append(slots, TimeSlot{Start: cursor, End: cursor.Add(duration)})
-		}
-		if b.End.After(cursor) {
-			cursor = b.End
-		}
+func truncate(body []byte) []byte {
+	if len(body) > maxErrorBodyBytes {
+		return body[:maxErrorBodyBytes]
 	}
-
-	if end.Sub(cursor) >= duration {
-		slots = append(slots, TimeSlot{Start: cursor, End: cursor.Add(duration)})
-	}
-
-	return slots
+	return body
 }
