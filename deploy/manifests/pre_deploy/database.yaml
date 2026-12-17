@@ -1,0 +1,53 @@
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Database
+metadata:
+  name: overdo
+  namespace: datastore
+spec:
+  name: overdo
+  owner: overdo-overdo
+  cluster:
+    name: hub
+  extensions:
+    - name: uuid-ossp
+      ensure: present
+    - name: pg_trgm
+      ensure: present
+    - name: btree_gin
+      ensure: present
+    - name: btree_gist
+      ensure: present
+
+---
+apiVersion: external-secrets.io/v1alpha1
+kind: PushSecret
+metadata:
+  name: datastore-hub-overdo-overdo-blue
+  namespace: datastore
+  labels:
+    database.antinvestor.com/password-rotation: enabled
+  annotations:
+    fluxcd.io/ignore: |
+      spec.selector.secret.name
+      metadata.labels
+spec:
+  refreshInterval: 1m
+  secretStoreRefs:
+    - name: vault-backend
+      kind: ClusterSecretStore
+  selector:
+    secret:
+      name: overdo-overdo-blue
+  data:
+    - match:
+        secretKey: username
+        remoteRef:
+          remoteKey: database/overdo
+          property: username
+    - match:
+        secretKey: password
+        remoteRef:
+          remoteKey: database/overdo
+          property: password
+  deletionPolicy: None

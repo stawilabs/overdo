@@ -1,0 +1,51 @@
+package repository
+
+import (
+	"context"
+
+	"github.com/pitabwire/frame/v2/datastore"
+	"github.com/pitabwire/frame/v2/datastore/pool"
+	"github.com/pitabwire/frame/v2/workerpool"
+
+	"stawi.org/overdo/apps/default/service/models"
+)
+
+// UserPreferencesRepository handles user preferences operations.
+type UserPreferencesRepository interface {
+	Create(ctx context.Context, prefs *models.UserPreferences) error
+	GetByUserID(ctx context.Context, userID string) (*models.UserPreferences, error)
+	Update(ctx context.Context, prefs *models.UserPreferences, fields ...string) (int64, error)
+}
+
+type userPreferencesRepository struct {
+	datastore.BaseRepository[*models.UserPreferences]
+}
+
+// NewUserPreferencesRepository creates a user preferences repository.
+func NewUserPreferencesRepository(
+	ctx context.Context,
+	dbPool pool.Pool,
+	workMan workerpool.Manager,
+) UserPreferencesRepository {
+	return &userPreferencesRepository{
+		BaseRepository: datastore.NewBaseRepository[*models.UserPreferences](
+			ctx, dbPool, workMan, func() *models.UserPreferences { return &models.UserPreferences{} },
+		),
+	}
+}
+
+func (r *userPreferencesRepository) Create(ctx context.Context, prefs *models.UserPreferences) error {
+	return r.BaseRepository.Create(ctx, prefs)
+}
+
+func (r *userPreferencesRepository) GetByUserID(ctx context.Context, userID string) (*models.UserPreferences, error) {
+	return r.BaseRepository.GetLastestBy(ctx, map[string]any{"user_id": userID})
+}
+
+func (r *userPreferencesRepository) Update(
+	ctx context.Context,
+	prefs *models.UserPreferences,
+	fields ...string,
+) (int64, error) {
+	return r.BaseRepository.Update(ctx, prefs, fields...)
+}

@@ -1,0 +1,231 @@
+---
+apiVersion: helm.toolkit.fluxcd.io/v2
+kind: HelmRelease
+metadata:
+  name: service-overdo
+  labels:
+    reconcile.fluxcd.io/watch: Enabled
+spec:
+  interval: 3h
+  chart:
+    spec:
+      chart: colony
+      version: 1.6.7
+      sourceRef:
+        kind: HelmRepository
+        name: antinvestor
+        namespace: flux-system
+      interval: 15m
+  install:
+    remediation:
+      retries: -1
+  upgrade:
+    remediation:
+      remediateLastFailure: false
+  values:
+    image:
+      repository: ghcr.io/stawi-org/overdo # {"$imagepolicy": "overdo:service-overdo:name"}
+      tag: v0.1.0 # {"$imagepolicy": "overdo:service-overdo:tag"}
+      pullPolicy: IfNotPresent
+      pullSecrets:
+        - name: ghcr-auth
+
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        cpu: 500m
+        memory: 512Mi
+
+    service:
+      http:
+        enabled: true
+        appProtocol: kubernetes.io/h2c
+        port: 80
+        targetPort: 8080
+
+    livenessProbe:
+      httpGet:
+        path: /healthz
+        port: 8080
+      initialDelaySeconds: 30
+      periodSeconds: 10
+      timeoutSeconds: 5
+      failureThreshold: 3
+
+    readinessProbe:
+      httpGet:
+        path: /healthz
+        port: 8080
+      initialDelaySeconds: 5
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 3
+
+    startupProbe:
+      httpGet:
+        path: /healthz
+        port: 8080
+      initialDelaySeconds: 10
+      periodSeconds: 5
+      timeoutSeconds: 3
+      failureThreshold: 30
+
+    autoscaling:
+      enabled: true
+      minReplicas: 2
+      maxReplicas: 5
+      targetCPUUtilizationPercentage: 80
+      targetMemoryUtilizationPercentage: 80
+
+    oauth2:
+      enabled: false
+
+    opentelemetry:
+      enabled: true
+      serviceName: "overdo"
+
+    gateway:
+      enabled: true
+      hostname: "overdo.stawi.dev"
+      parentRef:
+        namespace: gateway
+      cors:
+        enabled: true
+        allowOrigins:
+          - "https://overdo.stawi.org"
+          - "https://overdo.stawi.dev"
+          - "http://localhost:5173"
+          - "http://localhost:8080"
+        allowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        allowHeaders:
+          - Authorization
+          - Content-Type
+          - Accept
+          - Origin
+          - X-Requested-With
+        exposeHeaders:
+          - Content-Type
+          - Authorization
+        allowCredentials: true
+        maxAge: 86400
+
+    externalDNS:
+      enabled: true
+
+    fluxcd:
+      imagePolicy:
+        semver:
+          range: ">=v0.1.0"
+
+    migration:
+      enabled: true
+      args: ["migrate"]
+      env:
+        - name: DO_MIGRATION
+          value: "true"
+        - name: DATABASE_USERNAME
+          valueFrom:
+            secretKeyRef:
+              name: db-credentials-overdo
+              key: username
+        - name: DATABASE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: db-credentials-overdo
+              key: password
+        - name: DATABASE_URL
+          value: "postgresql://$(DATABASE_USERNAME):$(DATABASE_PASSWORD)@pooler-rw.datastore.svc:5432/overdo?sslmode=require"
+
+    networkPolicy:
+      enabled: true
+      ingressNamespace: system-gateway
+      datastoreNamespace: datastore
+      telemetryNamespace: telemetry
+      allowExternalEgress: true
+
+    env:
+      - name: APP_NAME
+        value: "overdo"
+      - name: APP_ENVIRONMENT
+        value: "production"
+      - name: HTTP_PORT
+        value: ":8080"
+      # Database
+      - name: DATABASE_USERNAME
+        valueFrom:
+          secretKeyRef:
+            name: db-credentials-overdo
+            key: username
+      - name: DATABASE_PASSWORD
+        valueFrom:
+          secretKeyRef:
+            name: db-credentials-overdo
+            key: password
+      - name: DATABASE_URL
+        value: "postgresql://$(DATABASE_USERNAME):$(DATABASE_PASSWORD)@pooler-rw.datastore.svc:5432/overdo?sslmode=require"
+      - name: REPLICA_DATABASE_URL
+        value: "postgresql://$(DATABASE_USERNAME):$(DATABASE_PASSWORD)@pooler-ro.datastore.svc:5432/overdo?sslmode=require"
+      - name: DATABASE_MIGRATE
+        value: "true"
+      # NATS
+      - name: NATS_CREDENTIALS_FILE
+        value: "/var/run/nats/user.creds"
+      - name: EVENTS_QUEUE_URL
+        value: "nats://core-queue-headless.queue-system.svc.cluster.local:4222?subject=svc.overdo.internal._queue&consumer_durable_name=svc_overdo_internal_queue&stream_name=svc_overdo&stream_subjects=svc.overdo.%3E&jetstream=true&stream_retention=workqueue&stream_storage=file"
+      - name: EVENTS_QUEUE_NAME
+        value: "overdo-events"
+      # LLM
+      - name: ANTHROPIC_API_KEY
+        valueFrom:
+          secretKeyRef:
+            name: overdo-secrets
+            key: anthropic-api-key
+      # Token encryption
+      - name: TOKEN_ENCRYPTION_KEY
+        valueFrom:
+          secretKeyRef:
+            name: overdo-secrets
+            key: token-encryption-key
+      # Google Calendar
+      - name: GOOGLE_CLIENT_ID
+        valueFrom:
+          secretKeyRef:
+            name: overdo-secrets
+            key: google-client-id
+      - name: GOOGLE_CLIENT_SECRET
+        valueFrom:
+          secretKeyRef:
+            name: overdo-secrets
+            key: google-client-secret
+      - name: GOOGLE_REDIRECT_URI
+        value: "https://overdo.stawi.dev/auth/google/callback"
+      # Microsoft Calendar
+      - name: MICROSOFT_CLIENT_ID
+        valueFrom:
+          secretKeyRef:
+            name: overdo-secrets
+            key: microsoft-client-id
+      - name: MICROSOFT_CLIENT_SECRET
+        valueFrom:
+          secretKeyRef:
+            name: overdo-secrets
+            key: microsoft-client-secret
+      - name: MICROSOFT_REDIRECT_URI
+        value: "https://overdo.stawi.dev/auth/microsoft/callback"
+
+    volumes:
+      - name: nats-creds
+        secret:
+          secretName: service-overdo-nats-user-creds
+    volumeMounts:
+      - name: nats-creds
+        mountPath: /var/run/nats
+        readOnly: true

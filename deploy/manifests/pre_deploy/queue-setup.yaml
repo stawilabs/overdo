@@ -1,0 +1,47 @@
+---
+# NATS Account for overdo namespace
+apiVersion: nats.io/v1alpha2
+kind: Account
+metadata:
+  name: overdo
+  namespace: queue-system
+spec:
+  name: overdo
+  server: core-queue
+
+---
+# NATS User for overdo service
+apiVersion: nats.io/v1alpha2
+kind: User
+metadata:
+  name: service-overdo
+  namespace: queue-system
+spec:
+  account: overdo
+  server: core-queue
+  credentialsSecret:
+    name: service-overdo-nats-user-creds
+    namespace: overdo
+
+---
+# NATS Stream for overdo events
+apiVersion: jetstream.nats.io/v1beta2
+kind: Stream
+metadata:
+  name: svc-overdo
+  namespace: queue-system
+spec:
+  name: svc_overdo
+  subjects:
+    - "svc.overdo.>"
+  retention: workqueue
+  storage: file
+  maxAge: 72h
+  replicas: 1
+  account: overdo
+  servers:
+    - nats://core-queue-headless:4222
+  creds:
+    secret:
+      name: service-overdo-nats-user-creds
+      key: user.creds
