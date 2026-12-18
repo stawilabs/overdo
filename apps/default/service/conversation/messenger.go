@@ -1,0 +1,98 @@
+// Package conversation lets Overdo talk to people through the notification
+// service. It contains nothing specific to any chat product.
+package conversation
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"time"
+
+	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
+	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
+	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"github.com/antinvestor/common/v3"
+	"github.com/antinvestor/common/v3/connection"
+	"github.com/antinvestor/common/v3/servicecatalog"
+	"github.com/pitabwire/frame/v3/client"
+)
+
+// Messenger delivers a reply to a user over one of their channels.
+type Messenger interface {
+	// Send queues text for userID on channel; messageID makes the send idempotent.
+	Send(ctx context.Context, userID, channel, messageID, text string) error
+}
+
+type messenger struct {
+	client         notificationv1connect.NotificationServiceClient
+	routes         map[string]string
+	defaultChannel string
+}
+
+// NewMessenger returns a Messenger that sends through the notification service.
+// routes maps a channel to its notification route; a channel without a route
+// is sent over defaultChannel.
+func NewMessenger(
+	notifier notificationv1connect.NotificationServiceClient,
+	routes map[string]string,
+	defaultChannel string,
+) Messenger {
+	return &messenger{client: notifier, routes: routes, defaultChannel: defaultChannel}
+}
+
+func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text string) error {
+	if _, ok := m.routes[channel]; !ok {
+		channel = m.defaultChannel
+	}
+
+	stream, err := m.client.Send(ctx, &notificationv1.SendRequest{
+		Data: []*notificationv1.Notification{{
+			Id:          messageID,
+			Recipient:   &commonv1.ContactLink{ProfileId: userID},
+			Type:        channel,
+			Data:        text,
+			RouteId:     m.routes[channel],
+			OutBound:    true,
+			AutoRelease: true,
+		}},
+	})
+	if err != nil {
+		return fmt.Errorf("send notification: %w", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	// The call only completes once the stream has been drained.
+	for {
+		if _, recvErr := stream.Receive(); recvErr != nil {
+			if errors.Is(recvErr, io.EOF) {
+				return nil
+			}
+			return fmt.Errorf("send notification: %w", recvErr)
+		}
+	}
+}
+
+// NotificationConfig is the configuration NewNotificationClient needs: the
+// service address and timeout plus the OAuth2 client-credential settings that
+// Frame's OIDC configuration already carries.
+type NotificationConfig interface {
+	common.OAuth2ClientConfig
+	common.OAuth2AudienceBaseURLConfig
+}
+
+// NewNotificationClient builds the notification service client. It
+// authenticates with the service's OAuth2 client credentials; timeout bounds
+// every call and is set once, on the HTTP client.
+func NewNotificationClient(
+	ctx context.Context,
+	cfg NotificationConfig,
+	endpoint string,
+	timeout time.Duration,
+) (notificationv1connect.NotificationServiceClient, error) {
+	httpClient := client.NewHTTPClient(ctx, client.WithHTTPTimeout(timeout))
+	return connection.NewServiceClient(ctx, cfg, common.ServiceTarget{
+		Endpoint:  endpoint,
+		ServiceID: servicecatalog.ServiceNotification,
+	}, notificationv1connect.NewNotificationServiceClient, common.WithHTTPClient(httpClient))
+}

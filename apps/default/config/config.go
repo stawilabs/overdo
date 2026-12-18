@@ -51,8 +51,27 @@ type Config struct {
 	// LLMJSONMode requests response_format=json_object. Disable for endpoints that reject it.
 	LLMJSONMode bool `env:"LLM_JSON_MODE" envDefault:"true"`
 
-	// LLMDailyCallsPerUser caps LLM-backed requests per user per rolling 24h (0 disables).
-	LLMDailyCallsPerUser int `env:"LLM_DAILY_CALLS_PER_USER" envDefault:"60"`
+	// LLMDailyCallsPerUser caps LLM calls per user per UTC day, however they
+	// arrive (0 disables). Conversations and the REST API share it.
+	LLMDailyCallsPerUser int `env:"LLM_DAILY_CALLS_PER_USER" envDefault:"30"`
+
+	// Conversations: Overdo talks to people only through the notification service.
+	ConversationsEnabled bool `env:"CONVERSATIONS_ENABLED" envDefault:"false"`
+	// NotificationServiceURI is the notification service address.
+	NotificationServiceURI string `env:"NOTIFICATION_SERVICE_URI"`
+	// NotificationHTTPTimeout is the client-level timeout of every notification call.
+	NotificationHTTPTimeout time.Duration `env:"NOTIFICATION_HTTP_TIMEOUT" envDefault:"10s"`
+	// ChannelRoutes maps a channel to its notification route: "chat=overdo-chat,sms=overdo-sms".
+	ChannelRoutes string `env:"CHANNEL_ROUTES" envDefault:"chat=overdo-chat"`
+	// DefaultChannel is used for users without a channel and for unknown channels.
+	DefaultChannel string `env:"DEFAULT_CHANNEL" envDefault:"chat"`
+	// QueueConversationInboundURI is the queue inbound messages arrive on.
+	QueueConversationInboundURI string `env:"QUEUE_CONVERSATION_INBOUND_URI" envDefault:"mem://overdo.conversation.inbound"`
+	// ConversationInboundLimit caps inbound messages per user per ConversationInboundWindow.
+	ConversationInboundLimit  int           `env:"CONVERSATION_INBOUND_LIMIT"  envDefault:"20"`
+	ConversationInboundWindow time.Duration `env:"CONVERSATION_INBOUND_WINDOW" envDefault:"10m"`
+	// ConversationPartitions lists the "<tenant>/<partition>" pairs conversations run in.
+	ConversationPartitions []string `env:"CONVERSATION_PARTITIONS" envDefault:"9bsv0s0hijjg02z5lbjg/9bsv0s0hijjg02qk7l1g" envSeparator:","`
 
 	// CalendarHTTPTimeout bounds every call to Google/Microsoft.
 	CalendarHTTPTimeout time.Duration `env:"CALENDAR_HTTP_TIMEOUT" envDefault:"15s"`
@@ -110,6 +129,24 @@ func (c *Config) StateSecret() ([]byte, error) {
 	return secret, nil
 }
 
+// ChannelRouteMap parses ChannelRoutes into channel -> route.
+func (c *Config) ChannelRouteMap() (map[string]string, error) {
+	routes := make(map[string]string)
+	for _, pair := range strings.Split(c.ChannelRoutes, ",") {
+		pair = strings.TrimSpace(pair)
+		if pair == "" {
+			continue
+		}
+		channel, route, ok := strings.Cut(pair, "=")
+		channel, route = strings.TrimSpace(channel), strings.TrimSpace(route)
+		if !ok || channel == "" || route == "" {
+			return nil, fmt.Errorf("CHANNEL_ROUTES entry %q must be channel=route", pair)
+		}
+		routes[channel] = route
+	}
+	return routes, nil
+}
+
 // CalendarEnabled reports whether any calendar provider is configured.
 func (c *Config) CalendarEnabled() bool {
 	return c.GoogleClientID != "" || c.MicrosoftClientID != ""
@@ -139,8 +176,53 @@ func (c *Config) ValidateRuntime() error {
 	if c.CalendarEnabled() {
 		errs = append(errs, c.validateCalendar()...)
 	}
+	if c.ConversationsEnabled {
+		errs = append(errs, c.validateConversations()...)
+	}
 
 	return errors.Join(errs...)
+}
+
+func (c *Config) validateConversations() []error {
+	var errs []error
+	if strings.TrimSpace(c.NotificationServiceURI) == "" {
+		errs = append(errs, errors.New("NOTIFICATION_SERVICE_URI is required when conversations are enabled"))
+	}
+	if c.NotificationHTTPTimeout <= 0 {
+		errs = append(errs, errors.New("NOTIFICATION_HTTP_TIMEOUT must be positive"))
+	}
+	routes, err := c.ChannelRouteMap()
+	switch {
+	case err != nil:
+		errs = append(errs, err)
+	case routes[c.DefaultChannel] == "":
+		errs = append(errs, fmt.Errorf("CHANNEL_ROUTES has no route for DEFAULT_CHANNEL %q", c.DefaultChannel))
+	}
+	if c.ConversationInboundLimit <= 0 || c.ConversationInboundWindow <= 0 {
+		errs = append(errs, errors.New("CONVERSATION_INBOUND_LIMIT and CONVERSATION_INBOUND_WINDOW must be positive"))
+	}
+	if len(c.ConversationPartitions) == 0 {
+		errs = append(errs, errors.New("CONVERSATION_PARTITIONS is required when conversations are enabled"))
+	}
+	for _, p := range c.ConversationPartitions {
+		tenant, partition, ok := strings.Cut(p, "/")
+		if !ok || tenant == "" || partition == "" {
+			errs = append(errs, fmt.Errorf("CONVERSATION_PARTITIONS entry %q must be tenant/partition", p))
+		}
+	}
+	if strings.HasPrefix(strings.TrimSpace(c.QueueConversationInboundURI), "mem://") && c.inDeployedEnvironment() {
+		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI must not be mem:// in staging or production"))
+	}
+	return errs
+}
+
+func (c *Config) inDeployedEnvironment() bool {
+	switch strings.ToLower(strings.TrimSpace(c.Environment())) {
+	case "staging", "production", "prod":
+		return true
+	default:
+		return false
+	}
 }
 
 func (c *Config) validateCalendar() []error {
