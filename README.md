@@ -40,4 +40,9 @@ Publishing a `v*.*.*` tag builds `ghcr.io/stawilabs/overdo` (`.github/workflows/
 | `POST /api/v1/goals/{id}/reviews/{start,submit}` | Periodic review (LLM) |
 | `GET`/`PUT /api/v1/preferences` | Timezone, working hours and days, review cadence |
 | `POST /api/v1/calendar/{connect,disconnect}`, `GET /api/v1/calendar/upcoming` | Calendar (when configured) |
-| `GET /auth/{google,microsoft}/callback` | OAuth callbacks (anonymous; signed state) |
+| `POST /api/v1/calendar/callback` | Finish connecting: `{provider, code, state}` |
+
+Connecting a calendar: `connect` returns the provider's `auth_url`. The provider redirects the browser to
+`GOOGLE_REDIRECT_URI` / `MICROSOFT_REDIRECT_URI`, a page of the client app, which posts the `code` and `state`
+from that URL to `/api/v1/calendar/callback` with the same user's token. A state started by another user is
+refused, so a shared link cannot attach someone's calendar to another account.

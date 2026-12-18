@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"net/http"
-	"strings"
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/client"
@@ -105,19 +104,11 @@ func main() {
 	}
 }
 
-// requireAuthentication verifies the bearer JWT on every application route
-// except the OAuth provider redirects, which carry a signed state instead.
+// requireAuthentication verifies the bearer JWT on every application route.
 // Frame serves /healthz, /livez and /readyz outside this handler chain.
 func requireAuthentication(authenticator security.Authenticator) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		authed := httptor.AuthenticationMiddleware(next, authenticator)
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, handlers.OAuthCallbackPrefix) {
-				next.ServeHTTP(w, r)
-				return
-			}
-			authed.ServeHTTP(w, r)
-		})
+		return httptor.AuthenticationMiddleware(next, authenticator)
 	}
 }
 

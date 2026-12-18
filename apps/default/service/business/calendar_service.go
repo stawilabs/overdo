@@ -2,6 +2,7 @@ package business
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"time"
@@ -77,10 +78,11 @@ func (s *CalendarService) GetAuthURL(userID string, provider models.CalendarProv
 	return p.GetAuthURL(state), nil
 }
 
-// HandleOAuthCallback verifies state, exchanges the code and stores the
-// encrypted tokens for the user who started the flow.
+// HandleOAuthCallback verifies that callerID started the flow named by state,
+// exchanges the code and stores the encrypted tokens for that user.
 func (s *CalendarService) HandleOAuthCallback(
 	ctx context.Context,
+	callerID string,
 	provider models.CalendarProvider,
 	state, code string,
 ) error {
@@ -91,6 +93,9 @@ func (s *CalendarService) HandleOAuthCallback(
 	userID, err := s.stateSigner.Verify(state, string(provider))
 	if err != nil {
 		return err
+	}
+	if userID != callerID {
+		return ErrInvalidState
 	}
 
 	tokens, err := p.ExchangeCode(ctx, code)
@@ -308,15 +313,37 @@ func (s *CalendarService) Disconnect(ctx context.Context, userID string, provide
 }
 
 func (s *CalendarService) encryptTokens(tokens *calendar.OAuthTokens) (string, string, error) {
-	encAccess, err := util.EncryptValue(s.encryptionKey, []byte(tokens.AccessToken))
+	encAccess, err := s.seal(tokens.AccessToken)
 	if err != nil {
 		return "", "", fmt.Errorf("encrypt access token: %w", err)
 	}
-	encRefresh, err := util.EncryptValue(s.encryptionKey, []byte(tokens.RefreshToken))
+	encRefresh, err := s.seal(tokens.RefreshToken)
 	if err != nil {
 		return "", "", fmt.Errorf("encrypt refresh token: %w", err)
 	}
-	return string(encAccess), string(encRefresh), nil
+	return encAccess, encRefresh, nil
+}
+
+// seal encrypts value and base64-encodes it: the ciphertext is binary and the
+// columns are text.
+func (s *CalendarService) seal(value string) (string, error) {
+	ciphertext, err := util.EncryptValue(s.encryptionKey, []byte(value))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func (s *CalendarService) open(sealed string) (string, error) {
+	ciphertext, err := base64.StdEncoding.DecodeString(sealed)
+	if err != nil {
+		return "", err
+	}
+	plain, err := util.DecryptValue(s.encryptionKey, ciphertext)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
 }
 
 func (s *CalendarService) getDecryptedTokens(
@@ -330,18 +357,18 @@ func (s *CalendarService) getDecryptedTokens(
 		return nil, fmt.Errorf("get oauth token: %w", err)
 	}
 
-	decAccess, err := util.DecryptValue(s.encryptionKey, []byte(stored.AccessToken))
+	decAccess, err := s.open(stored.AccessToken)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt access token: %w", err)
 	}
-	decRefresh, err := util.DecryptValue(s.encryptionKey, []byte(stored.RefreshToken))
+	decRefresh, err := s.open(stored.RefreshToken)
 	if err != nil {
 		return nil, fmt.Errorf("decrypt refresh token: %w", err)
 	}
 
 	tokens := &calendar.OAuthTokens{
-		AccessToken:  string(decAccess),
-		RefreshToken: string(decRefresh),
+		AccessToken:  decAccess,
+		RefreshToken: decRefresh,
 		TokenType:    stored.TokenType,
 		ExpiresAt:    stored.ExpiresAt,
 	}
