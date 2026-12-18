@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     welcome_message_id VARCHAR(100) NOT NULL DEFAULT '',
     welcome_sent_at    TIMESTAMPTZ,
     timezone_set       BOOLEAN      NOT NULL DEFAULT FALSE,
+    -- When check-ins were planned for the goals the person had before.
+    checkins_planned_at TIMESTAMPTZ,
     slowdown_at         TIMESTAMPTZ,
     slowdown_message_id VARCHAR(100) NOT NULL DEFAULT '',
     created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),

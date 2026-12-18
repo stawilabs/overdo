@@ -17,11 +17,12 @@ const columnIngestStatus = "ingest_status"
 
 // CheckinRepository stores the check-ins planned for each goal.
 type CheckinRepository interface {
-	// Schedule gives c, with its AgreedAt, DueAt and MessageID, a new version that is
-	// scheduled and has yet to reach Trustage. A c without an id is new; otherwise it must be as
-	// it was read. When someone else scheduled, sent or cancelled it meanwhile
-	// nothing is written and the error is ErrConflict.
-	Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error)
+	// Schedule gives c, with its AgreedAt and DueAt, a new version that is
+	// scheduled, will be sent as messageID ("" for an id yet to be claimed) and has
+	// yet to reach Trustage. A c without an id is new; otherwise it must be as it
+	// was read. When someone else scheduled, sent or cancelled it or claimed its
+	// message id meanwhile, nothing is written and the error is ErrConflict.
+	Schedule(ctx context.Context, c *models.Checkin, messageID string) (*models.Checkin, error)
 	// CancelVersion cancels a check-in that is still scheduled at version.
 	CancelVersion(ctx context.Context, id string, version uint) error
 	// Get returns the check-in or a not-found error.
@@ -44,15 +45,15 @@ type CheckinRepository interface {
 	// StuckIngests returns scheduled check-ins of any user that have been
 	// waiting to reach Trustage since before olderThan, oldest first.
 	StuckIngests(ctx context.Context, olderThan time.Time, limit int) ([]*models.Checkin, error)
-	// CountStuck returns how many StuckIngests has in all.
-	CountStuck(ctx context.Context, olderThan time.Time) (int64, error)
+	// CountStuck returns how many StuckIngests has in all, counting up to limit.
+	CountStuck(ctx context.Context, olderThan time.Time, limit int) (int64, error)
 	// TouchIngest restarts the wait of a version that was handed on again.
 	TouchIngest(ctx context.Context, id string, version uint) error
 	// Overdue returns check-ins of any user that Trustage has had the timer of
 	// and that are still scheduled though due before dueBefore, oldest first.
 	Overdue(ctx context.Context, dueBefore time.Time, limit int) ([]*models.Checkin, error)
-	// CountOverdue returns how many Overdue has in all.
-	CountOverdue(ctx context.Context, dueBefore time.Time) (int64, error)
+	// CountOverdue returns how many Overdue has in all, counting up to limit.
+	CountOverdue(ctx context.Context, dueBefore time.Time, limit int) (int64, error)
 }
 
 type checkinRepository struct {
@@ -68,8 +69,13 @@ func NewCheckinRepository(ctx context.Context, dbPool pool.Pool, workMan workerp
 	}
 }
 
-func (r *checkinRepository) Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error) {
+func (r *checkinRepository) Schedule(
+	ctx context.Context,
+	c *models.Checkin,
+	messageID string,
+) (*models.Checkin, error) {
 	next := *c
+	next.MessageID = messageID
 	next.Status, next.IngestStatus = models.CheckinScheduled, models.IngestPending
 	db := r.Pool().DB(ctx, false)
 	if c.ID == "" {
@@ -86,6 +92,7 @@ func (r *checkinRepository) Schedule(ctx context.Context, c *models.Checkin) (*m
 	next.Version, next.ModifiedAt = c.Version+1, time.Now()
 	res := db.Table(models.Checkin{}.TableName()).
 		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL", c.ID, c.Version, c.Status).
+		Where("message_id = ?", c.MessageID).
 		Updates(map[string]any{
 			"agreed_at":        next.AgreedAt,
 			"due_at":           next.DueAt,
@@ -213,9 +220,9 @@ func (r *checkinRepository) stuck(ctx context.Context, olderThan time.Time) *gor
 	return r.scheduled(ctx).Where("ingest_status = ? AND modified_at < ?", models.IngestPending, olderThan)
 }
 
-func (r *checkinRepository) CountStuck(ctx context.Context, olderThan time.Time) (int64, error) {
-	var n int64
-	if err := r.stuck(ctx, olderThan).Count(&n).Error; err != nil {
+func (r *checkinRepository) CountStuck(ctx context.Context, olderThan time.Time, limit int) (int64, error) {
+	n, err := countUpTo(r.Pool().DB(ctx, false), r.stuck(ctx, olderThan), limit)
+	if err != nil {
 		return 0, fmt.Errorf("count stuck check-ins: %w", err)
 	}
 	return n, nil
@@ -247,9 +254,9 @@ func (r *checkinRepository) overdue(ctx context.Context, dueBefore time.Time) *g
 	return r.scheduled(ctx).Where("due_at < ? AND ingest_status = ?", dueBefore, models.IngestDone)
 }
 
-func (r *checkinRepository) CountOverdue(ctx context.Context, dueBefore time.Time) (int64, error) {
-	var n int64
-	if err := r.overdue(ctx, dueBefore).Count(&n).Error; err != nil {
+func (r *checkinRepository) CountOverdue(ctx context.Context, dueBefore time.Time, limit int) (int64, error) {
+	n, err := countUpTo(r.Pool().DB(ctx, false), r.overdue(ctx, dueBefore), limit)
+	if err != nil {
 		return 0, fmt.Errorf("count overdue check-ins: %w", err)
 	}
 	return n, nil

@@ -258,8 +258,9 @@ func (p *Planner) reminds(ctx context.Context, userID, goalID, task string) bool
 }
 
 // nextOfBlock returns what the agreed block still needs planned: its start until
-// it ends, and once that was announced or missed the question how it went. An
-// empty kind means nothing.
+// it ends, and once that was announced or missed the question how it went. A
+// block that ended before its start could be planned was missed too. An empty
+// kind means nothing.
 func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) (
 	*models.Checkin, string, string, time.Time,
 ) {
@@ -270,7 +271,7 @@ func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) 
 	case task == "":
 	case now.Before(end) && (block == nil || (live(block) && wholeSecond(start).Before(block.AgreedAt))):
 		return block, models.CheckinBlockStart, task, start
-	case began(block) && now.Before(asking.Add(followUpStillPlanned)) &&
+	case (began(block) || (block == nil && !now.Before(end))) && now.Before(asking.Add(followUpStillPlanned)) &&
 		find(rows, models.CheckinBlockFollowup, task) == nil && worthAsking(events, task):
 		return nil, models.CheckinBlockFollowup, task, asking
 	}
@@ -379,10 +380,11 @@ func (p *Planner) schedule(
 func (p *Planner) place(ctx context.Context, c *models.Checkin, at, due time.Time) error {
 	next := *c
 	next.AgreedAt, next.DueAt = wholeSecond(at), wholeSecond(due)
-	if !live(c) || !next.AgreedAt.Equal(c.AgreedAt) {
-		next.MessageID = ""
+	messageID := ""
+	if live(c) && next.AgreedAt.Equal(c.AgreedAt) {
+		messageID = c.MessageID
 	}
-	stored, err := p.Checkins.Schedule(ctx, &next)
+	stored, err := p.Checkins.Schedule(ctx, &next, messageID)
 	if err != nil {
 		return fmt.Errorf("%s: %w", c.Kind, err)
 	}

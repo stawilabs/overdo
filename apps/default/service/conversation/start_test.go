@@ -127,7 +127,10 @@ func (s *StartSuite) run(fn func(t *testing.T, ctx context.Context, e *startEnv)
 			prefs:     prefs,
 			messenger: messenger,
 			starter: conversation.NewStarter(
-				repos.Conversation, repos.State, prefs, messenger, testRoutes, "chat"),
+				repos.Conversation, conversation.NewPlanner(conversation.PlannerDeps{
+					Goals: repos.Goal, Events: repos.Event, Preferences: repos.UserPreferences,
+					Checkins: repos.Checkin, Pending: repos.PendingPlan, Queue: &recordingQueue{},
+				}), repos.State, prefs, messenger, testRoutes, "chat"),
 		})
 	})
 }

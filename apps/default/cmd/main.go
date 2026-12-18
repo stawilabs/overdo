@@ -260,7 +260,8 @@ func serveConversations(
 ) []frame.Option {
 	deps = buildConversations(ctx, cfg, repos, deps)
 	handlers.NewConversationHandler(conversation.NewStarter(
-		repos.Conversation, repos.State, deps.Preferences, deps.Messenger, deps.Routes, cfg.DefaultChannel,
+		repos.Conversation, deps.Planner, repos.State, deps.Preferences, deps.Messenger, deps.Routes,
+		cfg.DefaultChannel,
 	)).RegisterRoutes(mux)
 	firer := conversation.NewFirer(conversation.FirerDeps{
 		Planner: deps.Planner, Goals: deps.Goals, Conversations: repos.Conversation, States: repos.State,

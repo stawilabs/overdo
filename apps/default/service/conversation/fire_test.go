@@ -953,3 +953,72 @@ func (s *InboundSuite) TestLongTextsAreShortened() {
 		require.Contains(t, e.checkins()[0].vars["step"], "…, about 45 min")
 	})
 }
+
+// "Quiet until Monday" also ends a "stop", so the timers that ended come back.
+func (s *InboundSuite) TestQuietUntilAfterStopPlansAgain() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goalID := e.goal("Run").GetID()
+		e.say("alice", "stop")
+		for _, kind := range []string{models.CheckinStalled, models.CheckinReviewDue} {
+			e.fires(e.planned(goalID, kind), resultCancelled)
+		}
+		until := time.Date(e.now.Year(), e.now.Month(), e.now.Day()+12, 10, 0, 0, 0, e.now.Location())
+		e.llm.answers(map[string]business.Intent{"quiet until Monday": {Kind: "pause", Until: &until}})
+		e.fail.next("schedule")
+		_ = e.deliver("m1", "alice", "quiet until Monday")
+		_ = e.deliver("m1", "alice", "quiet until Monday") // redelivered if planning failed
+
+		c := e.planned(goalID, models.CheckinStalled)
+		require.Equal(t, models.CheckinScheduled, c.Status)
+		require.True(t, live(e.planned(goalID, models.CheckinReviewDue)))
+		e.fires(c, resultRescheduled)
+		require.Empty(t, e.checkins(), "nothing before the end")
+		c = e.stored(c)
+		require.WithinDuration(t, until, c.DueAt, 0)
+		e.fires(c, resultSent)
+	})
+}
+
+// Someone who set goals without a conversation had their timers end. Opening one,
+// in the app or with a first message, starts them.
+func (s *InboundSuite) TestFirstOpeningPlansTheGoalsThereAre() {
+	open := map[string]func(e *inboundEnv) error{
+		"app":     func(e *inboundEnv) error { return e.starter.Start(e.rest(), "alice", "", "chat") },
+		"message": func(e *inboundEnv) error { e.sent++; return e.deliver(fmt.Sprint("m", e.sent), "alice", "no") },
+	}
+	kinds := []string{models.CheckinStalled, models.CheckinReviewDue}
+	for name, opened := range open {
+		s.Run(name, func() {
+			s.run(func(t *testing.T, e *inboundEnv) {
+				_, err := e.prefs.Update(e.rest(), "alice", &business.PreferencesUpdate{Timezone: "Africa/Nairobi"})
+				require.NoError(t, err)
+				goals := []string{e.goal("Run").GetID(), e.goal("Swim").GetID()}
+				for _, goalID := range goals {
+					for _, kind := range kinds {
+						e.fires(e.planned(goalID, kind), resultCancelled)
+					}
+				}
+				e.fail.next("schedule")
+				require.NoError(t, opened(e), "they can talk all the same")
+				require.NoError(t, opened(e))
+				versions := map[string]uint{}
+				for _, goalID := range goals {
+					for _, kind := range kinds {
+						c := e.planned(goalID, kind)
+						require.Equal(t, models.CheckinScheduled, c.Status)
+						versions[c.GetID()] = c.Version
+					}
+				}
+				require.NoError(t, opened(e))
+				require.NoError(t, e.starter.Start(e.rest(), "alice", "Africa/Nairobi", "chat"))
+				for _, goalID := range goals {
+					for _, kind := range kinds {
+						c := e.planned(goalID, kind)
+						require.Equal(t, versions[c.GetID()], c.Version, "planned once")
+					}
+				}
+			})
+		})
+	}
+}

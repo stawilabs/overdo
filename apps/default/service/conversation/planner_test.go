@@ -96,7 +96,7 @@ func (e *inboundEnv) followUp(goalID, task string) {
 	_, err := e.repos.Checkin.Schedule(e.rest(), &models.Checkin{
 		UserID: "alice", GoalID: goalID, Kind: models.CheckinBlockFollowup, SlotKey: task,
 		DueAt: e.now.Add(time.Hour),
-	})
+	}, "")
 	require.NoError(e.t, err)
 }
 
@@ -369,8 +369,7 @@ func (s *InboundSuite) TestUnnamedSessionIsAboutTheBlockThatStarted() {
 		e.now = time.Now()
 		goalID := e.goal("Run").GetID()
 		block := e.propose(goalID)
-		e.agree(goalID, block, e.now.Add(-time.Hour))
-		e.followUp(goalID, block)
+		e.agree(goalID, block, e.now.Add(-time.Hour)) // over, so only the question is left
 		e.accept(goalID, nil)
 		require.Equal(t, []string{block}, e.liveSlots(goalID, models.CheckinBlockFollowup))
 		e.append(goalID, models.EventSessionCompleted, models.SessionCompletedPayload{DurationMinutes: 20})
@@ -671,16 +670,16 @@ func (s *InboundSuite) TestRacingSchedulesLeaveOneTimer() {
 		mine, theirs := *c, *c
 		theirs.DueAt = c.DueAt.Add(-time.Hour)
 		mine.DueAt = c.DueAt.Add(-2 * time.Hour)
-		moved, err := e.repos.Checkin.Schedule(e.ctx, &theirs)
+		moved, err := e.repos.Checkin.Schedule(e.ctx, &theirs, "")
 		require.NoError(t, err)
 		require.EqualValues(t, 2, moved.Version)
-		_, err = e.repos.Checkin.Schedule(e.ctx, &mine)
+		_, err = e.repos.Checkin.Schedule(e.ctx, &mine, "")
 		require.ErrorIs(t, err, repository.ErrConflict)
 		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, c.GetID(), 1))
 		require.True(t, live(e.planned(goal.GetID(), models.CheckinStalled)), "an old version cannot be cancelled")
 
 		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, c.GetID(), 2))
-		_, err = e.repos.Checkin.Schedule(e.ctx, moved)
+		_, err = e.repos.Checkin.Schedule(e.ctx, moved, "")
 		require.ErrorIs(t, err, repository.ErrConflict, "nor one that was cancelled meanwhile be moved")
 	})
 }
@@ -783,4 +782,43 @@ func (s *InboundSuite) TestRetriedFireUsesOneSlot() {
 		c.Version--
 		require.True(t, e.claim(c, e.now), "it has its slot, also when the day is full")
 	})
+}
+
+// Planning can fail when a block is agreed and be made up for only after it
+// ended. Then it is too late for its start, not for asking how it went.
+func (s *InboundSuite) TestBlockHealedAfterItsEndIsAskedAbout() {
+	for name, tt := range map[string]struct {
+		after  time.Duration // since the block ended
+		worked bool
+		asked  bool
+	}{
+		"just ended":        {5 * time.Minute, false, true},
+		"worked on since":   {5 * time.Minute, true, false},
+		"too long ago":      {25 * time.Hour, false, false},
+		"ended this second": {0, false, true},
+	} {
+		s.Run(name, func() {
+			s.run(func(t *testing.T, e *inboundEnv) {
+				e.now = time.Now()
+				goalID := e.goal("Run").GetID()
+				task := e.propose(goalID)
+				end := e.now.Add(-tt.after).Truncate(time.Second)
+				// Planning fails when it is agreed.
+				e.fail.next("schedule")
+				e.agree(goalID, task, end.Add(-45*time.Minute))
+				if tt.worked {
+					e.work(goalID)
+				}
+				require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+				require.Empty(t, e.liveSlots(goalID, models.CheckinBlockStart))
+				if !tt.asked {
+					require.Empty(t, e.liveSlots(goalID, models.CheckinBlockFollowup))
+					return
+				}
+				require.Equal(t, []string{task}, e.liveSlots(goalID, models.CheckinBlockFollowup))
+				require.WithinDuration(t, end.Add(30*time.Minute),
+					e.planned(goalID, models.CheckinBlockFollowup).DueAt, time.Second)
+			})
+		})
+	}
 }

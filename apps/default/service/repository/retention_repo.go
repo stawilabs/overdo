@@ -18,8 +18,8 @@ type RetentionRepository interface {
 	// older than before. It returns how many went and whether any table may
 	// have more.
 	DeleteExpired(ctx context.Context, before time.Time, limit int) (int64, bool, error)
-	// CountExpired returns how many rows are older than before.
-	CountExpired(ctx context.Context, before time.Time) (int64, error)
+	// CountExpired returns how many rows are older than before, counting up to limit.
+	CountExpired(ctx context.Context, before time.Time, limit int) (int64, error)
 }
 
 type retentionRepository struct{ pool pool.Pool }
@@ -60,14 +60,22 @@ func (r *retentionRepository) DeleteExpired(
 	return deleted, more, nil
 }
 
-func (r *retentionRepository) CountExpired(ctx context.Context, before time.Time) (int64, error) {
+func (r *retentionRepository) CountExpired(ctx context.Context, before time.Time, limit int) (int64, error) {
 	var total int64
 	for _, rows := range r.expired(ctx, before) {
-		var n int64
-		if err := rows.Count(&n).Error; err != nil {
+		n, err := countUpTo(r.pool.DB(ctx, false), rows, limit)
+		if err != nil {
 			return 0, fmt.Errorf("count expired rows: %w", err)
 		}
 		total += n
 	}
-	return total, nil
+	return min(total, int64(limit)), nil
+}
+
+// countUpTo counts rows without reading on past limit, so that it stays quick
+// however many there are.
+func countUpTo(db, rows *gorm.DB, limit int) (int64, error) {
+	var n int64
+	err := db.Table("(?) AS counted", rows.Select("1").Limit(limit)).Count(&n).Error
+	return n, err
 }

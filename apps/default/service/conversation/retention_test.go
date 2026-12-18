@@ -1,6 +1,7 @@
 package conversation_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"stawi.org/overdo/apps/default/service/conversation"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
 )
 
 // maintainer takes two rows at a time.
@@ -116,7 +118,7 @@ func (s *InboundSuite) TestMaintenanceReplansPendingGoals() {
 		}
 		pending := func() int64 {
 			t.Helper()
-			n, err := e.repos.PendingPlan.Count(e.ctx, time.Now().Add(time.Hour))
+			n, err := e.repos.PendingPlan.Count(e.ctx, time.Now().Add(time.Hour), 100)
 			require.NoError(t, err)
 			return n
 		}
@@ -275,6 +277,122 @@ func (s *InboundSuite) TestMaintenanceMayOverlap() {
 		require.NoError(t, errors.Join(errs...))
 		for _, c := range rows {
 			require.Equal(t, c.Version+1, e.stored(c).Version, "one new timer")
+		}
+	})
+}
+
+// A timer that comes over an hour late can fire just when maintenance takes it
+// for lost. What the fire claimed must not be written over.
+func (s *InboundSuite) TestRearmKeepsAnIDClaimedMeanwhile() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.now = time.Now()
+		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
+		require.NoError(t, e.repos.Checkin.MarkIngested(e.ctx, c.GetID(), c.Version))
+		c = e.moveDue(c, time.Now().Add(-61*time.Minute))
+		e.now = time.Now()
+		e.fail.before = func() { // maintenance has read the row, and not written it yet
+			id, err := e.repos.Checkin.ClaimMessageID(e.ctx, c.GetID(), c.Version, "claimed-meanwhile")
+			require.NoError(t, err)
+			require.Equal(t, "claimed-meanwhile", id)
+		}
+		_, err := e.maintainer(0).Run(e.ctx)
+		require.NoError(t, err, "someone else dealt with it")
+		row := e.stored(c)
+		require.Equal(t, "claimed-meanwhile", row.MessageID)
+		require.Equal(t, c.Version, row.Version)
+		e.lastActivity(c.GoalID, c.DueAt.Add(-4*day))
+		e.age(&models.Goal{}, "created_at", c.DueAt.Add(-4*day))
+		result, err := e.fire(row)
+		require.NoError(t, err)
+		if result == resultRescheduled { // the test runs at night
+			e.fires(e.stored(row), resultSent)
+		}
+		e.oneMessage()
+		require.Equal(t, "claimed-meanwhile", e.checkins()[0].id)
+	})
+}
+
+// slowRetention takes forever to delete or to count.
+type slowRetention struct {
+	repository.RetentionRepository
+	deletes bool
+}
+
+func (r slowRetention) DeleteExpired(ctx context.Context, _ time.Time, _ int) (int64, bool, error) {
+	if r.deletes {
+		return 0, false, forever(ctx)
+	}
+	return 1, true, nil
+}
+
+func (r slowRetention) CountExpired(ctx context.Context, _ time.Time, _ int) (int64, error) {
+	return 0, forever(ctx)
+}
+
+func forever(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(6 * time.Second):
+		return errors.New("nobody stopped it")
+	}
+}
+
+// The queue would deliver a pass again that takes a minute, whatever it is that
+// takes so long.
+func (s *InboundSuite) TestMaintenancePassHasOneBound() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.now = time.Now()
+		run := func(retention repository.RetentionRepository) conversation.Report {
+			t.Helper()
+			start := time.Now()
+			report, err := conversation.NewMaintainer(conversation.MaintainerDeps{
+				Planner: e.planner, Retention: retention, Workers: e.workers, PassBudget: time.Second,
+			}).Run(e.ctx)
+			require.NoError(t, err)
+			require.Less(t, time.Since(start), 3*time.Second)
+			require.NotContains(t, report.Left, conversation.StepDelete, "nobody knows")
+			return report
+		}
+		require.False(t, run(slowRetention{deletes: true}).More, "it got nowhere; the next hour will do")
+		require.True(t, run(slowRetention{}).More, "it only could not count")
+
+		e.goal("Run")
+		e.age(&models.Checkin{}, "modified_at", e.now.Add(-11*time.Minute))
+		require.True(t, run(slowRetention{deletes: true}).More)
+	})
+}
+
+func (s *InboundSuite) TestBacklogIsCountedUpToALimit() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		for _, title := range []string{"Run", "Swim", "Read", "Draw"} {
+			e.goal(title) // each has a stalled and a review check-in
+		}
+		ahead := time.Now().AddDate(1, 0, 0)
+		rows, err := e.repos.Checkin.ListByGoal(e.ctx, "alice", e.goal("Sing").GetID())
+		require.NoError(t, err)
+		for limit, want := range map[int]int64{1: 1, 2: 2, 100: 10} {
+			n, countErr := e.repos.Checkin.CountStuck(e.ctx, ahead, limit)
+			require.NoError(t, countErr)
+			require.Equal(t, want, n)
+		}
+		for _, c := range rows {
+			require.NoError(t, e.repos.Checkin.MarkIngested(e.ctx, c.GetID(), c.Version))
+		}
+		for limit, want := range map[int]int64{1: 1, 100: 2} {
+			n, countErr := e.repos.Checkin.CountOverdue(e.ctx, ahead, limit)
+			require.NoError(t, countErr)
+			require.Equal(t, want, n)
+		}
+		for _, id := range []string{"a", "b", "c"} {
+			_, _, err = e.repos.Turn.Insert(e.ctx, &models.Turn{MessageID: id, UserID: "alice", LeasedUntil: e.now})
+			require.NoError(t, err)
+		}
+		for limit, want := range map[int]int64{2: 2, 100: 3} {
+			n, countErr := e.repos.Retention.CountExpired(e.ctx, ahead, limit)
+			require.NoError(t, countErr)
+			require.Equal(t, want, n)
 		}
 	})
 }

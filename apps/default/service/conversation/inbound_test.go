@@ -291,7 +291,9 @@ type flakyCheckins struct {
 	fail *failOnce
 }
 
-func (r flakyCheckins) Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error) {
+func (r flakyCheckins) Schedule(
+	ctx context.Context, c *models.Checkin, messageID string,
+) (*models.Checkin, error) {
 	if meanwhile := r.fail.before; meanwhile != nil {
 		r.fail.before = nil
 		meanwhile()
@@ -299,7 +301,7 @@ func (r flakyCheckins) Schedule(ctx context.Context, c *models.Checkin) (*models
 	if err := r.fail.check("schedule"); err != nil {
 		return nil, err
 	}
-	return r.CheckinRepository.Schedule(ctx, c)
+	return r.CheckinRepository.Schedule(ctx, c, messageID)
 }
 
 func (r flakyCheckins) ClaimMessageID(
@@ -532,7 +534,7 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 		e.prefs = business.NewPreferencesService(
 			repository.NewObservedPreferencesRepository(repos.UserPreferences, e.planner))
 		e.starter = conversation.NewStarter(
-			repos.Conversation, repos.State, e.prefs, e.messenger, testRoutes, "chat")
+			repos.Conversation, e.planner, repos.State, e.prefs, e.messenger, testRoutes, "chat")
 		e.deps = conversation.InboundDeps{
 			Conversations: flakyConversations{repos.Conversation, e.fail},
 			Turns:         flakyTurns{repos.Turn, e.fail},

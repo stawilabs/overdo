@@ -30,8 +30,9 @@ type PendingPlanRepository interface {
 	// Oldest returns up to limit marks of any user from before the given time,
 	// oldest first.
 	Oldest(ctx context.Context, before time.Time, limit int) ([]*models.PendingPlan, error)
-	// Count returns how many marks there are from before the given time.
-	Count(ctx context.Context, before time.Time) (int64, error)
+	// Count returns how many marks there are from before the given time, counting
+	// up to limit.
+	Count(ctx context.Context, before time.Time, limit int) (int64, error)
 }
 
 type pendingPlanRepository struct{ pool pool.Pool }
@@ -105,9 +106,9 @@ func (r *pendingPlanRepository) Oldest(
 	return marks, nil
 }
 
-func (r *pendingPlanRepository) Count(ctx context.Context, before time.Time) (int64, error) {
-	var n int64
-	err := r.pool.DB(ctx, false).Model(&models.PendingPlan{}).Where("pending_at < ?", before).Count(&n).Error
+func (r *pendingPlanRepository) Count(ctx context.Context, before time.Time, limit int) (int64, error) {
+	db := r.pool.DB(ctx, false)
+	n, err := countUpTo(db, db.Model(&models.PendingPlan{}).Where("pending_at < ?", before), limit)
 	if err != nil {
 		return 0, fmt.Errorf("count pending plans: %w", err)
 	}

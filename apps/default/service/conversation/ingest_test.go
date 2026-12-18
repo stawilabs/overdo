@@ -88,7 +88,7 @@ func (s *InboundSuite) TestIngestSkipsSuperseded() {
 		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
 		old := e.queue.of(c.GetID())[0]
 		c.DueAt = c.DueAt.Add(-time.Hour)
-		moved, err := e.repos.Checkin.Schedule(e.ctx, c)
+		moved, err := e.repos.Checkin.Schedule(e.ctx, c, "")
 		require.NoError(t, err)
 
 		trustage := &recordingIngester{}

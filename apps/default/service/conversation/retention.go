@@ -35,9 +35,14 @@ const (
 	overdueAfter = time.Hour
 
 	maintenanceBatch = 5000
-	// maintenanceStepBudget bounds each of the four steps, so that one delivery is
-	// over long before the queue would deliver it again.
+	// maintenancePassBudget bounds a whole pass, reading, deleting and counting
+	// included. With the time to queue the next one it is over before the queue
+	// would deliver it again, after a minute.
+	maintenancePassBudget = 45 * time.Second
+	// maintenanceStepBudget is how long a step goes on starting on rows.
 	maintenanceStepBudget = 5 * time.Second
+	// countBatches is how many batches of what is left are counted at most.
+	countBatches = 20
 	// maintenanceWorkers is how many rows are worked on at a time.
 	maintenanceWorkers = 8
 )
@@ -51,6 +56,8 @@ type MaintainerDeps struct {
 	Batch int
 	// StepBudget is how long a step may take; 0 means 5 seconds.
 	StepBudget time.Duration
+	// PassBudget is how long a pass may take in all; 0 means 45 seconds.
+	PassBudget time.Duration
 }
 
 // Maintainer makes up for what got lost on the way and deletes what is old. What
@@ -65,7 +72,8 @@ type Maintainer struct {
 type Report struct {
 	// Done counts the rows a step dealt with.
 	Done map[string]int64
-	// Left counts those it did not get to.
+	// Left counts those it did not get to: at least that many when it is 20
+	// batches. A step is missing when there was no time to count.
 	Left map[string]int64
 	// More says that another pass should follow at once.
 	More bool
@@ -79,8 +87,12 @@ func NewMaintainer(deps MaintainerDeps) *Maintainer {
 	if deps.StepBudget == 0 {
 		deps.StepBudget = maintenanceStepBudget
 	}
+	if deps.PassBudget == 0 {
+		deps.PassBudget = maintenancePassBudget
+	}
 	return &Maintainer{MaintainerDeps: deps, backlog: telemetry.NewBusinessMetrics("overdo").
-		Gauge("overdo_retention_backlog", "Rows that the last maintenance pass did not get to, by step")}
+		Gauge("overdo_retention_backlog",
+			"Rows that the last maintenance pass did not get to, by step; 20 batches means at least that many")}
 }
 
 // maintenanceStep takes one batch. run returns how many rows it dealt with and
@@ -91,35 +103,56 @@ type maintenanceStep struct {
 	left func(ctx context.Context) (int64, error)
 }
 
-// Run makes one pass: one batch of each step, whatever became of the others. Two
-// passes at once do some of the work twice, to the same effect.
+// Run makes one pass: one batch of each step, whatever became of the others, as
+// far as its time goes. Two passes at once do some of the work twice, to the same
+// effect.
 func (m *Maintainer) Run(ctx context.Context) (Report, error) {
+	pass, cancel := context.WithTimeout(ctx, m.PassBudget)
+	defer cancel()
 	report := Report{Done: map[string]int64{}, Left: map[string]int64{}}
 	var errs []error
+	var all int64
 	for _, s := range m.steps(m.Planner.Now()) {
-		done, more, err := s.run(ctx)
-		if err == nil && more {
-			report.More = report.More || done > 0
+		if pass.Err() != nil {
+			break
 		}
-		var left int64
-		if err != nil || more {
-			var countErr error
-			left, countErr = s.left(ctx)
-			err = errors.Join(err, countErr)
-		}
-		if err != nil {
+		done, more, err := m.step(pass, s, &report)
+		all += done
+		report.More = report.More || (err == nil && more && done > 0)
+		if err != nil && (pass.Err() == nil || ctx.Err() != nil) {
 			errs = append(errs, fmt.Errorf("maintenance: %s: %w", s.name, err))
 		}
-		report.Done[s.name], report.Left[s.name] = done, left
-		m.backlog.Record(ctx, left, attribute.String("step", s.name))
+	}
+	if pass.Err() != nil && ctx.Err() == nil {
+		// What was cut short is for the next pass, unless this one got nowhere.
+		report.More = all > 0
+		util.Log(ctx).Warn("maintenance ran out of time")
 	}
 	util.Log(ctx).Info("maintenance ran", "done", report.Done, "left", report.Left)
 	return report, errors.Join(errs...)
 }
 
+// step takes one batch of s and reports how many rows it dealt with and whether
+// there are more.
+func (m *Maintainer) step(ctx context.Context, s maintenanceStep, report *Report) (int64, bool, error) {
+	done, more, err := s.run(ctx)
+	report.Done[s.name] = done
+	var left int64
+	if err != nil || more {
+		var countErr error
+		if left, countErr = s.left(ctx); countErr != nil {
+			return done, more, errors.Join(err, countErr)
+		}
+	}
+	report.Left[s.name] = left
+	m.backlog.Record(ctx, left, attribute.String("step", s.name))
+	return done, more, err
+}
+
 func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 	checkins, pending := m.Planner.Checkins, m.Planner.Pending
 	stuck, overdue, expired := now.Add(-stuckAfter), now.Add(-overdueAfter), now.Add(-keepFor)
+	limit := countBatches * m.Batch
 	return []maintenanceStep{{
 		// Check-ins that did not reach Trustage.
 		name: StepRepublish,
@@ -127,7 +160,7 @@ func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 			rows, err := checkins.StuckIngests(ctx, stuck, m.Batch)
 			return each(ctx, m, rows, err, m.republish)
 		},
-		left: func(ctx context.Context) (int64, error) { return checkins.CountStuck(ctx, stuck) },
+		left: func(ctx context.Context) (int64, error) { return checkins.CountStuck(ctx, stuck, limit) },
 	}, {
 		// Check-ins whose timer never fired.
 		name: StepRearm,
@@ -137,7 +170,7 @@ func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 				return m.rearm(ctx, c, now)
 			})
 		},
-		left: func(ctx context.Context) (int64, error) { return checkins.CountOverdue(ctx, overdue) },
+		left: func(ctx context.Context) (int64, error) { return checkins.CountOverdue(ctx, overdue, limit) },
 	}, {
 		// Goals whose check-ins could not be planned when something happened.
 		name: StepReplan,
@@ -145,14 +178,14 @@ func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 			rows, err := pending.Oldest(ctx, stuck, m.Batch)
 			return each(ctx, m, rows, err, m.replan)
 		},
-		left: func(ctx context.Context) (int64, error) { return pending.Count(ctx, stuck) },
+		left: func(ctx context.Context) (int64, error) { return pending.Count(ctx, stuck, limit) },
 	}, {
 		// What is past its retention.
 		name: StepDelete,
 		run: func(ctx context.Context) (int64, bool, error) {
 			return m.Retention.DeleteExpired(ctx, expired, m.Batch)
 		},
-		left: func(ctx context.Context) (int64, error) { return m.Retention.CountExpired(ctx, expired) },
+		left: func(ctx context.Context) (int64, error) { return m.Retention.CountExpired(ctx, expired, limit) },
 	}}
 }
 

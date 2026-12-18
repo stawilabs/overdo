@@ -289,7 +289,7 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 		return h.markApplied(ctx, hd, turn, models.TurnDeferred, skippedText(text))
 	}
 
-	conv, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel)
+	conv, err := openConversation(ctx, h.Conversations, h.Planner, h.DefaultChannel, turn.UserID, turn.Channel)
 	if err != nil {
 		return err
 	}

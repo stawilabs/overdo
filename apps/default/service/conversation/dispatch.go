@@ -444,11 +444,11 @@ func (h *inboundHandler) status(ctx context.Context, r *request) (*outcome, erro
 func (h *inboundHandler) pause(ctx context.Context, r *request) (*outcome, error) {
 	p := r.plan
 	if p.GoalID == "" {
-		status := models.ConversationActive
 		if p.Until == nil {
-			status = models.ConversationStopped
+			return say(r.quietText(nil)),
+				h.Conversations.SetStatus(ctx, r.userID, models.ConversationStopped, nil)
 		}
-		return say(r.quietText(p.Until)), h.Conversations.SetStatus(ctx, r.userID, status, p.Until)
+		return say(r.quietText(p.Until)), h.activate(ctx, r.userID, p.Until)
 	}
 	goal, err := h.Goals.TransitionGoal(ctx, r.userID, p.GoalID, models.GoalStatusPaused, p.Intent.Reason)
 	if err != nil {
@@ -468,14 +468,21 @@ func (h *inboundHandler) pause(ctx context.Context, r *request) (*outcome, error
 	return sayAbout("", "", text), nil
 }
 
+// activate lets Overdo write first again, from until on when there is one. The
+// timers of someone who had stopped have ended, so it plans new ones. It does so
+// whatever the status was: an earlier try may have changed that and no more.
+func (h *inboundHandler) activate(ctx context.Context, userID string, until *time.Time) error {
+	if err := h.Conversations.SetStatus(ctx, userID, models.ConversationActive, until); err != nil {
+		return err
+	}
+	return h.Planner.PlanPerson(ctx, userID)
+}
+
 // resume makes the plan's goal active or, without one, lets Overdo write first
 // again. Picking up a goal does not end a silence the person asked for.
 func (h *inboundHandler) resume(ctx context.Context, r *request) (*outcome, error) {
 	if r.plan.GoalID == "" {
-		if err := h.Conversations.SetStatus(ctx, r.userID, models.ConversationActive, nil); err != nil {
-			return nil, err
-		}
-		return say(resumedText), h.Planner.PlanPerson(ctx, r.userID)
+		return say(resumedText), h.activate(ctx, r.userID, nil)
 	}
 	goal, err := h.Goals.TransitionGoal(ctx, r.userID, r.plan.GoalID, models.GoalStatusActive, "")
 	if err != nil {

@@ -28,6 +28,7 @@ const (
 // Starter opens a person's conversation and sends the welcome.
 type Starter struct {
 	convs          repository.ConversationRepository
+	planner        *Planner
 	states         repository.StateRepository
 	prefs          *business.PreferencesService
 	messenger      Messenger
@@ -39,6 +40,7 @@ type Starter struct {
 // (the keys are what Start accepts); any other channel becomes defaultChannel.
 func NewStarter(
 	convs repository.ConversationRepository,
+	planner *Planner,
 	states repository.StateRepository,
 	prefs *business.PreferencesService,
 	messenger Messenger,
@@ -46,7 +48,7 @@ func NewStarter(
 	defaultChannel string,
 ) *Starter {
 	return &Starter{
-		convs: convs, states: states, prefs: prefs, messenger: messenger,
+		convs: convs, planner: planner, states: states, prefs: prefs, messenger: messenger,
 		routes: routes, defaultChannel: defaultChannel,
 	}
 }
@@ -60,7 +62,7 @@ func NewStarter(
 // same id, and the notification service, which dedupes on the id, shows the
 // person one welcome however many times Start runs.
 func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) error {
-	conv, err := openConversation(ctx, s.convs, s.defaultChannel, userID, knownChannel(s.routes, channel))
+	conv, err := openConversation(ctx, s.convs, s.planner, s.defaultChannel, userID, knownChannel(s.routes, channel))
 	if err != nil {
 		return err
 	}
@@ -100,9 +102,12 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 
 // openConversation creates userID's conversation or records the channel they
 // now write on. An empty channel keeps the stored one, or else defaultChannel.
+// The first time it plans check-ins for the goals the person has already: while
+// there was no conversation, their timers ended.
 func openConversation(
 	ctx context.Context,
 	convs repository.ConversationRepository,
+	planner *Planner,
 	defaultChannel, userID, channel string,
 ) (*models.Conversation, error) {
 	conv := &models.Conversation{UserID: userID, Channel: channel}
@@ -114,6 +119,16 @@ func openConversation(
 			return nil, fmt.Errorf("open conversation: %w", err)
 		}
 		conv.Channel = defaultChannel
+	}
+	if conv.CheckinsPlannedAt == nil {
+		err := planner.PlanPerson(ctx, userID)
+		if err == nil {
+			err = convs.MarkCheckinsPlanned(ctx, userID)
+		}
+		if err != nil {
+			// No reason to keep them from talking; the next opening or message tries again.
+			util.Log(ctx).WithError(err).Error("could not plan check-ins for a new conversation")
+		}
 	}
 	return conv, nil
 }

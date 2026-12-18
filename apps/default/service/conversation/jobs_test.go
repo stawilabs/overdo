@@ -2,6 +2,7 @@ package conversation_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"testing"
 	"testing/synctest"
@@ -21,14 +22,18 @@ type flakyPublisher struct {
 	failures int
 	refs     []string
 	jobs     []conversation.Job
+	names    []string // what JetStream knows the jobs by
 }
 
 var errBroker = errors.New("broker away")
 
-func (p *flakyPublisher) Publish(_ context.Context, ref string, payload any, _ ...map[string]string) error {
+func (p *flakyPublisher) Publish(_ context.Context, ref string, payload any, headers ...map[string]string) error {
 	if p.failures > 0 {
 		p.failures--
 		return errBroker
+	}
+	for _, h := range headers {
+		p.names = append(p.names, h["Nats-Msg-Id"])
 	}
 	p.refs, p.jobs = append(p.refs, ref), append(p.jobs, payload.(conversation.Job))
 	return nil
@@ -42,7 +47,7 @@ func TestFireIsQueued(t *testing.T) {
 		require.Equal(t, []conversation.Job{{Kind: "fire", CheckinID: "c1", Version: 3}}, broker.jobs)
 
 		require.NoError(t, conversation.NewJobs(broker).QueueMaintenance(t.Context()))
-		require.Equal(t, conversation.Job{Kind: "maintain"}, broker.jobs[1])
+		require.Equal(t, "maintain", broker.jobs[1].Kind)
 
 		// Trustage calls up to three times and waits 30 seconds for all of them.
 		start := time.Now()
@@ -111,30 +116,66 @@ func (u *upkeep) Run(context.Context) (conversation.Report, error) {
 func TestMaintenanceQueuesWhatIsLeft(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		broker, work := &flakyPublisher{}, &upkeep{more: 2}
-		worker := conversation.NewJobWorker(nil, work, conversation.NewJobs(broker))
-		pass := func() error { return worker.Handle(t.Context(), nil, []byte(`{"kind":"maintain"}`)) }
-		for want := 1; want <= 2; want++ {
-			require.NoError(t, pass())
-			require.Len(t, broker.jobs, want)
-			require.Equal(t, conversation.Job{Kind: "maintain"}, broker.jobs[want-1])
+		jobs := conversation.NewJobs(broker)
+		worker := conversation.NewJobWorker(nil, work, jobs)
+		pass := func(ctx context.Context) error { // does the job that was queued last
+			raw, err := json.Marshal(broker.jobs[len(broker.jobs)-1])
+			require.NoError(t, err)
+			return worker.Handle(ctx, nil, raw)
 		}
-		require.NoError(t, pass())
-		require.Len(t, broker.jobs, 2, "done")
+		require.NoError(t, jobs.QueueMaintenance(t.Context()))
+		for want := 2; want <= 3; want++ {
+			require.NoError(t, pass(t.Context()))
+			require.Len(t, broker.jobs, want)
+			require.Equal(t, "maintain", broker.jobs[want-1].Kind)
+		}
+		require.NoError(t, pass(t.Context()))
+		require.Len(t, broker.jobs, 3, "done")
 
 		// Another hour has its own; jobs that failed must not pile up.
 		work.err = errDatabase
-		require.NoError(t, pass())
-		require.Len(t, broker.jobs, 2)
-		work.more = 1
-		require.NoError(t, pass(), "the other steps go on")
+		require.NoError(t, pass(t.Context()))
 		require.Len(t, broker.jobs, 3)
+		work.more = 1
+		require.NoError(t, pass(t.Context()), "the other steps go on")
+		require.Len(t, broker.jobs, 4)
 
 		work.more, broker.failures = 1, 1000
-		require.ErrorIs(t, pass(), errBroker)
+		require.ErrorIs(t, pass(t.Context()), errBroker)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		require.ErrorIs(t, worker.Handle(ctx, nil, []byte(`{"kind":"maintain"}`)), context.Canceled,
-			"a pass cut short by a shutdown comes back")
+		require.ErrorIs(t, pass(ctx), context.Canceled, "a pass cut short by a shutdown comes back")
+	})
+}
+
+// However much there is to do, a run gives way to the next hour's, and a pass that
+// is queued twice is one to JetStream.
+func TestMaintenanceRunsDoNotPileUp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broker := &flakyPublisher{}
+		jobs := conversation.NewJobs(broker)
+		worker := conversation.NewJobWorker(nil, &upkeep{more: 1 << 20}, jobs)
+		require.NoError(t, jobs.QueueMaintenance(t.Context()))
+		require.NoError(t, jobs.QueueMaintenance(t.Context())) // Trustage tries again
+		require.Equal(t, broker.names[0], broker.names[1])
+		raw, err := json.Marshal(broker.jobs[1])
+		require.NoError(t, err)
+		require.NoError(t, worker.Handle(t.Context(), nil, raw))
+		require.NoError(t, worker.Handle(t.Context(), nil, raw)) // its ack got lost
+		require.Len(t, broker.names, 4)
+		require.Equal(t, broker.names[2], broker.names[3])
+		require.NotEqual(t, broker.names[0], broker.names[2])
+
+		time.Sleep(59 * time.Minute)
+		raw, err = json.Marshal(broker.jobs[3])
+		require.NoError(t, err)
+		require.NoError(t, worker.Handle(t.Context(), nil, raw))
+		require.Len(t, broker.jobs, 5)
+		time.Sleep(time.Minute)
+		require.NoError(t, worker.Handle(t.Context(), nil, raw))
+		require.Len(t, broker.jobs, 5, "the next run is due")
+		require.NoError(t, jobs.QueueMaintenance(t.Context()))
+		require.NotEqual(t, broker.names[0], broker.names[5])
 	})
 }
 

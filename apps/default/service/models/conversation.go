@@ -38,6 +38,9 @@ type Conversation struct {
 	WelcomeSentAt *time.Time `gorm:"column:welcome_sent_at"`
 	// TimezoneSet records that the person chose their timezone (UTC included).
 	TimezoneSet bool `gorm:"column:timezone_set;not null;default:false"`
+	// CheckinsPlannedAt is set once check-ins were planned for the goals the person
+	// had before the conversation.
+	CheckinsPlannedAt *time.Time `gorm:"column:checkins_planned_at"`
 	// SlowdownAt and SlowdownMessageID record the last "you're sending a lot"
 	// reply and the inbound message it answered, so a window has only one.
 	SlowdownAt        *time.Time `gorm:"column:slowdown_at"`

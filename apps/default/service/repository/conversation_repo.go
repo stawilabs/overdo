@@ -44,6 +44,9 @@ type ConversationRepository interface {
 	MarkWelcomeSent(ctx context.Context, userID string) error
 	// MarkTimezoneSet records that the person chose their timezone.
 	MarkTimezoneSet(ctx context.Context, userID string) error
+	// MarkCheckinsPlanned records that check-ins were planned for the goals the
+	// person had before the conversation.
+	MarkCheckinsPlanned(ctx context.Context, userID string) error
 	// ClaimSlowdown reports whether messageID may carry the one "slow down"
 	// reply of the window ending at now. The message that won keeps winning,
 	// so its redelivery still replies.
@@ -136,6 +139,10 @@ func (r *conversationRepository) MarkWelcomeSent(ctx context.Context, userID str
 
 func (r *conversationRepository) MarkTimezoneSet(ctx context.Context, userID string) error {
 	return r.update(ctx, userID, map[string]any{"timezone_set": true})
+}
+
+func (r *conversationRepository) MarkCheckinsPlanned(ctx context.Context, userID string) error {
+	return r.update(ctx, userID, map[string]any{"checkins_planned_at": time.Now()})
 }
 
 func (r *conversationRepository) ClaimSlowdown(

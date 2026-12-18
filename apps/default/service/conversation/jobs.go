@@ -34,7 +34,18 @@ type Job struct {
 	// CheckinID and Version are the check-in to fire.
 	CheckinID string `json:"checkin_id,omitempty"`
 	Version   uint   `json:"version,omitempty"`
+	// Until is when the run a maintenance job belongs to gives way to that of the
+	// next hour, in Unix seconds. Pass is the job's number in the run.
+	Until int64 `json:"until,omitempty"`
+	Pass  int   `json:"pass,omitempty"`
 }
+
+// maintenanceEvery is how often Trustage starts maintenance.
+const maintenanceEvery = time.Hour
+
+// headerDedupe names a message to JetStream, which drops one whose name it has
+// seen in the last two minutes. Other brokers ignore it.
+const headerDedupe = "Nats-Msg-Id"
 
 // Jobs puts work on JobQueue.
 type Jobs struct{ queue Publisher }
@@ -47,13 +58,24 @@ func (j *Jobs) QueueFire(ctx context.Context, checkinID string, version uint) er
 	return j.publish(ctx, Job{Kind: jobFire, CheckinID: checkinID, Version: version})
 }
 
-// QueueMaintenance has a maintenance pass made.
+// QueueMaintenance starts a run of maintenance: a pass, and others after it while
+// there is work left and the next run is not due. So there is one run at a time.
+// Started twice in the same minute, it is the same run.
 func (j *Jobs) QueueMaintenance(ctx context.Context) error {
-	return j.publish(ctx, Job{Kind: jobMaintain})
+	until := time.Now().Truncate(time.Minute).Add(maintenanceEvery)
+	return j.queuePass(ctx, Job{Kind: jobMaintain, Until: until.Unix(), Pass: 1})
 }
 
-func (j *Jobs) publish(ctx context.Context, job Job) error {
-	err := retry(ctx, queueRetryFor, job.Kind, func() error { return j.queue.Publish(ctx, JobQueue, job) })
+func (j *Jobs) queuePass(ctx context.Context, job Job) error {
+	return j.publish(ctx, job, map[string]string{
+		headerDedupe: fmt.Sprintf("%s-%d-%d", job.Kind, job.Until, job.Pass),
+	})
+}
+
+func (j *Jobs) publish(ctx context.Context, job Job, headers ...map[string]string) error {
+	err := retry(ctx, queueRetryFor, job.Kind, func() error {
+		return j.queue.Publish(ctx, JobQueue, job, headers...)
+	})
 	if err != nil {
 		return fmt.Errorf("queue %s job: %w", job.Kind, err)
 	}
@@ -92,16 +114,16 @@ func (w *jobWorker) Handle(ctx context.Context, _ map[string]string, body []byte
 	case job.Kind == jobFire && job.CheckinID != "":
 		return retry(ctx, appconfig.JobRetryFor, job.CheckinID, func() error { return w.fire(ctx, job) })
 	case job.Kind == jobMaintain:
-		return w.maintain(ctx)
+		return w.maintain(ctx, job)
 	}
 	return fmt.Errorf("job of kind %q: %w", job.Kind, queue.ErrDecode)
 }
 
 // maintain makes one pass and, while there is more to do, has another follow. The
 // next one goes behind the check-ins that are waiting, and there is one at a time.
-// What fails is left to the next hour, not redelivered: it would be one more job
-// each hour of an outage.
-func (w *jobWorker) maintain(ctx context.Context) error {
+// When the next run is due, the rest is left to that one, as is what fails:
+// redelivered, it would be one more job each hour of an outage.
+func (w *jobWorker) maintain(ctx context.Context, job Job) error {
 	report, err := w.upkeep.Run(ctx)
 	if ctx.Err() != nil {
 		return ctx.Err()
@@ -109,10 +131,11 @@ func (w *jobWorker) maintain(ctx context.Context) error {
 	if err != nil {
 		util.Log(ctx).WithError(err).Error("maintenance failed; the next one goes on")
 	}
-	if !report.More {
+	if !report.More || time.Now().Unix() >= job.Until {
 		return nil
 	}
-	return w.jobs.QueueMaintenance(ctx)
+	job.Pass++
+	return w.jobs.queuePass(ctx, job)
 }
 
 func (w *jobWorker) fire(ctx context.Context, job Job) error {

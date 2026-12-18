@@ -324,8 +324,12 @@ func (f *Firer) send(ctx context.Context, r *firing, v *verdict) error {
 	if err != nil {
 		return err
 	}
-	// False means that the goal moved on meanwhile or another call was faster.
-	_, err = f.Planner.Checkins.MarkSent(ctx, r.c.GetID(), r.c.Version, messageID)
+	marked, err := f.Planner.Checkins.MarkSent(ctx, r.c.GetID(), r.c.Version, messageID)
+	if err == nil && !marked {
+		// Another call was faster, or the goal moved on meanwhile.
+		util.Log(ctx).Warn("a check-in was sent that is no longer scheduled at this version",
+			"checkin_id", r.c.GetID(), "version", r.c.Version, "message_id", messageID)
+	}
 	return err
 }
 
