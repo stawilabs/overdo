@@ -77,9 +77,12 @@ nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=
 Overdo itself retries a message for about 30 seconds, which covers short problems. After that the queue brings it back:
 after 5 minutes, then 15, then every hour, for as long as it takes, so a longer outage loses no message and no reply.
 NATS takes `ack_wait` from the first `consumer_backoff` step. In staging and production a `nats://` URI is refused
-unless it has `jetstream=true`, a `consumer_durable_name`, `consumer_backoff` steps of 5 minutes or more, and
-`consumer_max_deliver=-1`.
+unless it has `jetstream=true`, explicit acks (the default), a `consumer_durable_name`, `consumer_backoff` steps of 5
+minutes or more, and `consumer_max_deliver=-1`.
 
 Each person's messages are worked on one at a time. If one is cut short, the person's next message finishes it first, up to
 10 minutes later.
 An old message that comes back after a newer one was applied is not applied; the person is asked to try again.
+
+`LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
+message.

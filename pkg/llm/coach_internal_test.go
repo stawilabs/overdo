@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -196,4 +197,24 @@ func TestInterpretRejectsGarbage(t *testing.T) {
 	coach, _ := interpretServer(t, "I am sorry, I cannot do that.")
 	_, err := coach.Interpret(t.Context(), interpretInput("hi"))
 	require.Error(t, err)
+}
+
+// The turn lease is checked against timeout x tries, which is only right while
+// the wait an endpoint asks for counts towards the timeout of its try.
+func TestRetryAfterCountsTowardsTheTimeout(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Retry-After", "3")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	coach := NewCoach(Config{
+		APIKey: "k", BaseURL: srv.URL, Model: "m", Timeout: time.Second, MaxRetries: 1,
+	})
+	started := time.Now()
+	_, err := coach.Interpret(t.Context(), &business.InterpretInput{Text: "hi"})
+	require.Error(t, err)
+	require.Less(t, time.Since(started), 2*time.Second)
+	require.EqualValues(t, 1, calls.Load())
 }

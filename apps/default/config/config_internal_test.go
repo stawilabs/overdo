@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	frameconfig "github.com/pitabwire/frame/v3/config"
 	"github.com/stretchr/testify/require"
@@ -85,6 +86,8 @@ func TestDeployedInboundQueueKeepsMessages(t *testing.T) {
 		"not a duration":   {"15m", "soon", "consumer_backoff"},
 		"default limit":    {"&consumer_max_deliver=-1", "", "consumer_max_deliver=-1"},
 		"a limit":          {"max_deliver=-1", "max_deliver=10", "consumer_max_deliver=-1"},
+		"acks for all":     {"&consumer_max", "&consumer_ack_policy=all&consumer_max", "explicit"},
+		"no acks":          {"&consumer_max", "&consumer_ack_policy=none&consumer_max", "explicit"},
 		"unreadable":       {"nats:4222", "nats:42 22", "not a valid URI"},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -109,6 +112,35 @@ func TestDocumentedInboundURIIsAccepted(t *testing.T) {
 	cfg.QueueConversationInboundURI = regexp.MustCompile(`nats://\S+`).FindString(string(readme))
 	require.NotEmpty(t, cfg.QueueConversationInboundURI)
 	require.NoError(t, cfg.ValidateRuntime())
+}
+
+// A model call that outlasts the lease on its message would be done twice.
+func TestModelCallsMustFitTheTurnLease(t *testing.T) {
+	for _, tt := range []struct {
+		timeout time.Duration
+		retries int
+		ok      bool
+	}{
+		{45 * time.Second, 2, true}, // the defaults
+		{165 * time.Second, 0, true},
+		{166 * time.Second, 0, false},
+		{56 * time.Second, 2, false},
+		{time.Second, 1 << 40, false},
+		{time.Second, -1, false},
+	} {
+		cfg := conversationsConfig()
+		cfg.LLMRequestTimeout, cfg.LLMMaxRetries = tt.timeout, tt.retries
+		err := cfg.ValidateRuntime()
+		if tt.ok {
+			require.NoError(t, err, tt)
+			continue
+		}
+		require.ErrorContains(t, err, "LLM_MAX_RETRIES", tt)
+		cfg.ConversationsEnabled = false
+		if tt.retries >= 0 {
+			require.NoError(t, cfg.ValidateRuntime(), "the API has no lease")
+		}
+	}
 }
 
 func conversationsConfig() Config {

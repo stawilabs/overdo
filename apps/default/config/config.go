@@ -239,12 +239,27 @@ func (c *Config) validateConversations() []error {
 	case strings.HasPrefix(uri, "nats://") && c.inDeployedEnvironment():
 		errs = append(errs, validateInboundNATS(uri)...)
 	}
+	if c.LLMMaxRetries < 0 ||
+		c.LLMRequestTimeout > (ConversationTurnLease-turnLeaseMargin)/time.Duration(c.LLMMaxRetries+1) {
+		errs = append(errs, fmt.Errorf(
+			"LLM_REQUEST_TIMEOUT x (LLM_MAX_RETRIES + 1) must not exceed %s when conversations are enabled",
+			ConversationTurnLease-turnLeaseMargin))
+	}
 	return errs
 }
 
+// ConversationTurnLease is how long a delivery may work on a message without
+// renewing its lease, which it does before each model call. One call, with its
+// retries, therefore has to fit in it; a wait the endpoint asks for counts
+// towards the timeout of the try before it.
+const ConversationTurnLease = 3 * time.Minute
+
+// turnLeaseMargin is what the work around a model call may take.
+const turnLeaseMargin = 15 * time.Second
+
 // minInboundBackoff is how long the inbound queue has to wait before it
 // delivers a message again. It is also the consumer's ack_wait, so it must be
-// longer than the 3 minutes a delivery may work on a message unchecked.
+// longer than ConversationTurnLease.
 const minInboundBackoff = 5 * time.Minute
 
 // validateInboundNATS checks that the consumer uri describes loses no message:
@@ -264,6 +279,12 @@ func validateInboundNATS(uri string) []error {
 	}
 	if q.Get("consumer_durable_name") == "" {
 		errs = append(errs, errors.New(name+" needs a consumer_durable_name in staging or production"))
+	}
+	if ack := q.Get("consumer_ack_policy"); ack != "" && ack != "explicit" {
+		errs = append(
+			errs,
+			errors.New(name+" needs consumer_ack_policy=explicit, so that each message is acknowledged"),
+		)
 	}
 	for _, wait := range strings.Split(q.Get("consumer_backoff"), ",") {
 		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minInboundBackoff {
