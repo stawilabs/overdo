@@ -18,7 +18,8 @@ const (
 	askTimezoneText  = " Where are you? I'll keep reminders to your daytime."
 	awaitingTimezone = "timezone"
 	// defaultTimezone is what preferences hold until a person sets one. It
-	// cannot be told apart from a person who chose UTC, so Start treats it as unset.
+	// cannot be told apart from a chosen UTC there, so the conversation's
+	// timezone_set flag records the choice.
 	defaultTimezone = "UTC"
 	maxTimezoneLen  = 64
 	stateSaveTries  = 3
@@ -70,9 +71,13 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 		conv.Channel = s.defaultChannel
 	}
 
-	timezoneKnown, err := s.saveTimezone(ctx, userID, timezone)
+	timezoneKnown, err := s.saveTimezone(ctx, conv, timezone)
 	if err != nil {
 		return err
+	}
+	if conv.WelcomeSentAt != nil {
+		// Delivered already: send nothing, and neither ask nor await again.
+		return s.setAwaitingTimezone(ctx, userID, false)
 	}
 	if err = s.setAwaitingTimezone(ctx, userID, !timezoneKnown); err != nil {
 		return err
@@ -89,6 +94,9 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 	if err = s.messenger.Send(ctx, userID, conv.Channel, welcomeID, text); err != nil {
 		return fmt.Errorf("send welcome: %w", err)
 	}
+	if err = s.convs.MarkWelcomeSent(ctx, userID); err != nil {
+		return fmt.Errorf("start conversation: %w", err)
+	}
 	return nil
 }
 
@@ -100,21 +108,26 @@ func (s *Starter) knownChannel(channel string) string {
 	return ""
 }
 
-// saveTimezone saves timezone when it is valid and the person has not set one,
-// and reports whether the person's timezone is now known.
-func (s *Starter) saveTimezone(ctx context.Context, userID, timezone string) (bool, error) {
-	prefs, err := s.prefs.GetOrCreate(ctx, userID)
+// saveTimezone saves timezone when it is valid and the person has not chosen
+// one, and reports whether the person's timezone is known. A zone counts as
+// chosen when the conversation says so (Start or set_timezone saved it, UTC
+// included) or the stored zone is not the "UTC" default, which covers a zone
+// set through the preferences API.
+func (s *Starter) saveTimezone(ctx context.Context, conv *models.Conversation, timezone string) (bool, error) {
+	prefs, err := s.prefs.GetOrCreate(ctx, conv.UserID)
 	if err != nil {
 		return false, fmt.Errorf("start conversation: %w", err)
 	}
-	unset := prefs.Timezone == "" || prefs.Timezone == defaultTimezone
-	if !unset {
+	if conv.TimezoneSet || (prefs.Timezone != "" && prefs.Timezone != defaultTimezone) {
 		return true, nil
 	}
 	if !validTimezone(timezone) {
 		return false, nil
 	}
-	if _, err = s.prefs.Update(ctx, userID, &business.PreferencesUpdate{Timezone: timezone}); err != nil {
+	if _, err = s.prefs.Update(ctx, conv.UserID, &business.PreferencesUpdate{Timezone: timezone}); err != nil {
+		return false, fmt.Errorf("start conversation: %w", err)
+	}
+	if err = s.convs.MarkTimezoneSet(ctx, conv.UserID); err != nil {
 		return false, fmt.Errorf("start conversation: %w", err)
 	}
 	return true, nil

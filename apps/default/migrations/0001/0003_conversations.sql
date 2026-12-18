@@ -11,6 +11,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     status             VARCHAR(20)  NOT NULL DEFAULT 'active',
     paused_until       TIMESTAMPTZ,
     welcome_message_id VARCHAR(100) NOT NULL DEFAULT '',
+    welcome_sent_at    TIMESTAMPTZ,
+    timezone_set       BOOLEAN      NOT NULL DEFAULT FALSE,
     created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     created_by         VARCHAR(50)  NOT NULL DEFAULT '',

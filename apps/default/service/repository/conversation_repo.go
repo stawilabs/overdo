@@ -33,6 +33,10 @@ type ConversationRepository interface {
 	// already stored, and returns the id that is stored: id when this call
 	// won, the earlier one otherwise. Concurrent callers all get the same id.
 	ClaimWelcomeMessageID(ctx context.Context, userID, id string) (string, error)
+	// MarkWelcomeSent records that the welcome was sent. It is a no-op when already recorded.
+	MarkWelcomeSent(ctx context.Context, userID string) error
+	// MarkTimezoneSet records that the person chose their timezone.
+	MarkTimezoneSet(ctx context.Context, userID string) error
 	// SetStatus sets the status and, with it, when a pause ends (nil clears it).
 	SetStatus(ctx context.Context, userID, status string, pausedUntil *time.Time) error
 }
@@ -100,12 +104,27 @@ func (r *conversationRepository) ClaimWelcomeMessageID(ctx context.Context, user
 	}
 	c, err := r.Get(ctx, userID)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("claim welcome message id: %w", err)
 	}
 	if c.WelcomeMessageID == "" {
 		return "", fmt.Errorf("claim welcome message id: %w", ErrConflict)
 	}
 	return c.WelcomeMessageID, nil
+}
+
+func (r *conversationRepository) MarkWelcomeSent(ctx context.Context, userID string) error {
+	now := time.Now()
+	res := r.Pool().DB(ctx, false).Table(models.Conversation{}.TableName()).
+		Where("user_id = ? AND welcome_sent_at IS NULL AND deleted_at IS NULL", userID).
+		Updates(map[string]any{"welcome_sent_at": now, columnModifiedAt: now})
+	if res.Error != nil {
+		return fmt.Errorf("mark welcome sent: %w", res.Error)
+	}
+	return nil
+}
+
+func (r *conversationRepository) MarkTimezoneSet(ctx context.Context, userID string) error {
+	return r.update(ctx, userID, map[string]any{"timezone_set": true})
 }
 
 func (r *conversationRepository) SetStatus(

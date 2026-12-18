@@ -118,14 +118,11 @@ func (s *StartSuite) TestStartIsIdempotent() {
 		require.NoError(t, e.starter.Start(ctx, "alice", "Africa/Nairobi", "chat"))
 
 		sent := e.messenger.Sent()
-		require.NotEmpty(t, sent)
+		require.Len(t, sent, 1, "the second start sends nothing")
 		first := sent[0]
 		require.Equal(t, welcomeText, first.text, "known timezone: no question")
 		require.Equal(t, "alice", first.userID)
 		require.Equal(t, "chat", first.channel)
-		for _, m := range sent {
-			require.Equal(t, first.id, m.id, "every start reuses one welcome id, which notification dedupes")
-		}
 
 		conv, err := e.repos.Conversation.Get(ctx, "alice")
 		require.NoError(t, err)
@@ -186,6 +183,10 @@ func (s *StartSuite) TestFailedSendIsRetriedWithSameID() {
 		conv, err := e.repos.Conversation.Get(ctx, "erin")
 		require.NoError(t, err)
 		require.Equal(t, sent[0].id, conv.WelcomeMessageID, "the id was stored before the first send")
+		require.NotNil(t, conv.WelcomeSentAt)
+
+		require.NoError(t, e.starter.Start(ctx, "erin", "UTC", "chat"))
+		require.Len(t, e.messenger.Sent(), 2, "once delivered, no more sends")
 	})
 }
 
@@ -205,6 +206,7 @@ func (s *StartSuite) TestConcurrentFirstStartsStoreOneID() {
 		conv, err := e.repos.Conversation.Get(ctx, "frank")
 		require.NoError(t, err)
 		require.NotEmpty(t, conv.WelcomeMessageID)
+		require.NotEmpty(t, e.messenger.Sent())
 		for _, m := range e.messenger.Sent() {
 			require.Equal(t, conv.WelcomeMessageID, m.id)
 		}
@@ -221,5 +223,58 @@ func (s *StartSuite) TestUnknownChannelFallsBackToDefault() {
 		conv, err = e.repos.Conversation.Get(ctx, "gina")
 		require.NoError(t, err)
 		require.Equal(t, "sms", conv.Channel)
+	})
+}
+
+func (s *StartSuite) TestRepeatStartDoesNotReaskOrReawait() {
+	s.run(func(t *testing.T, ctx context.Context, e *startEnv) {
+		require.NoError(t, e.starter.Start(ctx, "hana", "", "chat"))
+		state, err := e.repos.State.Get(ctx, "hana")
+		require.NoError(t, err)
+		state.Awaiting = "accept"
+		require.NoError(t, e.repos.State.Save(ctx, state))
+
+		require.NoError(t, e.starter.Start(ctx, "hana", "", "chat"))
+		require.Len(t, e.messenger.Sent(), 1)
+		state, err = e.repos.State.Get(ctx, "hana")
+		require.NoError(t, err)
+		require.Equal(t, "accept", state.Awaiting)
+
+		// Awaiting cleared by the person's later reply must not come back.
+		state.Awaiting = ""
+		require.NoError(t, e.repos.State.Save(ctx, state))
+		require.NoError(t, e.starter.Start(ctx, "hana", "", "chat"))
+		state, err = e.repos.State.Get(ctx, "hana")
+		require.NoError(t, err)
+		require.Empty(t, state.Awaiting)
+	})
+}
+
+func (s *StartSuite) TestChosenUTCIsNotOverwritten() {
+	s.run(func(t *testing.T, ctx context.Context, e *startEnv) {
+		require.NoError(t, e.starter.Start(ctx, "ivy", "UTC", "chat"))
+		conv, err := e.repos.Conversation.Get(ctx, "ivy")
+		require.NoError(t, err)
+		require.True(t, conv.TimezoneSet)
+
+		require.NoError(t, e.starter.Start(ctx, "ivy", "Asia/Tokyo", "chat"))
+		prefs, err := e.prefs.GetOrCreate(ctx, "ivy")
+		require.NoError(t, err)
+		require.Equal(t, "UTC", prefs.Timezone)
+
+		// set_timezone (a later task) marks the zone chosen through the repository.
+		require.NoError(t, e.starter.Start(ctx, "jo", "", "chat"))
+		require.NoError(t, e.repos.Conversation.MarkTimezoneSet(ctx, "jo"))
+		require.NoError(t, e.starter.Start(ctx, "jo", "Asia/Tokyo", "chat"))
+		prefs, err = e.prefs.GetOrCreate(ctx, "jo")
+		require.NoError(t, err)
+		require.Equal(t, "UTC", prefs.Timezone)
+	})
+}
+
+func (s *StartSuite) TestClaimWelcomeForMissingConversationIsNotFound() {
+	s.run(func(t *testing.T, ctx context.Context, e *startEnv) {
+		_, err := e.repos.Conversation.ClaimWelcomeMessageID(ctx, "nobody", util.IDString())
+		require.True(t, repository.IsNotFound(err), "got %v", err)
 	})
 }

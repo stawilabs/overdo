@@ -31,6 +31,11 @@ type Conversation struct {
 	Status           string     `gorm:"column:status;not null;default:active"`
 	PausedUntil      *time.Time `gorm:"column:paused_until"`
 	WelcomeMessageID string     `gorm:"column:welcome_message_id;not null;default:''"`
+	// WelcomeSentAt is set once the welcome was handed to notification; until
+	// then every start retries it under WelcomeMessageID.
+	WelcomeSentAt *time.Time `gorm:"column:welcome_sent_at"`
+	// TimezoneSet records that the person chose their timezone (UTC included).
+	TimezoneSet bool `gorm:"column:timezone_set;not null;default:false"`
 }
 
 // TableName returns the database table name.
