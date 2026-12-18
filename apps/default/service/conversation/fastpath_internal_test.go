@@ -36,6 +36,8 @@ func TestFastPath(t *testing.T) {
 		{name: "stop", text: "stop", awaiting: "accept", kind: "stop", match: true},
 		{name: "resume", text: "RESUME", kind: "resume", match: true},
 		{name: "help", text: "help", kind: "help", match: true},
+		{name: "next", text: "Next", awaiting: "accept", kind: "propose", match: true},
+		{name: "status", text: "Status.", kind: "status", match: true},
 		{name: "free text", text: "I want to learn Spanish this year", awaiting: "none"},
 		{name: "empty", text: "   "},
 	} {

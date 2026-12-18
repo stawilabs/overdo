@@ -13,6 +13,8 @@ CREATE TABLE IF NOT EXISTS conversations (
     welcome_message_id VARCHAR(100) NOT NULL DEFAULT '',
     welcome_sent_at    TIMESTAMPTZ,
     timezone_set       BOOLEAN      NOT NULL DEFAULT FALSE,
+    slowdown_at         TIMESTAMPTZ,
+    slowdown_message_id VARCHAR(100) NOT NULL DEFAULT '',
     created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     created_by         VARCHAR(50)  NOT NULL DEFAULT '',
@@ -34,6 +36,8 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
     status           VARCHAR(20)  NOT NULL DEFAULT 'received',
     leased_until     TIMESTAMPTZ  NOT NULL DEFAULT '-infinity',
     intent           VARCHAR(50)  NOT NULL DEFAULT '',
+    -- plan is the interpreted intent, stored before it is applied.
+    plan             JSONB,
     reply_message_id VARCHAR(100) NOT NULL DEFAULT '',
     reply_text       TEXT         NOT NULL DEFAULT '',
     created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
@@ -55,6 +59,8 @@ CREATE TABLE IF NOT EXISTS conversation_states (
     user_id       VARCHAR(50)  NOT NULL,
     focus_goal_id VARCHAR(50)  NOT NULL DEFAULT '',
     awaiting      VARCHAR(50)  NOT NULL DEFAULT '',
+    -- offered_at is the time a "yes" to the open proposal accepts.
+    offered_at    TIMESTAMPTZ,
     turns         JSONB        NOT NULL DEFAULT '[]',
     created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),

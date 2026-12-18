@@ -2,6 +2,8 @@ package business
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -65,7 +67,10 @@ func (s *ReviewService) SubmitReview(
 	if activeErr := requireActive(goal); activeErr != nil {
 		return nil, activeErr
 	}
-	if quotaErr := reserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
+	if replayed, replayErr := s.replayedReview(ctx, userID, goalID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
+	if quotaErr := ReserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return nil, quotaErr
 	}
 
@@ -112,6 +117,32 @@ func (s *ReviewService) SubmitReview(
 
 	util.Log(ctx).Info("review completed", "goal_id", goalID)
 	return improvement, nil
+}
+
+// replayedReview returns the improvement a redelivered turn already stored, or
+// nil when this turn has not finished its review yet. It never calls the LLM.
+func (s *ReviewService) replayedReview(ctx context.Context, userID, goalID string) (*ReviewImprovement, error) {
+	task, err := replayedEvent(ctx, s.eventRepo, userID, models.EventTaskProposed)
+	if err != nil || task == nil {
+		return nil, err
+	}
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventReviewImprovementProposed)
+	if err != nil || stored == nil {
+		return nil, err
+	}
+	if stored.GoalID != goalID {
+		return nil, fmt.Errorf("%w: this turn already reviewed a different goal", ErrConflict)
+	}
+	var payload models.ReviewImprovementPayload
+	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
+		return nil, fmt.Errorf("decode replayed review: %w", unmarshalErr)
+	}
+	return &ReviewImprovement{
+		TaskEventID:      task.GetID(),
+		ProcessChange:    payload.ProcessChange,
+		NextAction:       payload.NextAction,
+		EstimatedMinutes: payload.EstimatedMinutes,
+	}, nil
 }
 
 func validateReview(a *ReviewAnswers) error {

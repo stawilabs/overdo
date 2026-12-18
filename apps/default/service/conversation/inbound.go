@@ -1,0 +1,516 @@
+package conversation
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"github.com/pitabwire/frame/v3/queue"
+	"github.com/pitabwire/frame/v3/security"
+	"github.com/pitabwire/frame/v3/tenancy"
+	"github.com/pitabwire/util"
+	"google.golang.org/protobuf/proto"
+
+	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
+)
+
+// Headers the notification service puts on an inbound message (its
+// pkg/constants). They carry the tenancy of the notification itself; the
+// lowercase claim headers beside them describe the publishing service.
+const (
+	headerTenantID    = "X-TENANT_ID"
+	headerPartitionID = "X-PARTITION_ID"
+)
+
+const (
+	// turnLease is how long one delivery may work on a turn before another may
+	// take it over. The queue's ack_wait (5 min) is longer.
+	turnLease = 3 * time.Minute
+	// contextTurns is how many earlier exchanges the interpreter is shown.
+	contextTurns     = 8
+	maxRecentChars   = 500
+	maxMessageIDSize = 100
+	maxUserIDSize    = 50
+
+	// Turn intents that are not something the person asked for. A deferred
+	// turn uses models.TurnDeferred.
+	intentOverQuota = "over_quota"
+	intentSlowDown  = "slow_down"
+)
+
+var (
+	errTenancySkipped = errors.New("tenancy checks are disabled on this delivery")
+	errTurnLeased     = errors.New("another delivery is working on this turn")
+)
+
+// Interpreter reads what a message asks for. Its only failure is the model's.
+type Interpreter interface {
+	Interpret(ctx context.Context, input *InterpretInput) (*Intent, error)
+}
+
+// InboundDeps is what the inbound handler works with.
+type InboundDeps struct {
+	Conversations repository.ConversationRepository
+	Turns         repository.TurnRepository
+	States        repository.StateRepository
+	Usage         repository.LLMUsageRepository
+
+	Goals       *business.GoalService
+	Coach       *business.CoachService
+	Reviews     *business.ReviewService
+	Preferences *business.PreferencesService
+	Interpreter Interpreter
+	Messenger   Messenger
+
+	// Routes lists the channels Overdo can send on.
+	Routes map[string]string
+	// DefaultChannel is used for a person whose channel has no route.
+	DefaultChannel string
+	// Partitions lists the "<tenant>/<partition>" pairs messages are accepted from.
+	Partitions []string
+	// InboundLimit caps a person's messages per InboundWindow.
+	InboundLimit  int
+	InboundWindow time.Duration
+	// DailyLLMCalls is the per-person model quota; 0 disables it.
+	DailyLLMCalls int
+	// Now is the clock; nil means time.Now.
+	Now func() time.Time
+}
+
+type inboundHandler struct {
+	InboundDeps
+
+	partitions map[string]bool
+}
+
+// NewInboundHandler returns the queue worker that answers what people write.
+//
+// Delivery is at least once, and every step can be repeated: a turn row per
+// message id, leased to one delivery at a time; the understood plan stored
+// before it is applied; business effects keyed by the message id; and the
+// reply stored, with its id, before it is sent.
+func NewInboundHandler(deps InboundDeps) queue.SubscribeWorker {
+	if deps.Now == nil {
+		deps.Now = time.Now
+	}
+	partitions := make(map[string]bool, len(deps.Partitions))
+	for _, p := range deps.Partitions {
+		partitions[strings.TrimSpace(p)] = true
+	}
+	return &inboundHandler{InboundDeps: deps, partitions: partitions}
+}
+
+// Handle answers one inbound notification. A nil return acknowledges it; an
+// error has it redelivered.
+func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, body []byte) error {
+	// A context that skips tenancy checks cannot be made safe again, so nothing
+	// may run on it. QueueTrustOptions keep this from happening.
+	if security.IsTenancyChecksOnClaimSkipped(ctx) {
+		util.Log(ctx).Error("refusing an inbound message: tenancy checks are disabled")
+		return errTenancySkipped
+	}
+
+	n := &notificationv1.Notification{}
+	if err := proto.Unmarshal(body, n); err != nil {
+		return fmt.Errorf("inbound notification: %w", queue.ErrDecode)
+	}
+	messageID, userID := n.GetId(), n.GetSource().GetProfileId()
+	if n.GetOutBound() || messageID == "" || userID == "" ||
+		len(messageID) > maxMessageIDSize || len(userID) > maxUserIDSize {
+		util.Log(ctx).Info("dropped a notification that is not an inbound message from a known person",
+			"message_id", messageID)
+		return nil
+	}
+	tenantID, partitionID := headers[headerTenantID], headers[headerPartitionID]
+	if !h.partitions[tenantID+"/"+partitionID] {
+		util.Log(ctx).Warn("dropped an inbound message from a partition conversations do not run in",
+			"message_id", messageID, "tenant_id", tenantID, "partition_id", partitionID)
+		return nil
+	}
+
+	ctx = actAs(ctx, userID, tenantID, partitionID)
+	return h.handleTurn(ctx, messageID, userID, n.GetType(), cleanText(n.GetData()))
+}
+
+// actAs makes ctx carry the person as the caller, in the given tenancy and
+// with no roles, in each of the places Frame's queue consumer sets.
+func actAs(ctx context.Context, userID, tenantID, partitionID string) context.Context {
+	claims := &security.AuthenticationClaims{TenantID: tenantID, PartitionID: partitionID, ProfileID: userID}
+	ctx = claims.ClaimsToContext(ctx, security.WithoutInternalTenancySkip())
+	ctx = util.SetTenancy(ctx, claims)
+	return tenancy.WithClaims(ctx, tenancy.ClaimsFromAuth(ctx, claims, tenancy.WithHonorInternalSkip(false)))
+}
+
+func (h *inboundHandler) handleTurn(ctx context.Context, messageID, userID, channel, text string) error {
+	// The database keeps microseconds, and the lease is matched exactly.
+	now := h.Now().UTC().Truncate(time.Microsecond)
+	leasedUntil := now.Add(turnLease)
+	turn, created, err := h.Turns.Insert(ctx, &models.Turn{
+		MessageID: messageID, UserID: userID, Channel: knownChannel(h.Routes, channel), LeasedUntil: leasedUntil,
+	})
+	if err != nil {
+		return err
+	}
+
+	if !created {
+		switch turn.Status {
+		case models.TurnApplied:
+			return h.reply(ctx, turn)
+		case models.TurnReceived:
+		default:
+			return nil
+		}
+		taken, takeErr := h.Turns.TakeLease(ctx, messageID, now, turnLease)
+		if takeErr != nil {
+			return takeErr
+		}
+		if !taken {
+			return errTurnLeased
+		}
+		// Read again under the lease: the previous holder may have stored a plan.
+		if turn, err = h.Turns.Get(ctx, messageID); err != nil {
+			return err
+		}
+	}
+
+	if err = h.apply(ctx, turn, leasedUntil, text); err != nil {
+		// Let the redelivery start at once. After a crash the lease runs out instead.
+		if releaseErr := h.Turns.ReleaseLease(ctx, messageID, leasedUntil); releaseErr != nil {
+			util.Log(ctx).WithError(releaseErr).Warn("could not release the turn", "message_id", messageID)
+		}
+		return err
+	}
+	if turn.Status == models.TurnDropped {
+		return nil
+	}
+	return h.reply(ctx, turn)
+}
+
+// apply works out what the message asks for, does it, and stores the reply on
+// the turn, which it leaves applied (or dropped when there is nothing to say).
+func (h *inboundHandler) apply(ctx context.Context, turn *models.Turn, leasedUntil time.Time, text string) error {
+	conv, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel)
+	if err != nil {
+		return err
+	}
+	var p *plan
+	if len(turn.Plan) > 0 {
+		if err = json.Unmarshal(turn.Plan, &p); err != nil {
+			return fmt.Errorf("decode turn plan: %w", err)
+		}
+	}
+	if p == nil {
+		sent, countErr := h.Turns.CountUpTo(ctx, turn, h.InboundWindow)
+		if countErr != nil {
+			return countErr
+		}
+		if sent > int64(h.InboundLimit) {
+			return h.slowDown(ctx, turn)
+		}
+	}
+
+	r, err := h.newRequest(ctx, conv, text)
+	if err != nil {
+		return err
+	}
+	if p == nil {
+		if p, err = h.understand(ctx, r, turn, leasedUntil); err != nil {
+			return err
+		}
+	}
+	r.plan = p
+
+	out, err := h.dispatch(business.WithTurnKey(ctx, turn.MessageID), r)
+	if err != nil {
+		if out = explain(ctx, err, r.title(p.GoalID)); out == nil {
+			return err
+		}
+	}
+	if err = h.remember(ctx, turn, text, out); err != nil {
+		return err
+	}
+	intent := p.Intent.Kind
+	if out.deferred {
+		intent = models.TurnDeferred
+	}
+	return h.markApplied(ctx, turn, intent, out.text)
+}
+
+// markApplied stores the reply under a new id, which every send then reuses.
+func (h *inboundHandler) markApplied(ctx context.Context, turn *models.Turn, intent, text string) error {
+	replyID := util.IDString()
+	if err := h.Turns.MarkApplied(ctx, turn.MessageID, intent, replyID, text); err != nil {
+		return err
+	}
+	turn.Status, turn.Intent, turn.ReplyMessageID, turn.ReplyText = models.TurnApplied, intent, replyID, text
+	return nil
+}
+
+// reply sends an applied turn's stored reply and closes the turn.
+func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
+	if err := h.Messenger.Send(ctx, turn.UserID, turn.Channel, turn.ReplyMessageID, turn.ReplyText); err != nil {
+		return fmt.Errorf("send reply: %w", err)
+	}
+	status := models.TurnReplied
+	if turn.Intent == models.TurnDeferred {
+		status = models.TurnDeferred
+	}
+	err := h.Turns.MarkStatus(ctx, turn.MessageID, status)
+	if err != nil && !errors.Is(err, repository.ErrConflict) {
+		return err
+	}
+	// A conflict means another delivery already closed the turn.
+	util.Log(ctx).Info("conversation turn answered",
+		"message_id", turn.MessageID, "intent", turn.Intent, "status", status)
+	return nil
+}
+
+// slowDown answers a person over the inbound limit once per window and drops
+// the rest of what they send.
+func (h *inboundHandler) slowDown(ctx context.Context, turn *models.Turn) error {
+	first, err := h.Conversations.ClaimSlowdown(ctx, turn.UserID, turn.MessageID, h.Now(), h.InboundWindow)
+	if err != nil {
+		return err
+	}
+	if first {
+		return h.markApplied(ctx, turn, intentSlowDown, slowDownText)
+	}
+	if err = h.Turns.MarkStatus(ctx, turn.MessageID, models.TurnDropped); err != nil {
+		return err
+	}
+	turn.Status = models.TurnDropped
+	return nil
+}
+
+// request is one turn's view of the person.
+type request struct {
+	userID string
+	text   string
+	now    time.Time
+	conv   *models.Conversation
+	prefs  *models.UserPreferences
+	goals  []*models.Goal // open goals (active or paused), newest first
+	plan   *plan
+}
+
+func (h *inboundHandler) newRequest(
+	ctx context.Context,
+	conv *models.Conversation,
+	text string,
+) (*request, error) {
+	prefs, err := h.Preferences.GetOrCreate(ctx, conv.UserID)
+	if err != nil {
+		return nil, err
+	}
+	all, err := h.Goals.ListGoals(ctx, conv.UserID, "")
+	if err != nil {
+		return nil, err
+	}
+	r := &request{userID: conv.UserID, text: text, now: h.Now(), conv: conv, prefs: prefs}
+	claims := security.ClaimsFromContext(ctx)
+	for _, g := range all {
+		// The person is the same in every tenant they belong to, so their goals
+		// in another one are theirs too, but not part of this conversation.
+		if g.TenantID != claims.GetTenantID() || g.PartitionID != claims.GetPartitionID() {
+			continue
+		}
+		if g.Status == models.GoalStatusActive || g.Status == models.GoalStatusPaused {
+			r.goals = append(r.goals, g)
+		}
+	}
+	return r, nil
+}
+
+func (r *request) goal(id string) *models.Goal {
+	for _, g := range r.goals {
+		if g.GetID() == id {
+			return g
+		}
+	}
+	return nil
+}
+
+func (r *request) title(id string) string {
+	if g := r.goal(id); g != nil {
+		return g.Title
+	}
+	return ""
+}
+
+// understand interprets the message and stores the resulting plan.
+//
+// It first advances the conversation state from the version the message was
+// read against. Losing that race means another message was answered meanwhile,
+// so this one is redelivered and read again in the light of it, before it has
+// had any effect.
+func (h *inboundHandler) understand(
+	ctx context.Context,
+	r *request,
+	turn *models.Turn,
+	leasedUntil time.Time,
+) (*plan, error) {
+	state, err := h.loadState(ctx, r.userID)
+	if err != nil {
+		return nil, err
+	}
+	intent, err := h.interpret(ctx, r, state)
+	if err != nil {
+		return nil, err
+	}
+	p := resolve(r, state, intent)
+	raw, err := json.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("encode turn plan: %w", err)
+	}
+	if err = h.States.Save(ctx, state); err != nil {
+		return nil, err
+	}
+	if err = h.Turns.SavePlan(ctx, turn.MessageID, leasedUntil, raw); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// interpret reads the message: simple replies directly, the rest with one
+// model call counted against the person's quota.
+func (h *inboundHandler) interpret(
+	ctx context.Context,
+	r *request,
+	state *models.ConversationState,
+) (*Intent, error) {
+	if r.text == "" {
+		return business.Unclear(textOnlyText), nil
+	}
+	awaiting, unfinished := state.Awaiting, false
+	if awaiting == awaitingMinutesOpen {
+		awaiting, unfinished = awaitingMinutes, true
+	}
+	if intent, ok := FastPath(r.text, awaiting); ok {
+		if unfinished && intent.Minutes > 0 && !doneRe.MatchString(normalizeReply(r.text)) {
+			intent.Completed = false
+		}
+		return &intent, nil
+	}
+
+	if err := business.ReserveLLMCall(ctx, h.Usage, r.userID, h.DailyLLMCalls); err != nil {
+		if errors.Is(err, business.ErrRateLimited) {
+			return &Intent{Kind: intentOverQuota}, nil
+		}
+		return nil, err
+	}
+	if awaiting == "" {
+		awaiting = "none"
+	}
+	in := &InterpretInput{
+		Text: r.text, Awaiting: awaiting, Timezone: r.prefs.Timezone, Now: r.now, Recent: recentTurns(state),
+	}
+	for _, g := range r.goals {
+		in.Goals = append(in.Goals, GoalRef{ID: g.GetID(), Title: g.Title})
+	}
+	intent, err := h.Interpreter.Interpret(ctx, in)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		util.Log(ctx).WithError(err).Warn("could not interpret a message")
+		return &Intent{Kind: models.TurnDeferred}, nil
+	}
+	return intent, nil
+}
+
+func (h *inboundHandler) loadState(ctx context.Context, userID string) (*models.ConversationState, error) {
+	state, err := h.States.Get(ctx, userID)
+	if repository.IsNotFound(err) {
+		return &models.ConversationState{UserID: userID}, nil
+	}
+	return state, err
+}
+
+// remember records the exchange and what the coach now waits for. The turn's
+// effects have already happened, so losing a race to another message is
+// settled here by saving on top of it.
+func (h *inboundHandler) remember(ctx context.Context, turn *models.Turn, text string, out *outcome) error {
+	var err error
+	for range stateSaveTries {
+		var state *models.ConversationState
+		if state, err = h.loadState(ctx, turn.UserID); err != nil {
+			return err
+		}
+		if out.next != nil {
+			state.FocusGoalID = out.next.goalID
+			state.Awaiting = out.next.awaiting
+			state.OfferedAt = out.next.offeredAt
+		}
+		if state.Turns, err = addExchange(state.Turns, exchange{
+			MessageID: turn.MessageID, User: truncate(text, maxRecentChars), Overdo: truncate(out.text, maxRecentChars),
+		}); err != nil {
+			return err
+		}
+		if err = h.States.Save(ctx, state); !errors.Is(err, repository.ErrConflict) {
+			return err
+		}
+	}
+	return err
+}
+
+// exchange is one message and its reply, as kept in the conversation state.
+type exchange struct {
+	MessageID string `json:"id"`
+	User      string `json:"user"`
+	Overdo    string `json:"overdo"`
+}
+
+// addExchange appends e to the stored exchanges, replacing what an earlier
+// delivery of the same message recorded, and keeps the last contextTurns.
+func addExchange(stored []byte, e exchange) ([]byte, error) {
+	var all []exchange
+	if len(stored) > 0 {
+		if err := json.Unmarshal(stored, &all); err != nil {
+			return nil, fmt.Errorf("decode recent turns: %w", err)
+		}
+	}
+	kept := make([]exchange, 0, len(all)+1)
+	for _, old := range all {
+		if old.MessageID != e.MessageID {
+			kept = append(kept, old)
+		}
+	}
+	kept = append(kept, e)
+	raw, err := json.Marshal(kept[max(0, len(kept)-contextTurns):])
+	if err != nil {
+		return nil, fmt.Errorf("encode recent turns: %w", err)
+	}
+	return raw, nil
+}
+
+func recentTurns(state *models.ConversationState) []TurnSummary {
+	var all []exchange
+	if len(state.Turns) == 0 || json.Unmarshal(state.Turns, &all) != nil {
+		return nil // the context only helps the reading; go on without it
+	}
+	var out []TurnSummary
+	for _, e := range all {
+		out = append(out, TurnSummary{Role: "user", Text: e.User}, TurnSummary{Role: "overdo", Text: e.Overdo})
+	}
+	return out
+}
+
+// cleanText makes a message storable (Postgres refuses NUL) and bounds it.
+func cleanText(s string) string {
+	s = strings.ReplaceAll(strings.ToValidUTF8(s, ""), "\x00", "")
+	return truncate(strings.TrimSpace(s), business.MaxMessageChars)
+}
+
+func truncate(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}

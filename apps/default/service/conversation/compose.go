@@ -1,0 +1,283 @@
+package conversation
+
+import (
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+
+	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/models"
+)
+
+// maxListedGoals bounds how many goals one reply names.
+const maxListedGoals = 5
+
+// Fixed replies. Each says what the person can do next.
+const (
+	deferredText  = "I couldn't think that through just now — try again in a minute."
+	slowDownText  = "You're sending a lot — give me a moment."
+	overQuotaText = "I've done all the thinking I can for today, but the simple things still work: " +
+		"“yes”, “no”, “done 45”, “status” or “stop”. Ask me the rest tomorrow."
+	textOnlyText   = "I can only read text for now. Could you write that out for me?"
+	askGoalText    = "What's one goal you want real progress on?"
+	noGoalText     = "You don't have a goal yet. " + askGoalText
+	askNextText    = "Say “next” when you want the next step."
+	askMinutesText = "Nice! About how many minutes did you put in?"
+	rejectedText   = "No problem, I've set that aside. Say “next” for another idea, or tell me what would fit better."
+	noProposalText = "There's nothing waiting for a yes right now. Say “next” and I'll suggest a step."
+	titleTakenText = "You already have a goal with that name. Say “status” to see your goals."
+	goalGoneText   = "That goal isn't open any more. Say “status” to see the ones that are."
+	allPausedText  = "All your goals are paused. Say “resume” to pick one up again, or tell me a new one."
+
+	nothingPausedText = "Nothing is paused, we're good to go. " + askNextText
+	resumedText       = "Good to have you back! I can write to you first again. " + askNextText
+	stoppedText       = "OK, I won't write to you first any more. Your goals are safe, and I'll still answer when you " +
+		"write. Say “resume” when you want me back."
+	connectCalendarText    = "Connecting a calendar isn't available here yet. We can still agree on times together: say “next”."
+	disconnectCalendarText = "Disconnecting a calendar isn't available here yet. Everything else works as usual."
+
+	helpText = "Tell me things in your own words, or use these:\n" +
+		"• a goal, like “finish my thesis by March”\n" +
+		"• “next” for the next step, then “yes” or “no”\n" +
+		"• “done 45” after a session, or what got in the way\n" +
+		"• “status” to see where you are\n" +
+		"• “pause” a goal, “stop” to silence me, “resume” to carry on"
+)
+
+var tooManyGoalsText = fmt.Sprintf("You have %d goals open, which is as many as I can hold. "+
+	"Let's move one of those forward instead: say “status” to see them.", business.MaxActiveGoalsPerUser)
+
+// askText asks for a yes to a step, at the suggested time when there is one.
+func (r *request) askText(at *time.Time) string {
+	switch {
+	case at != nil:
+		return capitalize(r.when(*at)) + " works — shall I hold it?"
+	case timezoneKnown(r.conv, r.prefs):
+		return "Shall we go with that?"
+	default:
+		return "Shall we go with that? Tell me your city and I can suggest a time too."
+	}
+}
+
+func (r *request) acceptedText(task *business.CurrentTaskView, result *business.AcceptResult) string {
+	text := "Great, it's a plan: " + stepText(task.Description, task.EstimatedMinutes) + "."
+	if result.ScheduledAt != nil {
+		text = fmt.Sprintf("Great, it's a plan for %s: %s.",
+			r.when(*result.ScheduledAt), stepText(task.Description, task.EstimatedMinutes))
+	}
+	switch {
+	case result.Scheduled != nil:
+		text += " It's on your calendar."
+	case result.ScheduleError != "":
+		text += " I couldn't add it to your calendar, though."
+	}
+	return text + "\nTell me how it went afterwards."
+}
+
+func loggedText(minutes int, d *business.GoalDashboard) string {
+	tally := "Your first session is in."
+	if d.Effort.WorkSessions > 1 {
+		tally = fmt.Sprintf("That's %d sessions and %d min so far.", d.Effort.WorkSessions, d.Effort.TotalTimeSpent)
+	}
+	return fmt.Sprintf("Nice, %d min on “%s”. %s", minutes, d.Goal.Title, tally)
+}
+
+func stillOpenText(task *business.CurrentTaskView) string {
+	return fmt.Sprintf("Still open: %s. Say “done” when you finish it.", step(task.Description))
+}
+
+func blockedText(title string) string {
+	return fmt.Sprintf(
+		"Thanks for telling me. I've noted it for “%s”. Say “next” and I'll look for a step around it.",
+		title,
+	)
+}
+
+func goalExistsText(title string) string {
+	return fmt.Sprintf("You already have “%s”, so let's keep going with it. %s", title, askNextText)
+}
+
+func goalSavedText(title string) string {
+	return fmt.Sprintf("“%s” is saved as your goal. I couldn't work out a first step just now: "+
+		"say “next” a bit later and we'll find one.", title)
+}
+
+func pausedGoalText(title string) string {
+	if title == "" {
+		return goalGoneText
+	}
+	return fmt.Sprintf("“%s” is paused. Say “resume” to pick it up again.", title)
+}
+
+func (r *request) goalPausedText(title string, until *time.Time) string {
+	if until == nil {
+		return fmt.Sprintf("Paused “%s”. Say “resume” when you're ready to pick it up again.", title)
+	}
+	return fmt.Sprintf("Paused “%s”. Come back %s, say “resume”, and we'll pick it up again.", title, r.day(*until))
+}
+
+func (r *request) quietText(until *time.Time) string {
+	if until == nil {
+		return "OK, I won't write to you first until you say “resume”. I'll still answer when you write."
+	}
+	end := strings.TrimPrefix(r.day(*until), "on ")
+	if r.daysUntil(*until) == 0 {
+		end = r.when(*until)
+	}
+	return fmt.Sprintf("OK, I won't write to you first before %s. I'll still answer when you write.", end)
+}
+
+func smalltalkText(title string) string {
+	if title == "" {
+		return "Good to hear from you! " + askNextText
+	}
+	return fmt.Sprintf("Good to hear from you! Want to move “%s” forward? %s", title, askNextText)
+}
+
+func whichGoalText(goals []*models.Goal) string {
+	var names []string
+	for _, g := range goals[:min(len(goals), maxListedGoals)] {
+		names = append(names, "“"+g.Title+"”")
+	}
+	if len(goals) > maxListedGoals {
+		names = append(names, "another one")
+	}
+	last := len(names) - 1
+	return "Which goal is that about: " + strings.Join(names[:last], ", ") + " or " + names[last] + "?"
+}
+
+func statusText(dashboards []*business.GoalDashboard, total int) string {
+	var lines []string
+	for _, d := range dashboards {
+		line := "“" + d.Goal.Title + "”: "
+		switch d.Effort.WorkSessions {
+		case 0:
+			line += "no sessions yet."
+		case 1:
+			line += fmt.Sprintf("1 session, %d min.", d.Effort.TotalTimeSpent)
+		default:
+			line += fmt.Sprintf("%d sessions, %d min.", d.Effort.WorkSessions, d.Effort.TotalTimeSpent)
+		}
+		switch {
+		case d.Goal.Status == models.GoalStatusPaused:
+			line += " Paused."
+		case d.CurrentTask != nil && d.CurrentTask.Accepted:
+			line += " Doing now: " + step(d.CurrentTask.Description) + "."
+		case d.CurrentTask != nil:
+			line += " Suggested: " + step(d.CurrentTask.Description) + "."
+		}
+		lines = append(lines, line)
+	}
+	if more := total - len(dashboards); more > 0 {
+		lines = append(lines, fmt.Sprintf("And %d more.", more))
+	}
+	return strings.Join(append(lines, askNextText), "\n")
+}
+
+func timezoneSetText(tz string) string {
+	place := strings.ReplaceAll(tz[strings.LastIndex(tz, "/")+1:], "_", " ")
+	return fmt.Sprintf("Got it, I'll go by %s time.", place)
+}
+
+func channelSetText(channel string) string {
+	return fmt.Sprintf("OK, I'll reach you on %s. If you write to me somewhere else, I'll answer you there.", channel)
+}
+
+func unknownChannelText(channel string, routes map[string]string) string {
+	var names []string
+	for name := range routes {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return fmt.Sprintf("I can't reach you on %s yet. I can write to you on: %s.", channel, strings.Join(names, ", "))
+}
+
+// stepText names a step inside a sentence: "outline chapter 2, about 45 min".
+func stepText(action string, minutes int) string {
+	if minutes <= 0 {
+		return step(action)
+	}
+	return fmt.Sprintf("%s, about %d min", step(action), minutes)
+}
+
+// step fits the model's sentence into ours: no final stop, and no capital
+// unless the first word is an acronym or a name like "I".
+func step(action string) string {
+	runes := []rune(strings.TrimRight(strings.TrimSpace(action), ".! "))
+	if len(runes) > 1 && unicode.IsLower(runes[1]) {
+		runes[0] = unicode.ToLower(runes[0])
+	}
+	return string(runes)
+}
+
+// sentence makes the model's text end like a sentence.
+func sentence(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s[len(s)-1:], ".!?") {
+		return s
+	}
+	return s + "."
+}
+
+// when names a time the way a person would: "tomorrow 9:00", "Monday 9:00".
+func (r *request) when(t time.Time) string {
+	local := t.In(r.location())
+	clock := strconv.Itoa(local.Hour()) + local.Format(":04")
+	switch days := r.daysUntil(t); {
+	case days == 0:
+		return "today " + clock
+	case days == 1:
+		return "tomorrow " + clock
+	case days > 1 && days < daysPerWeek:
+		return local.Format("Monday ") + clock
+	default:
+		return local.Format("Monday 2 January ") + clock
+	}
+}
+
+// day names the day of t: "tomorrow", "on Monday", "on Monday 4 January".
+func (r *request) day(t time.Time) string {
+	switch days := r.daysUntil(t); {
+	case days == 0:
+		return "later today"
+	case days == 1:
+		return "tomorrow"
+	case days > 1 && days < daysPerWeek:
+		return t.In(r.location()).Format("on Monday")
+	default:
+		return t.In(r.location()).Format("on Monday 2 January")
+	}
+}
+
+const (
+	daysPerWeek = 7
+	hoursPerDay = 24
+)
+
+// daysUntil counts calendar days from now to t in the person's timezone.
+func (r *request) daysUntil(t time.Time) int {
+	date := func(t time.Time) time.Time {
+		y, m, d := t.In(r.location()).Date()
+		return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+	}
+	return int(date(t).Sub(date(r.now)).Hours() / hoursPerDay)
+}
+
+func (r *request) location() *time.Location {
+	loc, err := time.LoadLocation(r.prefs.Timezone)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
+}
+
+func capitalize(s string) string {
+	runes := []rune(s)
+	if len(runes) > 0 {
+		runes[0] = unicode.ToUpper(runes[0])
+	}
+	return string(runes)
+}

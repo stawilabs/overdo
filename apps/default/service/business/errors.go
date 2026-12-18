@@ -16,6 +16,18 @@ var (
 	ErrInvalidArgument = errors.New("invalid argument")
 	// ErrConflict means the request clashes with the current state.
 	ErrConflict = errors.New("conflict")
+	// ErrGoalNotActive means the action needs an active goal.
+	ErrGoalNotActive = fmt.Errorf("%w: goal is not active", ErrConflict)
+	// ErrNoOpenProposal means nothing is proposed for the goal right now.
+	ErrNoOpenProposal = fmt.Errorf("%w: there is no open proposal", ErrConflict)
+	// ErrTitleTaken means another open goal of the user has the same title.
+	ErrTitleTaken = fmt.Errorf("%w: a goal with this title already exists", ErrConflict)
+	// ErrTooManyGoals means the user already has MaxActiveGoalsPerUser open goals.
+	ErrTooManyGoals = fmt.Errorf("%w: at most %d open goals", ErrConflict, MaxActiveGoalsPerUser)
+	// ErrTransition means a goal cannot move from its status to the requested one.
+	ErrTransition = fmt.Errorf("%w: cannot move a goal", ErrConflict)
+	// ErrTimePassed means the agreed time is no longer in the future.
+	ErrTimePassed = fmt.Errorf("%w: scheduled_at must be in the future", ErrInvalidArgument)
 	// ErrRateLimited means the caller used up its LLM quota.
 	ErrRateLimited = errors.New("rate limited")
 	// ErrUnavailable means a dependency (LLM, calendar) failed.
@@ -52,7 +64,7 @@ func loadOwnedGoal(
 // requireActive rejects coaching actions on goals that are not active.
 func requireActive(goal *models.Goal) error {
 	if goal.Status != models.GoalStatusActive {
-		return fmt.Errorf("%w: goal is %s", ErrConflict, goal.Status)
+		return fmt.Errorf("%w: it is %s", ErrGoalNotActive, goal.Status)
 	}
 	return nil
 }

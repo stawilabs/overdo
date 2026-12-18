@@ -122,3 +122,34 @@ func TestWorkingWindows(t *testing.T) {
 	_, err = WorkingWindows(prefs, now, 4)
 	require.Error(t, err)
 }
+
+func TestNextWindowStart(t *testing.T) {
+	nairobi, err := time.LoadLocation("Africa/Nairobi")
+	require.NoError(t, err)
+	prefs := &models.UserPreferences{
+		Timezone: "Africa/Nairobi", WorkingHoursStart: "09:00", WorkingHoursEnd: "17:00",
+		WorkingDays: []int{1, 2, 3, 4, 5},
+	}
+	at := func(day, hour, minute int) time.Time { return time.Date(2026, 12, day, hour, minute, 0, 0, nairobi) }
+
+	tests := []struct {
+		name      string
+		now, want time.Time
+	}{
+		{"early on a working day", at(17, 6, 0), at(17, 9, 0)},
+		{"during the window", at(17, 12, 0), at(18, 9, 0)},
+		{"in the evening", at(17, 22, 0), at(18, 9, 0)},
+		{"over the weekend", at(18, 18, 0), at(21, 9, 0)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := NextWindowStart(prefs, tt.now)
+			require.True(t, ok)
+			require.True(t, tt.want.Equal(got), "got %s", got)
+		})
+	}
+
+	prefs.WorkingDays = nil
+	_, ok := NextWindowStart(prefs, at(17, 6, 0))
+	require.False(t, ok, "no working days, no suggestion")
+}

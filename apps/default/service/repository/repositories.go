@@ -8,6 +8,8 @@ import (
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/workerpool"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 // Migrate runs database migrations from the given directory.
@@ -25,6 +27,30 @@ func Migrate(ctx context.Context, dm datastore.Manager, migrationsDir string) er
 	return nil
 }
 
+// quietPool leaves query values out of the query log. Frame logs the full SQL
+// of slow and failed queries, and these tables hold what people write.
+type quietPool struct{ pool.Pool }
+
+func (p quietPool) DB(ctx context.Context, readOnly bool) *gorm.DB {
+	db := p.Pool.DB(ctx, readOnly)
+	if db == nil {
+		return nil
+	}
+	return db.Session(&gorm.Session{Logger: quietLogger{db.Logger}})
+}
+
+type quietLogger struct{ logger.Interface }
+
+// LogMode keeps the values hidden at every level.
+func (l quietLogger) LogMode(level logger.LogLevel) logger.Interface {
+	return quietLogger{l.Interface.LogMode(level)}
+}
+
+// ParamsFilter implements gorm.ParamsFilter.
+func (quietLogger) ParamsFilter(_ context.Context, sql string, _ ...any) (string, []any) {
+	return sql, nil
+}
+
 // Repositories holds all repository instances.
 type Repositories struct {
 	Event           EventRepository
@@ -40,6 +66,7 @@ type Repositories struct {
 
 // NewRepositories creates all repositories from a database pool.
 func NewRepositories(ctx context.Context, dbPool pool.Pool, workMan workerpool.Manager) *Repositories {
+	dbPool = quietPool{dbPool}
 	return &Repositories{
 		Event:           NewEventRepository(ctx, dbPool, workMan),
 		Goal:            NewGoalRepository(ctx, dbPool, workMan),

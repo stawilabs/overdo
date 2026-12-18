@@ -444,6 +444,27 @@ func WorkingWindows(prefs *models.UserPreferences, now time.Time, days int) ([]c
 	return windows, nil
 }
 
+// NextWindowStart returns when the user's next working window opens after now,
+// in their timezone. It reports false when their preferences leave no working
+// window in the coming week.
+func NextWindowStart(prefs *models.UserPreferences, now time.Time) (time.Time, bool) {
+	windows, err := WorkingWindows(prefs, now, daysPerWeek)
+	if err != nil {
+		return time.Time{}, false
+	}
+	hour, minute, err := parseClock(prefs.WorkingHoursStart)
+	if err != nil {
+		return time.Time{}, false
+	}
+	for _, w := range windows {
+		// The window already running is clipped to now; only a full one opens later.
+		if w.Start.Hour() == hour && w.Start.Minute() == minute {
+			return w.Start, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // parseClock parses "HH:MM" or "HH:MM:SS".
 func parseClock(v string) (int, int, error) {
 	if len(v) >= len("15:04:05") {

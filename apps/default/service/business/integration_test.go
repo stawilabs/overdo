@@ -619,12 +619,14 @@ func (s *Suite) TestTurnInsertIsIdempotent() {
 		require.ErrorIs(t, e.repos.Turn.MarkApplied(ctx, "m1", "x", "r2", "other"), repository.ErrConflict,
 			"an applied turn is not applied again")
 
-		n, err := e.repos.Turn.CountSince(ctx, "alice", time.Now().Add(-time.Hour))
+		second, _, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m2", UserID: "alice"})
 		require.NoError(t, err)
-		require.EqualValues(t, 1, n)
-		n, err = e.repos.Turn.CountSince(ctx, "alice", time.Now().Add(time.Hour))
+		n, err := e.repos.Turn.CountUpTo(ctx, first, time.Hour)
 		require.NoError(t, err)
-		require.Zero(t, n)
+		require.EqualValues(t, 1, n, "later messages do not change an earlier one's position")
+		n, err = e.repos.Turn.CountUpTo(ctx, second, time.Hour)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, n)
 	})
 }
 
@@ -804,5 +806,103 @@ func (s *Suite) TestUpsertKeepsChannelWhenEmpty() {
 		again := &models.Conversation{UserID: "alice", Status: models.ConversationActive}
 		require.NoError(t, e.repos.Conversation.Upsert(ctx, again))
 		require.Equal(t, "sms", again.Channel, "an empty channel keeps the stored one")
+	})
+}
+
+func (s *Suite) TestPlanAndLeaseBelongToTheHolder() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		turns := e.repos.Turn
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		held := now.Add(time.Minute)
+		_, _, err := turns.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice", LeasedUntil: held})
+		require.NoError(t, err)
+
+		other := held.Add(time.Second)
+		require.ErrorIs(t, turns.SavePlan(ctx, "m1", other, []byte(`{}`)), repository.ErrConflict)
+		require.NoError(t, turns.SavePlan(ctx, "m1", held, []byte(`{"a":1}`)))
+		turn, err := turns.Get(ctx, "m1")
+		require.NoError(t, err)
+		require.JSONEq(t, `{"a":1}`, string(turn.Plan))
+
+		require.NoError(t, turns.ReleaseLease(ctx, "m1", other), "someone else's lease is left alone")
+		ok, err := turns.TakeLease(ctx, "m1", now, time.Minute)
+		require.NoError(t, err)
+		require.False(t, ok)
+		require.NoError(t, turns.ReleaseLease(ctx, "m1", held))
+		ok, err = turns.TakeLease(ctx, "m1", now, time.Minute)
+		require.NoError(t, err)
+		require.True(t, ok, "a released turn can be taken at once")
+	})
+}
+
+func (s *Suite) TestOnlyADeferredReplyEndsDeferred() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		turns := e.repos.Turn
+		for _, id := range []string{"plain", "late"} {
+			_, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice"})
+			require.NoError(t, err)
+		}
+		require.NoError(t, turns.MarkApplied(ctx, "plain", "status", "r1", "t"))
+		require.NoError(t, turns.MarkApplied(ctx, "late", models.TurnDeferred, "r2", "t"))
+		require.ErrorIs(t, turns.MarkStatus(ctx, "plain", models.TurnDeferred), repository.ErrConflict)
+		require.NoError(t, turns.MarkStatus(ctx, "late", models.TurnDeferred))
+	})
+}
+
+func (s *Suite) TestSlowdownIsClaimedOncePerWindow() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		convs := e.repos.Conversation
+		require.NoError(t, convs.Upsert(ctx, &models.Conversation{UserID: "alice"}))
+		now := time.Now()
+		claim := func(id string, at time.Time) bool {
+			ok, err := convs.ClaimSlowdown(ctx, "alice", id, at, 10*time.Minute)
+			require.NoError(t, err)
+			return ok
+		}
+		require.True(t, claim("m1", now))
+		require.True(t, claim("m1", now), "a redelivery of the same message keeps its claim")
+		require.False(t, claim("m2", now.Add(time.Minute)))
+		require.True(t, claim("m3", now.Add(11*time.Minute)))
+	})
+}
+
+func (s *Suite) TestAcceptAndRejectReplayUnderTurnKey() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		goal, err := e.goals.CreateGoal(ctx, "alice", "Book", "")
+		require.NoError(t, err)
+		_, err = e.coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
+		require.NoError(t, err)
+
+		at := time.Now().Add(300 * time.Millisecond).UTC().Truncate(time.Millisecond)
+		first, err := e.coach.AcceptProposal(business.WithTurnKey(ctx, "t1"), "alice", goal.GetID(), 0, &at)
+		require.NoError(t, err)
+		time.Sleep(time.Until(at) + 10*time.Millisecond)
+		again, err := e.coach.AcceptProposal(business.WithTurnKey(ctx, "t1"), "alice", goal.GetID(), 0, &at)
+		require.NoError(t, err, "a replay succeeds even once the agreed time has passed")
+		require.Equal(t, first, again)
+		_, err = e.coach.AcceptProposal(business.WithTurnKey(ctx, "t2"), "alice", goal.GetID(), 0, &at)
+		require.ErrorIs(t, err, business.ErrTimePassed)
+
+		require.NoError(t, e.coach.RejectProposal(business.WithTurnKey(ctx, "t3"), "alice", goal.GetID(), ""))
+		require.NoError(t, e.coach.RejectProposal(business.WithTurnKey(ctx, "t3"), "alice", goal.GetID(), ""))
+		require.ErrorIs(t, e.coach.RejectProposal(business.WithTurnKey(ctx, "t4"), "alice", goal.GetID(), ""),
+			business.ErrNoOpenProposal)
+	})
+}
+
+func (s *Suite) TestReviewReplaysWithoutLLM() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		goal, err := e.goals.CreateGoal(ctx, "alice", "Book", "")
+		require.NoError(t, err)
+		submit := func() *business.ReviewImprovement {
+			got, submitErr := e.review.SubmitReview(business.WithTurnKey(ctx, "t1"), "alice", goal.GetID(),
+				&business.ReviewAnswers{WhatToChange: "mornings", Confidence: 3})
+			require.NoError(t, submitErr)
+			return got
+		}
+		first := submit()
+		calls := e.llm.calls
+		require.Equal(t, first, submit())
+		require.Equal(t, calls, e.llm.calls, "the stored improvement is returned")
 	})
 }

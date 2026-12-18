@@ -174,7 +174,7 @@ func (s *CoachService) ProposeNextAction(
 	if activeErr := requireActive(goal); activeErr != nil {
 		return nil, activeErr
 	}
-	if quotaErr := reserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := ReserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return nil, quotaErr
 	}
 
@@ -207,16 +207,9 @@ func (s *CoachService) ProposeNextAction(
 // replayedProposal returns the proposal a redelivered turn already stored, or
 // nil when this turn has not proposed yet. It never calls the LLM.
 func (s *CoachService) replayedProposal(ctx context.Context, userID, goalID string) (*TaskProposal, error) {
-	key, ok := NextTurnKey(ctx, models.EventTaskProposed)
-	if !ok {
-		return nil, nil //nolint:nilnil // nil means "no replay"
-	}
-	stored, err := s.eventRepo.GetByIdempotencyKey(ctx, userID, key)
-	if err != nil {
-		if repository.IsNotFound(err) {
-			return nil, nil //nolint:nilnil // nil means "no replay"
-		}
-		return nil, fmt.Errorf("check replayed proposal: %w", err)
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventTaskProposed)
+	if err != nil || stored == nil {
+		return nil, err
 	}
 	if stored.GoalID != goalID {
 		return nil, fmt.Errorf("%w: this turn already proposed for a different goal", ErrConflict)
@@ -242,8 +235,12 @@ func (s *CoachService) AcceptProposal(
 	durationMinutes int,
 	scheduledAt *time.Time,
 ) (*AcceptResult, error) {
+	// A redelivered turn gets its stored outcome, even if the time has since passed.
+	if replayed, replayErr := s.replayedAccept(ctx, userID, goalID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
 	if scheduledAt != nil && !scheduledAt.After(time.Now()) {
-		return nil, invalidf("scheduled_at must be in the future")
+		return nil, ErrTimePassed
 	}
 	if durationMinutes != 0 && (durationMinutes < MinTaskMinutes || durationMinutes > MaxTaskMinutes) {
 		return nil, invalidf("duration_minutes must be between %d and %d", MinTaskMinutes, MaxTaskMinutes)
@@ -263,7 +260,7 @@ func (s *CoachService) AcceptProposal(
 	}
 	task := CurrentTask(allEvents)
 	if task.Proposal == nil {
-		return nil, fmt.Errorf("%w: there is no open proposal to accept", ErrConflict)
+		return nil, fmt.Errorf("%w to accept", ErrNoOpenProposal)
 	}
 	taskEventID := task.Proposal.GetID()
 	result := &AcceptResult{TaskEventID: taskEventID}
@@ -318,6 +315,23 @@ func (s *CoachService) AcceptProposal(
 	return result, nil
 }
 
+// replayedAccept returns what a redelivered turn already accepted, or nil when
+// this turn has not accepted anything yet.
+func (s *CoachService) replayedAccept(ctx context.Context, userID, goalID string) (*AcceptResult, error) {
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventTaskAccepted)
+	if err != nil || stored == nil {
+		return nil, err
+	}
+	if stored.GoalID != goalID {
+		return nil, fmt.Errorf("%w: this turn already accepted for a different goal", ErrConflict)
+	}
+	var payload models.TaskAcceptedPayload
+	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
+		return nil, fmt.Errorf("decode replayed acceptance: %w", unmarshalErr)
+	}
+	return &AcceptResult{TaskEventID: payload.TaskEventID, ScheduledAt: payload.ScheduledAt}, nil
+}
+
 // RejectProposal rejects the goal's open proposal.
 func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reason string) error {
 	reason = strings.TrimSpace(reason)
@@ -328,6 +342,15 @@ func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reaso
 	if _, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID); err != nil {
 		return err
 	}
+	if replayed, err := replayedEvent(
+		ctx,
+		s.eventRepo,
+		userID,
+		models.EventTaskRejected,
+	); err != nil ||
+		replayed != nil {
+		return err
+	}
 
 	allEvents, err := s.eventRepo.ListAllByGoal(ctx, goalID)
 	if err != nil {
@@ -335,7 +358,7 @@ func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reaso
 	}
 	task := CurrentTask(allEvents)
 	if task.Proposal == nil {
-		return fmt.Errorf("%w: there is no open proposal to reject", ErrConflict)
+		return fmt.Errorf("%w to reject", ErrNoOpenProposal)
 	}
 	taskEventID := task.Proposal.GetID()
 
@@ -442,7 +465,7 @@ func (s *CoachService) GetEncouragement(ctx context.Context, userID, goalID stri
 	if err != nil {
 		return "", err
 	}
-	if quotaErr := reserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := ReserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return "", quotaErr
 	}
 
@@ -536,9 +559,9 @@ func llmFailed(ctx context.Context, eventRepo repository.EventRepository, userID
 	return fmt.Errorf("%w: %s: %w", ErrUnavailable, op, err)
 }
 
-// reserveLLMCall takes one of the user's LLM calls for today (UTC) before the
+// ReserveLLMCall takes one of the user's LLM calls for today (UTC) before the
 // call is made, so failed calls count too. Every LLM call goes through it.
-func reserveLLMCall(ctx context.Context, usage repository.LLMUsageRepository, userID string, quota int) error {
+func ReserveLLMCall(ctx context.Context, usage repository.LLMUsageRepository, userID string, quota int) error {
 	if quota <= 0 {
 		return nil
 	}

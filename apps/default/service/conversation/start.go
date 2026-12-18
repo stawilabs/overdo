@@ -60,30 +60,24 @@ func NewStarter(
 // same id, and the notification service, which dedupes on the id, shows the
 // person one welcome however many times Start runs.
 func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) error {
-	conv := &models.Conversation{UserID: userID, Channel: s.knownChannel(channel)}
-	if err := s.convs.Upsert(ctx, conv); err != nil {
-		return fmt.Errorf("start conversation: %w", err)
-	}
-	if conv.Channel == "" {
-		if err := s.convs.SetChannel(ctx, userID, s.defaultChannel); err != nil {
-			return fmt.Errorf("start conversation: %w", err)
-		}
-		conv.Channel = s.defaultChannel
+	conv, err := openConversation(ctx, s.convs, s.defaultChannel, userID, knownChannel(s.routes, channel))
+	if err != nil {
+		return err
 	}
 
-	timezoneKnown, err := s.saveTimezone(ctx, conv, timezone)
+	known, err := s.saveTimezone(ctx, conv, timezone)
 	if err != nil {
 		return err
 	}
 	if conv.WelcomeSentAt != nil {
 		// Delivered already: send nothing. The question the welcome asked stays
 		// open until the timezone is known, so a late answer is still understood.
-		if !timezoneKnown {
+		if !known {
 			return nil
 		}
 		return s.setAwaitingTimezone(ctx, userID, false)
 	}
-	if err = s.setAwaitingTimezone(ctx, userID, !timezoneKnown); err != nil {
+	if err = s.setAwaitingTimezone(ctx, userID, !known); err != nil {
 		return err
 	}
 
@@ -92,7 +86,7 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 		return fmt.Errorf("start conversation: %w", err)
 	}
 	text := welcomeText
-	if !timezoneKnown {
+	if !known {
 		text += askTimezoneText
 	}
 	if err = s.messenger.Send(ctx, userID, conv.Channel, welcomeID, text); err != nil {
@@ -104,25 +98,49 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 	return nil
 }
 
+// openConversation creates userID's conversation or records the channel they
+// now write on. An empty channel keeps the stored one, or else defaultChannel.
+func openConversation(
+	ctx context.Context,
+	convs repository.ConversationRepository,
+	defaultChannel, userID, channel string,
+) (*models.Conversation, error) {
+	conv := &models.Conversation{UserID: userID, Channel: channel}
+	if err := convs.Upsert(ctx, conv); err != nil {
+		return nil, fmt.Errorf("open conversation: %w", err)
+	}
+	if conv.Channel == "" {
+		if err := convs.SetChannel(ctx, userID, defaultChannel); err != nil {
+			return nil, fmt.Errorf("open conversation: %w", err)
+		}
+		conv.Channel = defaultChannel
+	}
+	return conv, nil
+}
+
 // knownChannel returns channel when Overdo can send on it, "" otherwise.
-func (s *Starter) knownChannel(channel string) string {
-	if _, ok := s.routes[channel]; ok {
+func knownChannel(routes map[string]string, channel string) string {
+	if _, ok := routes[channel]; ok {
 		return channel
 	}
 	return ""
 }
 
+// timezoneKnown reports whether the person's timezone was ever chosen: the
+// conversation says so (Start or set_timezone saved it, UTC included), or the
+// stored zone is not the default, which covers the preferences API.
+func timezoneKnown(conv *models.Conversation, prefs *models.UserPreferences) bool {
+	return conv.TimezoneSet || (prefs.Timezone != "" && prefs.Timezone != defaultTimezone)
+}
+
 // saveTimezone saves timezone when it is valid and the person has not chosen
-// one, and reports whether the person's timezone is known. A zone counts as
-// chosen when the conversation says so (Start or set_timezone saved it, UTC
-// included) or the stored zone is not the "UTC" default, which covers a zone
-// set through the preferences API.
+// one, and reports whether the person's timezone is known.
 func (s *Starter) saveTimezone(ctx context.Context, conv *models.Conversation, timezone string) (bool, error) {
 	prefs, err := s.prefs.GetOrCreate(ctx, conv.UserID)
 	if err != nil {
 		return false, fmt.Errorf("start conversation: %w", err)
 	}
-	if conv.TimezoneSet || (prefs.Timezone != "" && prefs.Timezone != defaultTimezone) {
+	if timezoneKnown(conv, prefs) {
 		return true, nil
 	}
 	if !validTimezone(timezone) {

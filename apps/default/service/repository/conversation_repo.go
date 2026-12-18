@@ -8,6 +8,7 @@ import (
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/workerpool"
+	"gorm.io/datatypes"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
@@ -37,6 +38,10 @@ type ConversationRepository interface {
 	MarkWelcomeSent(ctx context.Context, userID string) error
 	// MarkTimezoneSet records that the person chose their timezone.
 	MarkTimezoneSet(ctx context.Context, userID string) error
+	// ClaimSlowdown reports whether messageID may carry the one "slow down"
+	// reply of the window ending at now. The message that won keeps winning,
+	// so its redelivery still replies.
+	ClaimSlowdown(ctx context.Context, userID, messageID string, now time.Time, window time.Duration) (bool, error)
 	// SetStatus sets the status and, with it, when a pause ends (nil clears it).
 	SetStatus(ctx context.Context, userID, status string, pausedUntil *time.Time) error
 }
@@ -127,6 +132,22 @@ func (r *conversationRepository) MarkTimezoneSet(ctx context.Context, userID str
 	return r.update(ctx, userID, map[string]any{"timezone_set": true})
 }
 
+func (r *conversationRepository) ClaimSlowdown(
+	ctx context.Context,
+	userID, messageID string,
+	now time.Time,
+	window time.Duration,
+) (bool, error) {
+	res := r.Pool().DB(ctx, false).Table(models.Conversation{}.TableName()).
+		Where("user_id = ? AND deleted_at IS NULL", userID).
+		Where("slowdown_at IS NULL OR slowdown_at <= ? OR slowdown_message_id = ?", now.Add(-window), messageID).
+		Updates(map[string]any{"slowdown_at": now, "slowdown_message_id": messageID, columnModifiedAt: now})
+	if res.Error != nil {
+		return false, fmt.Errorf("claim slowdown: %w", res.Error)
+	}
+	return res.RowsAffected == 1, nil
+}
+
 func (r *conversationRepository) SetStatus(
 	ctx context.Context,
 	userID, status string,
@@ -153,17 +174,27 @@ type TurnRepository interface {
 	// Insert stores a new turn. When the message already has one, it returns
 	// that turn with created false and stores nothing.
 	Insert(ctx context.Context, t *models.Turn) (existing *models.Turn, created bool, err error)
+	// Get returns the message's turn or a not-found error.
+	Get(ctx context.Context, messageID string) (*models.Turn, error)
 	// TakeLease claims a received turn for lease from now. It reports false
 	// when the turn is not received or another worker's lease is still running.
 	TakeLease(ctx context.Context, messageID string, now time.Time, lease time.Duration) (bool, error)
+	// ReleaseLease ends the lease that runs until leasedUntil, so the next
+	// delivery can start at once. Any other lease is left alone.
+	ReleaseLease(ctx context.Context, messageID string, leasedUntil time.Time) error
+	// SavePlan stores what a received turn asks for. Only the holder of the
+	// lease that runs until leasedUntil may; anyone else gets ErrConflict.
+	SavePlan(ctx context.Context, messageID string, leasedUntil time.Time, plan []byte) error
 	// MarkApplied records the outcome of a received turn. It returns
 	// ErrConflict when the turn is no longer received.
 	MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error
 	// MarkStatus moves a turn to status. Replied and dropped turns never change and
-	// an applied one only becomes replied; otherwise it returns ErrConflict.
+	// an applied one only becomes replied, or deferred when its intent is
+	// TurnDeferred; otherwise it returns ErrConflict.
 	MarkStatus(ctx context.Context, messageID, status string) error
-	// CountSince counts a user's turns created at or after since.
-	CountSince(ctx context.Context, userID string, since time.Time) (int64, error)
+	// CountUpTo counts the user's turns in the window that ends with t, t
+	// included. Later turns do not count, so a redelivery gets the same answer.
+	CountUpTo(ctx context.Context, t *models.Turn, window time.Duration) (int64, error)
 }
 
 type turnRepository struct {
@@ -190,12 +221,20 @@ func (r *turnRepository) Insert(ctx context.Context, t *models.Turn) (*models.Tu
 	if !IsUniqueViolation(err) {
 		return nil, false, fmt.Errorf("insert turn: %w", err)
 	}
-	existing := &models.Turn{}
-	if getErr := r.Pool().DB(ctx, false).
-		Where("message_id = ? AND deleted_at IS NULL", t.MessageID).First(existing).Error; getErr != nil {
-		return nil, false, fmt.Errorf("load existing turn: %w", getErr)
+	existing, err := r.Get(ctx, t.MessageID)
+	if err != nil {
+		return nil, false, err
 	}
 	return existing, false, nil
+}
+
+func (r *turnRepository) Get(ctx context.Context, messageID string) (*models.Turn, error) {
+	t := &models.Turn{}
+	err := r.Pool().DB(ctx, false).Where("message_id = ? AND deleted_at IS NULL", messageID).First(t).Error
+	if err != nil {
+		return nil, fmt.Errorf("get turn: %w", err)
+	}
+	return t, nil
 }
 
 func (r *turnRepository) TakeLease(
@@ -212,6 +251,38 @@ func (r *turnRepository) TakeLease(
 		return false, fmt.Errorf("take turn lease: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
+}
+
+func (r *turnRepository) ReleaseLease(ctx context.Context, messageID string, leasedUntil time.Time) error {
+	if err := r.underLease(ctx, messageID, leasedUntil).
+		Updates(map[string]any{"leased_until": time.Unix(0, 0), columnModifiedAt: time.Now()}).Error; err != nil {
+		return fmt.Errorf("release turn lease: %w", err)
+	}
+	return nil
+}
+
+func (r *turnRepository) SavePlan(
+	ctx context.Context,
+	messageID string,
+	leasedUntil time.Time,
+	plan []byte,
+) error {
+	res := r.underLease(ctx, messageID, leasedUntil).
+		Updates(map[string]any{"plan": datatypes.JSON(plan), columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return fmt.Errorf("save turn plan: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("save turn plan: %w", ErrConflict)
+	}
+	return nil
+}
+
+// underLease selects the received turn while the lease until leasedUntil is the current one.
+func (r *turnRepository) underLease(ctx context.Context, messageID string, leasedUntil time.Time) *gorm.DB {
+	return r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("message_id = ? AND status = ? AND leased_until = ? AND deleted_at IS NULL",
+			messageID, models.TurnReceived, leasedUntil)
 }
 
 func (r *turnRepository) MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error {
@@ -234,12 +305,19 @@ func (r *turnRepository) MarkApplied(ctx context.Context, messageID, intent, rep
 }
 
 func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status string) error {
-	// A replied or dropped turn is final; an applied one only moves on to replied.
-	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
-		Where("message_id = ? AND deleted_at IS NULL AND (status IN ? OR (status = ? AND ? = ?))",
-			messageID, []string{models.TurnReceived, models.TurnDeferred}, models.TurnApplied,
-			status, models.TurnReplied).
-		Updates(map[string]any{columnStatus: status, columnModifiedAt: time.Now()})
+	// A replied or dropped turn is final; an applied one only ends as replied or deferred.
+	db := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("message_id = ? AND deleted_at IS NULL", messageID)
+	open := []string{models.TurnReceived, models.TurnDeferred}
+	switch status {
+	case models.TurnReplied:
+		db = db.Where("status IN ?", append(open, models.TurnApplied))
+	case models.TurnDeferred:
+		db = db.Where("status IN ? OR (status = ? AND intent = ?)", open, models.TurnApplied, models.TurnDeferred)
+	default:
+		db = db.Where("status IN ?", open)
+	}
+	res := db.Updates(map[string]any{columnStatus: status, columnModifiedAt: time.Now()})
 	if res.Error != nil {
 		return fmt.Errorf("mark turn %s: %w", status, res.Error)
 	}
@@ -249,10 +327,11 @@ func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status strin
 	return nil
 }
 
-func (r *turnRepository) CountSince(ctx context.Context, userID string, since time.Time) (int64, error) {
+func (r *turnRepository) CountUpTo(ctx context.Context, t *models.Turn, window time.Duration) (int64, error) {
 	var n int64
 	err := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
-		Where("user_id = ? AND created_at >= ? AND deleted_at IS NULL", userID, since).Count(&n).Error
+		Where("user_id = ? AND created_at >= ? AND id <= ? AND deleted_at IS NULL",
+			t.UserID, t.CreatedAt.Add(-window), t.GetID()).Count(&n).Error
 	if err != nil {
 		return 0, fmt.Errorf("count turns: %w", err)
 	}
@@ -311,6 +390,7 @@ func (r *stateRepository) Save(ctx context.Context, s *models.ConversationState)
 		Updates(map[string]any{
 			"focus_goal_id":  s.FocusGoalID,
 			"awaiting":       s.Awaiting,
+			"offered_at":     s.OfferedAt,
 			"turns":          s.Turns,
 			"version":        next,
 			columnModifiedAt: time.Now(),

@@ -63,7 +63,7 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 		}
 	}
 	if activeCount >= MaxActiveGoalsPerUser {
-		return nil, fmt.Errorf("%w: at most %d open goals", ErrConflict, MaxActiveGoalsPerUser)
+		return nil, ErrTooManyGoals
 	}
 
 	goal := &models.Goal{
@@ -74,7 +74,7 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 	}
 	if createErr := s.goalRepo.Create(ctx, goal); createErr != nil {
 		if repository.IsUniqueViolation(createErr) {
-			return nil, fmt.Errorf("%w: a goal with this title already exists", ErrConflict)
+			return nil, ErrTitleTaken
 		}
 		return nil, fmt.Errorf("create goal: %w", createErr)
 	}
@@ -91,16 +91,9 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 // replayedGoal returns the goal a redelivered turn already created, or nil
 // when this turn has not created one.
 func (s *GoalService) replayedGoal(ctx context.Context, userID string) (*models.Goal, error) {
-	key, ok := NextTurnKey(ctx, models.EventGoalCreated)
-	if !ok {
-		return nil, nil //nolint:nilnil // nil means "no replay"
-	}
-	stored, err := s.eventRepo.GetByIdempotencyKey(ctx, userID, key)
-	if err != nil {
-		if repository.IsNotFound(err) {
-			return nil, nil //nolint:nilnil // nil means "no replay"
-		}
-		return nil, fmt.Errorf("check replayed goal: %w", err)
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventGoalCreated)
+	if err != nil || stored == nil {
+		return nil, err
 	}
 	return loadOwnedGoal(ctx, s.goalRepo, userID, stored.GoalID)
 }
@@ -141,7 +134,7 @@ func (s *GoalService) UpdateGoal(ctx context.Context, userID, goalID, title, des
 
 	if _, updateErr := s.goalRepo.Update(ctx, goal, "title", "description"); updateErr != nil {
 		if repository.IsUniqueViolation(updateErr) {
-			return nil, fmt.Errorf("%w: a goal with this title already exists", ErrConflict)
+			return nil, ErrTitleTaken
 		}
 		return nil, fmt.Errorf("update goal: %w", updateErr)
 	}
@@ -174,7 +167,7 @@ func (s *GoalService) TransitionGoal(
 		return goal, nil
 	}
 	if !transitionAllowed(goal.Status, newStatus) {
-		return nil, fmt.Errorf("%w: cannot move a goal from %s to %s", ErrConflict, goal.Status, newStatus)
+		return nil, fmt.Errorf("%w from %s to %s", ErrTransition, goal.Status, newStatus)
 	}
 
 	goal.Status = newStatus

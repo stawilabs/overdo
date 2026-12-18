@@ -36,6 +36,10 @@ type Conversation struct {
 	WelcomeSentAt *time.Time `gorm:"column:welcome_sent_at"`
 	// TimezoneSet records that the person chose their timezone (UTC included).
 	TimezoneSet bool `gorm:"column:timezone_set;not null;default:false"`
+	// SlowdownAt and SlowdownMessageID record the last "you're sending a lot"
+	// reply and the inbound message it answered, so a window has only one.
+	SlowdownAt        *time.Time `gorm:"column:slowdown_at"`
+	SlowdownMessageID string     `gorm:"column:slowdown_message_id;not null;default:''"`
 }
 
 // TableName returns the database table name.
@@ -46,14 +50,17 @@ func (Conversation) TableName() string { return "conversations" }
 type Turn struct {
 	data.BaseModel `gorm:"embedded"`
 
-	MessageID      string    `gorm:"column:message_id;not null;uniqueIndex"`
-	UserID         string    `gorm:"column:user_id;not null;index:conversation_turns_user_created_idx,priority:1"`
-	Channel        string    `gorm:"column:channel;not null;default:''"`
-	Status         string    `gorm:"column:status;not null;default:received"`
-	LeasedUntil    time.Time `gorm:"column:leased_until;not null"`
-	Intent         string    `gorm:"column:intent;not null;default:''"`
-	ReplyMessageID string    `gorm:"column:reply_message_id;not null;default:''"`
-	ReplyText      string    `gorm:"column:reply_text;not null;default:''"`
+	MessageID   string    `gorm:"column:message_id;not null;uniqueIndex"`
+	UserID      string    `gorm:"column:user_id;not null;index:conversation_turns_user_created_idx,priority:1"`
+	Channel     string    `gorm:"column:channel;not null;default:''"`
+	Status      string    `gorm:"column:status;not null;default:received"`
+	LeasedUntil time.Time `gorm:"column:leased_until;not null"`
+	Intent      string    `gorm:"column:intent;not null;default:''"`
+	// Plan is what the message was understood to ask for, stored before it is
+	// applied so that a redelivery applies the same thing. Nil until then.
+	Plan           datatypes.JSON `gorm:"column:plan;type:jsonb"`
+	ReplyMessageID string         `gorm:"column:reply_message_id;not null;default:''"`
+	ReplyText      string         `gorm:"column:reply_text;not null;default:''"`
 }
 
 // TableName returns the database table name.
@@ -65,10 +72,13 @@ func (Turn) TableName() string { return "conversation_turns" }
 type ConversationState struct {
 	data.BaseModel `gorm:"embedded"`
 
-	UserID      string         `gorm:"column:user_id;not null;uniqueIndex"`
-	FocusGoalID string         `gorm:"column:focus_goal_id;not null;default:''"`
-	Awaiting    string         `gorm:"column:awaiting;not null;default:''"`
-	Turns       datatypes.JSON `gorm:"column:turns;type:jsonb;not null;default:'[]'"`
+	UserID      string `gorm:"column:user_id;not null;uniqueIndex"`
+	FocusGoalID string `gorm:"column:focus_goal_id;not null;default:''"`
+	Awaiting    string `gorm:"column:awaiting;not null;default:''"`
+	// OfferedAt is the time suggested with the focus goal's open proposal: a
+	// "yes" accepts exactly this time.
+	OfferedAt *time.Time     `gorm:"column:offered_at"`
+	Turns     datatypes.JSON `gorm:"column:turns;type:jsonb;not null;default:'[]'"`
 }
 
 // TableName returns the database table name.

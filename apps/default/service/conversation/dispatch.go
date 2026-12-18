@@ -1,0 +1,535 @@
+package conversation
+
+import (
+	"context"
+	"errors"
+	"time"
+
+	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/models"
+)
+
+// neutralConfidence stands in for the 1-5 rating a review needs, which a
+// person answering in their own words does not give.
+const neutralConfidence = 3
+
+// plan is an intent with everything decided that depended on the state of the
+// conversation. It is stored on the turn before it is applied, so a redelivery
+// does the same thing whatever the model would say the second time.
+type plan struct {
+	Intent Intent `json:"intent"`
+	// Until is Intent.Until, which Intent leaves out of its JSON.
+	Until  *time.Time `json:"until,omitempty"`
+	GoalID string     `json:"goal_id,omitempty"`
+	// InFocus marks that GoalID is the goal the conversation was about.
+	InFocus bool `json:"in_focus,omitempty"`
+	// At is the offered time a "yes" agrees to.
+	At *time.Time `json:"at,omitempty"`
+	// Ask, when set, is the question to put to the person instead of acting.
+	Ask string `json:"ask,omitempty"`
+	// Awaiting is what the coach waits for after asking, or still waits for
+	// after an intent that answers something else.
+	Awaiting string `json:"awaiting,omitempty"`
+}
+
+// outcome is what applying a plan produced.
+type outcome struct {
+	text string
+	// next is what the conversation turns to; nil leaves it as it was.
+	next *focus
+	// deferred marks that the model was unavailable and nothing was done.
+	deferred bool
+}
+
+// focus is the goal the conversation is about and what the coach waits for.
+type focus struct {
+	goalID    string
+	awaiting  string
+	offeredAt *time.Time
+}
+
+func say(text string) *outcome { return &outcome{text: text} }
+
+func sayAbout(goalID, awaiting, text string) *outcome {
+	return &outcome{text: text, next: &focus{goalID: goalID, awaiting: awaiting}}
+}
+
+// resolve decides which goal and which offer an intent is about, or what has
+// to be asked first.
+func resolve(r *request, state *models.ConversationState, in *Intent) *plan {
+	p := &plan{Intent: *in, Until: in.Until, Awaiting: state.Awaiting}
+	switch in.Kind {
+	case business.IntentAccept, business.IntentReject, business.IntentLogSession, business.IntentBlocked,
+		business.IntentPropose, business.IntentEncourage, business.IntentReviewAnswer:
+		p.pickActiveGoal(r, state)
+		if p.Ask != "" {
+			return p
+		}
+		if in.Kind == business.IntentAccept && p.GoalID == state.FocusGoalID {
+			p.At = state.OfferedAt
+		}
+		if in.Kind == business.IntentLogSession && in.Minutes == 0 {
+			p.Ask, p.Awaiting = askMinutesText, awaitingMinutes
+			if !in.Completed {
+				p.Awaiting = awaitingMinutesOpen
+			}
+		}
+	case business.IntentPause, business.IntentStatus:
+		// Without a goal these are about messages, and about every goal.
+		p.GoalID = in.GoalRef
+		p.InFocus = p.GoalID == state.FocusGoalID
+	case business.IntentResume:
+		p.pickPausedGoal(r)
+	default:
+		if r.goal(state.FocusGoalID) != nil {
+			p.GoalID = state.FocusGoalID
+		}
+	}
+	return p
+}
+
+// pickActiveGoal chooses the goal the person named, else the one being talked
+// about, else the only one there is, and otherwise asks.
+func (p *plan) pickActiveGoal(r *request, state *models.ConversationState) {
+	if p.Intent.GoalRef != "" {
+		p.GoalID = p.Intent.GoalRef
+		return
+	}
+	if g := r.goal(state.FocusGoalID); g != nil && g.Status == models.GoalStatusActive {
+		p.GoalID = g.GetID()
+		return
+	}
+	active := r.goalsWith(models.GoalStatusActive)
+	paused := r.goalsWith(models.GoalStatusPaused)
+	switch {
+	case len(active) == 1:
+		p.GoalID = active[0].GetID()
+	case len(active) > 1:
+		p.Ask, p.Awaiting = whichGoalText(active), awaitingGoal
+	case len(paused) > 0:
+		p.Ask = allPausedText
+	default:
+		p.Ask = noGoalText
+	}
+}
+
+// pickPausedGoal chooses what "resume" is about: the named goal; else only
+// messages, when those were silenced; else the paused goal.
+func (p *plan) pickPausedGoal(r *request) {
+	if p.Intent.GoalRef != "" {
+		p.GoalID = p.Intent.GoalRef
+		return
+	}
+	if r.conv.Status == models.ConversationStopped ||
+		(r.conv.PausedUntil != nil && r.conv.PausedUntil.After(r.now)) {
+		return
+	}
+	switch paused := r.goalsWith(models.GoalStatusPaused); len(paused) {
+	case 0:
+		p.Ask = nothingPausedText
+	case 1:
+		p.GoalID = paused[0].GetID()
+	default:
+		p.Ask, p.Awaiting = whichGoalText(paused), awaitingGoal
+	}
+}
+
+func (r *request) goalsWith(status models.GoalStatus) []*models.Goal {
+	var out []*models.Goal
+	for _, g := range r.goals {
+		if g.Status == status {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// dispatch applies r.plan through the business services, under the turn key in
+// ctx, and composes the reply. Running it again for the same turn has no
+// further effect.
+func (h *inboundHandler) dispatch(ctx context.Context, r *request) (*outcome, error) {
+	p := r.plan
+	if p.Ask != "" {
+		return sayAbout(p.GoalID, p.Awaiting, p.Ask), nil
+	}
+	switch p.Intent.Kind {
+	case business.IntentCreateGoal:
+		return h.createGoal(ctx, r)
+	case business.IntentAccept:
+		return h.accept(ctx, r)
+	case business.IntentReject:
+		return h.reject(ctx, r)
+	case business.IntentLogSession:
+		return h.logSession(ctx, r)
+	case business.IntentBlocked:
+		return h.blocked(ctx, r)
+	case business.IntentPropose:
+		return h.propose(ctx, r)
+	case business.IntentEncourage:
+		text, err := h.Coach.GetEncouragement(ctx, r.userID, p.GoalID)
+		return say(text), err
+	case business.IntentReviewAnswer:
+		return h.review(ctx, r)
+	case business.IntentStatus:
+		return h.status(ctx, r)
+	case business.IntentPause:
+		return h.pause(ctx, r)
+	case business.IntentResume:
+		return h.resume(ctx, r)
+	case business.IntentStop:
+		return say(stoppedText), h.Conversations.SetStatus(ctx, r.userID, models.ConversationStopped, nil)
+	case business.IntentSetTimezone:
+		return h.setTimezone(ctx, r)
+	case business.IntentSetPreferences:
+		return h.setPreference(ctx, r)
+	case business.IntentSetChannel:
+		return h.setChannel(ctx, r)
+	case business.IntentConnectCalendar:
+		return say(connectCalendarText), nil
+	case business.IntentDisconnectCalendar:
+		return say(disconnectCalendarText), nil
+	case business.IntentHelp:
+		return say(helpText), nil
+	case business.IntentSmalltalk:
+		return smalltalk(r), nil
+	case models.TurnDeferred:
+		return &outcome{text: deferredText, deferred: true}, nil
+	case intentOverQuota:
+		return say(overQuotaText), nil
+	default:
+		return say(business.Unclear(p.Intent.Question).Question), nil
+	}
+}
+
+// coachAway reports whether err only means the coach could not be asked just
+// now, so what was done before it still stands.
+func coachAway(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && (errors.Is(err, business.ErrUnavailable) || errors.Is(err, business.ErrRateLimited))
+}
+
+func (h *inboundHandler) createGoal(ctx context.Context, r *request) (*outcome, error) {
+	in := r.plan.Intent
+	goal, err := h.Goals.CreateGoal(ctx, r.userID, in.Title, in.Description)
+	if errors.Is(err, business.ErrTitleTaken) {
+		for _, g := range r.goals {
+			if g.Title != in.Title {
+				continue
+			}
+			if g.Status == models.GoalStatusPaused {
+				return say(pausedGoalText(g.Title)), nil
+			}
+			return sayAbout(g.GetID(), "", goalExistsText(g.Title)), nil
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, goal.GetID(), r.text)
+	switch {
+	case err == nil:
+		return r.offer(goal.GetID(), "Let's start small: ", proposal.NextAction, proposal.EstimatedMinutes), nil
+	case coachAway(ctx, err):
+		return sayAbout(goal.GetID(), "", goalSavedText(goal.Title)), nil
+	default:
+		return nil, err
+	}
+}
+
+func (h *inboundHandler) propose(ctx context.Context, r *request) (*outcome, error) {
+	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, r.plan.GoalID, r.text)
+	if err != nil {
+		return nil, err
+	}
+	out := r.offer(r.plan.GoalID, "Next: ", proposal.NextAction, proposal.EstimatedMinutes)
+	if why := sentence(proposal.Rationale); why != "" {
+		out.text = why + "\n" + out.text
+	}
+	return out, nil
+}
+
+func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, error) {
+	goalID := r.plan.GoalID
+	result, err := h.Coach.AcceptProposal(ctx, r.userID, goalID, 0, r.plan.At)
+	tooLate := errors.Is(err, business.ErrTimePassed)
+	if err != nil && !tooLate {
+		return nil, err
+	}
+	dashboard, dashErr := h.Coach.GetGoalDashboard(ctx, r.userID, goalID)
+	if dashErr != nil {
+		return nil, dashErr
+	}
+	task := dashboard.CurrentTask
+	if task == nil {
+		return nil, business.ErrNoOpenProposal
+	}
+	if tooLate {
+		return r.offer(
+			goalID,
+			"That time has gone by. Still up for this? ",
+			task.Description,
+			task.EstimatedMinutes,
+		), nil
+	}
+	return sayAbout(goalID, awaitingMinutes, r.acceptedText(task, result)), nil
+}
+
+func (h *inboundHandler) reject(ctx context.Context, r *request) (*outcome, error) {
+	if err := h.Coach.RejectProposal(ctx, r.userID, r.plan.GoalID, r.plan.Intent.Reason); err != nil {
+		return nil, err
+	}
+	return sayAbout(r.plan.GoalID, "", rejectedText), nil
+}
+
+func (h *inboundHandler) logSession(ctx context.Context, r *request) (*outcome, error) {
+	goalID, in := r.plan.GoalID, r.plan.Intent
+	notes := in.Text
+	if notes == "" {
+		notes = r.text
+	}
+	if err := h.Coach.CompleteSession(ctx, r.userID, goalID, in.Minutes, notes, in.Completed); err != nil {
+		return nil, err
+	}
+	dashboard, err := h.Coach.GetGoalDashboard(ctx, r.userID, goalID)
+	if err != nil {
+		return nil, err
+	}
+	logged := loggedText(in.Minutes, dashboard)
+
+	if !in.Completed {
+		if task := dashboard.CurrentTask; task != nil {
+			return sayAbout(goalID, awaitingMinutes, logged+"\n"+stillOpenText(task)), nil
+		}
+		return sayAbout(goalID, "", logged+"\n"+askNextText), nil
+	}
+	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, goalID, "")
+	switch {
+	case err == nil:
+		return r.offer(goalID, logged+"\nNext: ", proposal.NextAction, proposal.EstimatedMinutes), nil
+	case coachAway(ctx, err):
+		return sayAbout(goalID, "", logged+"\n"+askNextText), nil
+	default:
+		return nil, err
+	}
+}
+
+func (h *inboundHandler) blocked(ctx context.Context, r *request) (*outcome, error) {
+	reason := r.plan.Intent.Reason
+	if reason == "" {
+		reason = r.text
+	}
+	if err := h.Coach.ReportBlocked(ctx, r.userID, r.plan.GoalID, reason, r.plan.Intent.Category); err != nil {
+		return nil, err
+	}
+	return sayAbout(r.plan.GoalID, "", blockedText(r.title(r.plan.GoalID))), nil
+}
+
+func (h *inboundHandler) review(ctx context.Context, r *request) (*outcome, error) {
+	answer := r.plan.Intent.Text
+	if answer == "" {
+		answer = r.text
+	}
+	improvement, err := h.Reviews.SubmitReview(ctx, r.userID, r.plan.GoalID, &business.ReviewAnswers{
+		WhatToChange: truncate(answer, business.MaxMessageChars), Confidence: neutralConfidence,
+	})
+	if err != nil {
+		return nil, err
+	}
+	lead := "Thanks for looking back. One thing to try: " + sentence(improvement.ProcessChange) + "\nNext: "
+	return r.offer(r.plan.GoalID, lead, improvement.NextAction, improvement.EstimatedMinutes), nil
+}
+
+func (h *inboundHandler) status(ctx context.Context, r *request) (*outcome, error) {
+	goals := r.goals
+	if r.plan.GoalID != "" {
+		goals = nil
+		if g := r.goal(r.plan.GoalID); g != nil {
+			goals = []*models.Goal{g}
+		}
+	}
+	if len(goals) == 0 {
+		return say(noGoalText), nil
+	}
+	var dashboards []*business.GoalDashboard
+	for _, g := range goals[:min(len(goals), maxListedGoals)] {
+		d, err := h.Coach.GetGoalDashboard(ctx, r.userID, g.GetID())
+		if err != nil {
+			return nil, err
+		}
+		dashboards = append(dashboards, d)
+	}
+	return say(statusText(dashboards, len(goals))), nil
+}
+
+// pause pauses one goal, or Overdo's own messages when no goal was named.
+func (h *inboundHandler) pause(ctx context.Context, r *request) (*outcome, error) {
+	p := r.plan
+	if p.GoalID == "" {
+		status := models.ConversationActive
+		if p.Until == nil {
+			status = models.ConversationStopped
+		}
+		return say(r.quietText(p.Until)), h.Conversations.SetStatus(ctx, r.userID, status, p.Until)
+	}
+	goal, err := h.Goals.TransitionGoal(ctx, r.userID, p.GoalID, models.GoalStatusPaused, p.Intent.Reason)
+	if err != nil {
+		return nil, err
+	}
+	text := r.goalPausedText(goal.Title, p.Until)
+	if !p.InFocus {
+		return say(text), nil
+	}
+	return sayAbout("", "", text), nil
+}
+
+// resume lets Overdo write first again and, when the plan names a goal,
+// makes that goal active.
+func (h *inboundHandler) resume(ctx context.Context, r *request) (*outcome, error) {
+	if err := h.Conversations.SetStatus(ctx, r.userID, models.ConversationActive, nil); err != nil {
+		return nil, err
+	}
+	if r.plan.GoalID == "" {
+		return say(resumedText), nil
+	}
+	goal, err := h.Goals.TransitionGoal(ctx, r.userID, r.plan.GoalID, models.GoalStatusActive, "")
+	if err != nil {
+		return nil, err
+	}
+	lead := "“" + goal.Title + "” is active again."
+	out, err := h.offerOpenTask(ctx, r, goal.GetID(), lead)
+	if err != nil || out != nil {
+		return out, err
+	}
+	return sayAbout(goal.GetID(), "", lead+" "+askNextText), nil
+}
+
+func (h *inboundHandler) setTimezone(ctx context.Context, r *request) (*outcome, error) {
+	prefs, err := h.Preferences.Update(ctx, r.userID,
+		&business.PreferencesUpdate{Timezone: r.plan.Intent.Timezone})
+	if err != nil {
+		return nil, err
+	}
+	if err = h.Conversations.MarkTimezoneSet(ctx, r.userID); err != nil {
+		return nil, err
+	}
+	r.prefs, r.conv.TimezoneSet = prefs, true
+
+	lead := timezoneSetText(prefs.Timezone)
+	if len(r.goals) == 0 {
+		return sayAbout("", "", lead+" "+askGoalText), nil
+	}
+	if r.plan.GoalID != "" {
+		// A step offered without a time can now be given one.
+		out, offerErr := h.offerOpenTask(ctx, r, r.plan.GoalID, lead)
+		if offerErr != nil || out != nil {
+			return out, offerErr
+		}
+	}
+	awaiting := r.plan.Awaiting
+	if awaiting == awaitingTimezone {
+		awaiting = ""
+	}
+	return sayAbout(r.plan.GoalID, awaiting, lead+" I'll suggest times that fit your day."), nil
+}
+
+// offerOpenTask offers the goal's proposed but not yet accepted step again,
+// with a fresh time. It returns nil when there is no such step.
+func (h *inboundHandler) offerOpenTask(
+	ctx context.Context,
+	r *request,
+	goalID, lead string,
+) (*outcome, error) {
+	dashboard, err := h.Coach.GetGoalDashboard(ctx, r.userID, goalID)
+	if err != nil {
+		return nil, err
+	}
+	task := dashboard.CurrentTask
+	if task == nil || task.Accepted || dashboard.Goal.Status != models.GoalStatusActive {
+		return nil, nil //nolint:nilnil // nil means "nothing to offer"
+	}
+	return r.offer(goalID, lead+"\nNext: ", task.Description, task.EstimatedMinutes), nil
+}
+
+func (h *inboundHandler) setPreference(ctx context.Context, r *request) (*outcome, error) {
+	in := r.plan.Intent
+	update, ok := parsePreference(in.Field, in.Text)
+	if !ok {
+		return say(preferenceHint(in.Field)), nil
+	}
+	prefs, err := h.Preferences.Update(ctx, r.userID, update)
+	if errors.Is(err, business.ErrInvalidArgument) {
+		return say(preferenceHint(in.Field)), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return say(preferenceSetText(in.Field, prefs)), nil
+}
+
+func (h *inboundHandler) setChannel(ctx context.Context, r *request) (*outcome, error) {
+	channel := r.plan.Intent.Channel
+	if knownChannel(h.Routes, channel) == "" {
+		return say(unknownChannelText(channel, h.Routes)), nil
+	}
+	return say(channelSetText(channel)), h.Conversations.SetChannel(ctx, r.userID, channel)
+}
+
+func smalltalk(r *request) *outcome {
+	if len(r.goals) == 0 {
+		if timezoneKnown(r.conv, r.prefs) {
+			return sayAbout("", "", welcomeText)
+		}
+		return sayAbout("", awaitingTimezone, welcomeText+askTimezoneText)
+	}
+	return say(smalltalkText(r.title(r.plan.GoalID)))
+}
+
+// suggestTime is the time offered with a proposal: when the person's next
+// working window opens. It is nil when their timezone is unknown, since any
+// time would then be a guess.
+func (r *request) suggestTime() *time.Time {
+	if !timezoneKnown(r.conv, r.prefs) {
+		return nil
+	}
+	at, ok := business.NextWindowStart(r.prefs, r.now)
+	if !ok {
+		return nil
+	}
+	return &at
+}
+
+// offer proposes a step with a time and waits for a yes to exactly that.
+func (r *request) offer(goalID, lead, action string, minutes int) *outcome {
+	at := r.suggestTime()
+	return &outcome{
+		text: lead + stepText(action, minutes) + ".\n" + r.askText(at),
+		next: &focus{goalID: goalID, awaiting: awaitingAccept, offeredAt: at},
+	}
+}
+
+// explain turns an error the person can do something about into a reply. It
+// returns nil for any other, which has the message redelivered.
+func explain(ctx context.Context, err error, goalTitle string) *outcome {
+	switch {
+	case ctx.Err() != nil:
+		return nil
+	case errors.Is(err, business.ErrUnavailable):
+		return &outcome{text: deferredText, deferred: true}
+	case errors.Is(err, business.ErrRateLimited):
+		return say(overQuotaText)
+	case errors.Is(err, business.ErrGoalNotActive):
+		return say(pausedGoalText(goalTitle))
+	case errors.Is(err, business.ErrNoOpenProposal):
+		return say(noProposalText)
+	case errors.Is(err, business.ErrTitleTaken):
+		return say(titleTakenText)
+	case errors.Is(err, business.ErrTooManyGoals):
+		return say(tooManyGoalsText)
+	case errors.Is(err, business.ErrNotFound), errors.Is(err, business.ErrTransition):
+		return say(goalGoneText)
+	case errors.Is(err, business.ErrInvalidArgument):
+		return say(business.UnclearQuestion)
+	default:
+		return nil
+	}
+}
