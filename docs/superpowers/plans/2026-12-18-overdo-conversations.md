@@ -74,7 +74,7 @@ Parts 1, 2 and 3 are independent of each other.
   `"bot.room." + owner`.
 
 - [ ] **Step 1: Failing tests** `TestBotRoutesParse` (`"a…=nats://x,b…=nats://y"` → 2; `""` → empty; malformed or
-  duplicate owner → error; owner must match `^[0-9a-v]{20}$`) and `TestBotRoutesRefuseMemInProduction`
+  duplicate owner → error; owner must match `^[0-9a-z]{20}$`) and `TestBotRoutesRefuseMemInProduction`
   (`SERVICE_ENVIRONMENT=production`, mem route → error naming `BOT_ROOM_ROUTES[<owner>]`; with `DoSetup` → ok).
 - [ ] **Step 2:** `go test ./apps/default/config/ -run BotRoutes` → FAIL.
 - [ ] **Step 3:** Implement; add routes to `validateDeployedQueues` and `validateQueueURI`.

@@ -236,9 +236,9 @@ the profile id, channel type, text and message id. For each message:
    The inbound consumer's `ack_wait` is 5 minutes, longer than the worst turn (two LLM calls with retries).
 3. Apply the per-user inbound limit (20 messages per 10 minutes, counted from `turns`). Over the limit, send one
    "You're sending a lot — give me a moment." per window and ack.
-4. Interpret the message (5.5) and apply it through the business services with `WithTurnKey(ctx, message_id)`. A
-   conflict on `conversation_state.version` (two messages from one person at once) returns an error, so the later
-   message is redelivered and applied after the earlier one; no per-user ordering is needed.
+4. Claim the person (a conditional update with an expiry, not a lock), so one message of theirs is handled at a time
+   and waiting messages go in arrival order (`turns.seq`). Then interpret the message (5.5) and apply it through the
+   business services with `WithTurnKey(ctx, message_id, started_at)`. The queue itself stays unordered and shared.
    Store the intent, reply text and a pre-generated reply id, and set status `applied`. The user's channel becomes
    the channel they wrote on.
 5. `messenger.Send` the reply, set `replied`, and ack.
@@ -428,8 +428,8 @@ silently.
 ## 6. Data model (Overdo migrations)
 
 - `conversations(user_id unique, channel, status active|stopped, paused_until, welcome_message_id)`
-- `turns(message_id unique, user_id, channel, status received|applied|replied|dropped|deferred, leased_until,
-  intent, reply_message_id, reply_text)`, index `(user_id, created_at)`
+- `turns(message_id unique, user_id, channel, status received|applied|replied|refused|dropped|deferred,
+  leased_until, seq, intent, reply_message_id, reply_text)`, index `(user_id, created_at)`
 - `llm_usage(user_id, day, calls)`, unique `(user_id, day)`
 - `conversation_state(user_id unique, focus_goal_id, awaiting, turns jsonb, version)`
 - `checkins(...)` as in 5.6 plus the turn's tenancy, index `(ingest_status, modified_at)` for the safety net
