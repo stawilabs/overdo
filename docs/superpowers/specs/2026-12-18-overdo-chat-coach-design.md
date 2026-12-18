@@ -4,8 +4,8 @@ Status: design, for approval. Date: 2026-12-18.
 
 ## 1. Intent
 
-Overdo should simply work for anyone who uses Stawi chat. A person taps one button, gets a private room with the
-Overdo coach and does everything there: set a goal, agree the next step, get reminded, report what happened, review.
+Overdo should simply work for anyone who uses Stawi chat. A person taps one button, gets a private room with
+Overdo and does everything there: set a goal, agree the next step, get reminded, report what happened, review.
 They never open another app, configure anything or link accounts. Overdo remains a backend; chat is its main interface.
 
 The user asked for:
@@ -17,7 +17,7 @@ The user asked for:
 ### What a user sees
 
 ```
-[taps "Coach me" in chat]
+[taps "Overdo" in chat]
 Overdo   Hi! What's one goal you want real progress on?
 You      Finish my thesis by March
 Overdo   Let's start small: outline chapter 2, about 45 min.
@@ -81,7 +81,7 @@ Platform:
   while the response says `more`. The `http` connector supports `auth: {mode: service}` (Trustage attaches its own
   token), as already used for opportunities' admin endpoints.
 - NATS: one account per domain (communications, platform, ...). A publish-only user (`scripts/new-nats-user.sh`,
-  Secret `natsuser-<domain>-<name>`) lets another domain publish one literal subject into the domain's stream, with the
+  Secret `natsuser-<domain>-<name>`) lets another domain publish one literal subject into the domain's stream, with
   JetStream ack returned (used today for the WhatsApp and email routes).
 
 ## 4. Approaches considered
@@ -130,7 +130,7 @@ relay call):
 
 Size: one gate, one config field, a publisher per route, tests. No API or client change in chat's server.
 
-Chat app (client) change: one entry point, "Coach me" (menu or new-chat sheet), that calls Overdo
+Chat app (client) change: one entry point, "Overdo" (menu or new-chat sheet), that calls Overdo
 `POST /overdo/api/v1/chat/start` with the user's token and then opens the returned room id. Bot rooms already render
 (`room_type_wire.dart`). **Builder must verify** a member can send TEXT in a bot room (server authz and composer UI);
 if either refuses, allowing it for the person member is part of this change.
@@ -164,7 +164,7 @@ behave the same:
 
 New package `apps/default/service/chat` (names are suggestions):
 
-- `channel` — `Start(userID)`: resolve the bot room (`CreateRoom` BOT, name "Overdo coach"), upsert `chat_channels`,
+- `channel` — `Start(userID)`: resolve the bot room (`CreateRoom` BOT, name "Overdo"), upsert `chat_channels`,
   send the welcome. Idempotent: an existing active channel returns its room.
 - `inbound` — Frame queue subscriber on `svc.overdo.chat.inbound`. Per message:
   1. Parse the fact; verify sender/room against `chat_channels` (drop otherwise, ack).
@@ -363,7 +363,7 @@ All models embed Frame's BaseModel; repositories use BaseRepository; portable GO
 - Calendar connect from chat uses the start-link + cookie flow; no email match against profile contacts (work
   calendars often use another email).
 - Overdo joins the PLATFORM NATS account; chat publishes through a publish-only user.
-- Chat app gets a single "Coach me" entry; no service directory. It sends the device timezone with `chat/start`.
+- Chat app gets a single "Overdo" entry; no service directory. It sends the device timezone with `chat/start`.
 - Core services gain three additive changes (agreed time, activity observer, idempotency key) so REST and chat behave
   the same; their existing behaviour is unchanged.
 - The coach suggests the time; a taken slot means a new offer, never a silent move.
