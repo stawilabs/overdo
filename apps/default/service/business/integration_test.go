@@ -72,6 +72,13 @@ func (f *fakeCoach) ReviewAndImprove(
 	}, f.err
 }
 
+func (f *fakeCoach) Interpret(context.Context, *business.InterpretInput) (*business.Intent, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	return &business.Intent{Kind: business.IntentSmalltalk, Confidence: 1}, f.err
+}
+
 type env struct {
 	repos  *repository.Repositories
 	goals  *business.GoalService

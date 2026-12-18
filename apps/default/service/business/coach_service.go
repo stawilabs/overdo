@@ -21,6 +21,10 @@ type CoachProvider interface {
 	ProposeNextAction(ctx context.Context, input *CoachInput) (*TaskProposal, error)
 	GenerateEncouragement(ctx context.Context, input *CoachInput) (string, error)
 	ReviewAndImprove(ctx context.Context, input *CoachInput, review *ReviewAnswers) (*ReviewImprovement, error)
+	// Interpret reads one chat message and returns what it asks for, already
+	// normalized (see Intent.Normalize). It makes one LLM call but does not
+	// reserve quota: the caller reserves it first, as the quota belongs to the turn.
+	Interpret(ctx context.Context, input *InterpretInput) (*Intent, error)
 }
 
 // WorkScheduler places an accepted task on the user's calendar.

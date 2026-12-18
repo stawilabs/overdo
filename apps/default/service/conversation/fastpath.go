@@ -1,0 +1,112 @@
+package conversation
+
+import (
+	"regexp"
+	"strconv"
+	"strings"
+
+	"stawi.org/overdo/apps/default/service/business"
+)
+
+// What the coach can be waiting for, as stored in the conversation state.
+const (
+	awaitingAccept  = "accept"
+	awaitingMinutes = "minutes"
+)
+
+var (
+	yesWords = wordSet("yes", "y", "yep", "yeah", "yup", "ok", "okay", "sure", "sounds good", "do it", "lets do it")
+	noWords  = wordSet("no", "n", "nope", "skip", "not now", "pass")
+	// "done", "done 50", "done, 50 min", "done 90 minutes".
+	doneRe = regexp.MustCompile(`^done(?:[ ,]+(\d{1,4})(?: ?(?:m|min|mins|minute|minutes))?)?$`)
+	// "45", "45 min", for when the coach asked how long.
+	minutesRe = regexp.MustCompile(`^(\d{1,4})(?: ?(?:m|min|mins|minute|minutes))?$`)
+	spaceRe   = regexp.MustCompile(`\s+`)
+)
+
+func wordSet(words ...string) map[string]bool {
+	m := make(map[string]bool, len(words))
+	for _, w := range words {
+		m[w] = true
+	}
+	return m
+}
+
+// FastPath reads the simplest replies without a model: yes or no to an offer,
+// "done" with optional minutes, a bare number when the coach asked for
+// minutes, and stop, resume and help. awaiting is what the coach last asked
+// for. It reports false for anything else, which then goes to the model. A
+// matched intent has confidence 1.
+func FastPath(text, awaiting string) (Intent, bool) {
+	t := normalizeReply(text)
+	if t == "" {
+		return Intent{}, false
+	}
+
+	switch t {
+	case "stop":
+		return fast(business.IntentStop), true
+	case "resume":
+		return fast(business.IntentResume), true
+	case "help", "?":
+		return fast(business.IntentHelp), true
+	}
+
+	if awaiting == awaitingAccept {
+		switch {
+		case yesWords[t]:
+			return fast(business.IntentAccept), true
+		case noWords[t]:
+			return fast(business.IntentReject), true
+		}
+	}
+
+	if m := doneRe.FindStringSubmatch(t); m != nil {
+		in := fast(business.IntentLogSession)
+		in.Completed = true
+		if m[1] != "" {
+			minutes, ok := sessionMinutes(m[1])
+			if !ok {
+				return Intent{}, false
+			}
+			in.Minutes = minutes
+		}
+		return in, true
+	}
+
+	if awaiting == awaitingMinutes {
+		if m := minutesRe.FindStringSubmatch(t); m != nil {
+			minutes, ok := sessionMinutes(m[1])
+			if !ok {
+				return Intent{}, false
+			}
+			in := fast(business.IntentLogSession)
+			in.Completed = true
+			in.Minutes = minutes
+			return in, true
+		}
+	}
+	return Intent{}, false
+}
+
+func fast(kind string) Intent {
+	return Intent{Kind: kind, Confidence: 1}
+}
+
+// sessionMinutes parses digits and checks them against what a session may be.
+func sessionMinutes(digits string) (int, bool) {
+	n, err := strconv.Atoi(digits)
+	if err != nil || n < business.MinSessionMinutes || n > business.MaxSessionMinutes {
+		return 0, false
+	}
+	return n, true
+}
+
+// normalizeReply lowercases, trims and drops trailing punctuation so
+// "Sure!" and " ok. " match.
+func normalizeReply(text string) string {
+	t := strings.ToLower(strings.TrimSpace(text))
+	t = strings.TrimRight(t, ".!,;: ")
+	t = strings.ReplaceAll(t, "'", "")
+	return spaceRe.ReplaceAllString(t, " ")
+}
