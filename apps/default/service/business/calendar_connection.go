@@ -166,7 +166,7 @@ type connection struct {
 	userID     string
 	name       models.CalendarProvider
 	provider   calendar.Provider
-	prefs      *models.UserPreferences
+	prefs      *models.UserPreferences // nil when only events are dealt with
 	calendarID string
 }
 
@@ -190,30 +190,37 @@ func (s *CalendarService) connection(ctx context.Context, userID string) (*conne
 		}
 		return nil, err
 	}
-	return s.connectionTo(userID, name, p, prefs), nil
+	conn := &connection{service: s, userID: userID, name: name, provider: p, prefs: prefs, calendarID: "primary"}
+	if prefs.CalendarID != "" {
+		conn.calendarID = prefs.CalendarID
+	}
+	return conn, nil
 }
 
-func (s *CalendarService) connectionTo(
-	userID string,
-	name models.CalendarProvider,
-	p calendar.Provider,
+// connectionOf returns the calendar that entry is in, which may not be connected any
+// more. It reports false when its provider is not configured.
+func (s *CalendarService) connectionOf(
+	entry *models.CalendarEntry,
 	prefs *models.UserPreferences,
-) *connection {
-	c := &connection{service: s, userID: userID, name: name, provider: p, prefs: prefs, calendarID: "primary"}
-	if prefs != nil && prefs.CalendarID != "" {
-		c.calendarID = prefs.CalendarID
-	}
-	return c
+) (*connection, bool) {
+	p, ok := s.Providers[entry.Provider]
+	return &connection{
+		service: s, userID: entry.UserID, name: entry.Provider, provider: p, prefs: prefs,
+		calendarID: entry.CalendarID,
+	}, ok
+}
+
+func (c *connection) gated(ctx context.Context) context.Context {
+	return c.service.gated(ctx, c.userID, c.name)
 }
 
 // call runs do with a valid access token, and once more with a new one when the
 // provider does not accept it. calendar.ErrRevoked means the person has to connect
-// again; their tokens are deleted then.
+// again; their tokens are deleted then. ctx is from gated, or derived from that.
 func (c *connection) call(
 	ctx context.Context,
 	do func(ctx context.Context, tokens *calendar.OAuthTokens) error,
 ) error {
-	ctx = c.service.gated(ctx, c.userID, c.name)
 	tokens, _, err := c.tokens(ctx, false)
 	if err != nil {
 		return err
@@ -335,4 +342,48 @@ func (s *CalendarService) open(sealed string) (string, error) {
 		return "", err
 	}
 	return string(plain), nil
+}
+
+func (c *connection) create(ctx context.Context, event *calendar.Event) (string, error) {
+	var id string
+	err := c.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
+		var createErr error
+		id, createErr = c.provider.CreateEvent(ctx, tokens, c.calendarID, event)
+		return createErr
+	})
+	return id, err
+}
+
+func (c *connection) find(ctx context.Context, event *calendar.Event) (string, error) {
+	var id string
+	err := c.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
+		var findErr error
+		id, findErr = c.provider.FindEvent(ctx, tokens, c.calendarID, event)
+		return findErr
+	})
+	return id, err
+}
+
+func (c *connection) delete(ctx context.Context, externalID string) error {
+	return c.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
+		return c.provider.DeleteEvent(ctx, tokens, c.calendarID, externalID)
+	})
+}
+
+// remove deletes the event of entry, if there is one.
+func (c *connection) remove(ctx context.Context, entry *models.CalendarEntry) error {
+	id := entry.ExternalEventID
+	if id == "" {
+		found, err := c.find(ctx, &calendar.Event{
+			IdempotencyKey: eventKey(entry), Start: entry.StartsAt, End: entry.EndsAt,
+		})
+		if found == "" || err != nil {
+			if errors.Is(err, calendar.ErrEventRemoved) {
+				return nil
+			}
+			return err
+		}
+		id = found
+	}
+	return c.delete(ctx, id)
 }

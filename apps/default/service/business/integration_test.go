@@ -93,6 +93,7 @@ type env struct {
 	review *business.ReviewService
 	prefs  *business.PreferencesService
 	llm    *fakeCoach
+	queue  *opsQueue
 }
 
 type Suite struct {
@@ -146,6 +147,7 @@ func (s *Suite) run(quota int, fn func(t *testing.T, ctx context.Context, e *env
 			review: business.NewReviewService(repos.Event, repos.Goal, repos.LLMUsage, llm, quota),
 			prefs:  business.NewPreferencesService(repos.UserPreferences),
 			llm:    llm,
+			queue:  &opsQueue{},
 		})
 	})
 }

@@ -34,6 +34,8 @@ var (
 	ErrRateLimited = errors.New("rate limited")
 	// ErrUnavailable means a dependency (LLM, calendar) failed.
 	ErrUnavailable = errors.New("dependency unavailable")
+	// ErrTryAgain means the request was stored, and making it again finishes it.
+	ErrTryAgain = errors.New("not finished yet")
 	// ErrReviewSaved means the review was recorded but the coach could not
 	// suggest anything from it. Submitting it again would record a second one.
 	ErrReviewSaved = fmt.Errorf("%w: the review is saved, without a suggestion", ErrUnavailable)

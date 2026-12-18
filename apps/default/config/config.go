@@ -105,6 +105,9 @@ type Config struct {
 	// maximum plus the surge of a rolling update. Each takes that share of a quota,
 	// so a number that is too low breaks the provider's limits.
 	MaxReplicas int `env:"MAX_REPLICAS" envDefault:"5"`
+	// QueueCalendarOpsURI is the queue of bookings to make and to remove. Overdo both
+	// publishes to it and consumes it.
+	QueueCalendarOpsURI string `env:"QUEUE_CALENDAR_OPS_URI" envDefault:"mem://overdo.calendar.ops"`
 	// CalendarUserMinInterval keeps the calls for one person's calendar apart.
 	CalendarUserMinInterval time.Duration `env:"CALENDAR_USER_MIN_INTERVAL" envDefault:"1s"`
 
@@ -360,7 +363,8 @@ const turnLeaseMargin = 15 * time.Second
 
 // minQueueBackoff is how long a queue has to wait before it
 // delivers a message again. It is also the consumer's ack_wait, so it must be
-// longer than ConversationTurnLease.
+// longer than ConversationTurnLease. A booking, which keeps trying for 70 seconds,
+// is over by then too.
 const minQueueBackoff = 5 * time.Minute
 
 const (
@@ -383,7 +387,7 @@ const (
 func (c *Config) validateQueue(name, uri string, minBackoff time.Duration) []error {
 	switch uri = strings.TrimSpace(uri); {
 	case uri == "":
-		return []error{errors.New(name + " is required when conversations are enabled")}
+		return []error{errors.New(name + " is required")}
 	case strings.HasPrefix(uri, "mem://") && c.inDeployedEnvironment():
 		return []error{errors.New(name + " must not be mem:// in staging or production")}
 	case strings.HasPrefix(uri, "nats://") && c.inDeployedEnvironment():
@@ -463,6 +467,7 @@ func (c *Config) validateCalendar() []error {
 			errs = append(errs, errors.New(name+" must be positive"))
 		}
 	}
+	errs = append(errs, c.validateQueue("QUEUE_CALENDAR_OPS_URI", c.QueueCalendarOpsURI, minQueueBackoff)...)
 	if c.MaxReplicas < 1 {
 		errs = append(errs, errors.New("MAX_REPLICAS must be at least 1"))
 	}

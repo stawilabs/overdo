@@ -110,6 +110,15 @@ type CalendarCreatedPayload struct {
 	EndsAt      string `json:"ends_at"`
 }
 
+// CalendarSyncFailedPayload is the payload for calendar.sync_failed events.
+type CalendarSyncFailedPayload struct {
+	TaskEventID string `json:"task_event_id"`
+	// Reason is one of the Reason values.
+	Reason string `json:"reason"`
+	// NextSlot is the next time that is free, when there is one.
+	NextSlot *time.Time `json:"next_slot,omitempty"`
+}
+
 // ReviewCompletedPayload is the payload for review.completed events.
 type ReviewCompletedPayload struct {
 	WhatWentWell string `json:"what_went_well"`

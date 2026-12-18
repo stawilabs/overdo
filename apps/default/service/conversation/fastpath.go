@@ -10,7 +10,9 @@ import (
 
 // What the coach can be waiting for, as stored in the conversation state.
 const (
-	awaitingAccept  = "accept"
+	awaitingAccept = "accept"
+	// awaitingSlot waits for a yes to another time, for a step that is accepted.
+	awaitingSlot    = "accept_slot"
 	awaitingMinutes = "minutes"
 	// awaitingMinutesOpen waits for the minutes of a session that did not
 	// finish the task.
@@ -61,7 +63,7 @@ func FastPath(text, awaiting string) (Intent, bool) {
 		return fast(business.IntentStatus), true
 	}
 
-	if awaiting == awaitingAccept {
+	if awaiting == awaitingAccept || awaiting == awaitingSlot {
 		switch {
 		case yesWords[t]:
 			return fast(business.IntentAccept), true

@@ -66,6 +66,8 @@ type InboundDeps struct {
 	Interpreter Interpreter
 	Messenger   Messenger
 	Planner     *Planner
+	// Calendar is nil when no calendar can be connected.
+	Calendar *business.CalendarService
 
 	// Routes lists the channels Overdo can send on.
 	Routes map[string]string

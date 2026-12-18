@@ -52,7 +52,7 @@ func main() {
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
 	}
-	if cfg.ConversationsEnabled {
+	if cfg.ConversationsEnabled || cfg.CalendarEnabled() { // whatever consumes queues
 		serviceOpts = append(serviceOpts, conversation.QueueTrustOptions()...)
 	}
 	ctx, svc := frame.NewServiceWithContext(ctx, serviceOpts...)
@@ -91,8 +91,9 @@ func main() {
 	var calSvc *business.CalendarService
 	var scheduler business.WorkScheduler
 	if cfg.CalendarEnabled() {
-		calSvc = buildCalendarService(ctx, &cfg, repos)
+		calSvc = buildCalendarService(ctx, &cfg, repos, svc.QueueManager())
 		scheduler = calSvc
+		repos.Event = calSvc.Follow(repos.Event)
 	}
 
 	goalSvc := business.NewGoalService(repos.Goal, repos.Event)
@@ -103,13 +104,7 @@ func main() {
 	prefsSvc := business.NewPreferencesService(repos.UserPreferences)
 
 	mux := http.NewServeMux()
-	handlers.NewGoalHandler(goalSvc, coachSvc).RegisterRoutes(mux)
-	handlers.NewCoachHandler(coachSvc).RegisterRoutes(mux)
-	handlers.NewReviewHandler(reviewSvc).RegisterRoutes(mux)
-	handlers.NewPreferencesHandler(prefsSvc).RegisterRoutes(mux)
-	if calSvc != nil {
-		handlers.NewCalendarHandler(calSvc).RegisterRoutes(mux)
-	}
+	serveAPI(mux, goalSvc, coachSvc, reviewSvc, prefsSvc, calSvc)
 
 	authenticator := svc.SecurityManager().GetAuthenticator(ctx)
 	runtimeOpts := []frame.Option{
@@ -117,13 +112,19 @@ func main() {
 		frame.WithHTTPMiddleware(requireAuthentication(authenticator)),
 		frame.WithHTTPHandler(mux),
 	}
+	booking := conversation.BookingDeps{Calendar: calSvc, Goals: repos.Goal}
 	if cfg.ConversationsEnabled {
-		deps := conversation.InboundDeps{
+		deps := buildConversations(ctx, &cfg, repos, conversation.InboundDeps{
 			Goals: goalSvc, Coach: coachSvc, Reviews: reviewSvc, Preferences: prefsSvc, Interpreter: coach,
-			Planner: planner,
-		}
+			Planner: planner, Calendar: calSvc,
+		})
+		runtimeOpts = append(runtimeOpts, serveConversations(ctx, &cfg, repos, svc, mux, deps)...)
+		booking.Conversations, booking.States = deps.Conversations, deps.States
+		booking.Preferences, booking.Messenger = prefsSvc, deps.Messenger
+	}
+	if calSvc != nil {
 		runtimeOpts = append(runtimeOpts,
-			serveConversations(ctx, &cfg, repos, svc, mux, deps)...)
+			conversation.CalendarQueueOptions(cfg.QueueCalendarOpsURI, conversation.NewBookingWorker(booking))...)
 	}
 	svc.Init(ctx, runtimeOpts...)
 
@@ -131,6 +132,24 @@ func main() {
 		"calendar_enabled", calSvc != nil, "conversations_enabled", cfg.ConversationsEnabled, "llm_model", cfg.LLMModel)
 	if runErr := svc.Run(ctx, ""); runErr != nil {
 		util.Log(ctx).WithError(runErr).Fatal("service stopped with error")
+	}
+}
+
+// serveAPI registers the routes of the API on mux. calendar may be nil.
+func serveAPI(
+	mux *http.ServeMux,
+	goals *business.GoalService,
+	coach *business.CoachService,
+	reviews *business.ReviewService,
+	preferences *business.PreferencesService,
+	calendars *business.CalendarService,
+) {
+	handlers.NewGoalHandler(goals, coach).RegisterRoutes(mux)
+	handlers.NewCoachHandler(coach).RegisterRoutes(mux)
+	handlers.NewReviewHandler(reviews).RegisterRoutes(mux)
+	handlers.NewPreferencesHandler(preferences).RegisterRoutes(mux)
+	if calendars != nil {
+		handlers.NewCalendarHandler(calendars).RegisterRoutes(mux)
 	}
 }
 
@@ -224,6 +243,7 @@ func buildCalendarService(
 	ctx context.Context,
 	cfg *appconfig.Config,
 	repos *repository.Repositories,
+	publisher business.QueuePublisher,
 ) *business.CalendarService {
 	encKey, err := cfg.EncryptionKey()
 	if err != nil {
@@ -249,6 +269,7 @@ func buildCalendarService(
 
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: repos.CalendarEntry, Connections: repos.OAuthToken, Preferences: repos.UserPreferences,
+		Goals: repos.Goal, Events: repos.Event, Queue: publisher,
 		Providers: providers, EncryptionKey: encKey,
 		StateSigner: business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
 		SearchDays:  cfg.SchedulerSearchWindowDays,
@@ -266,7 +287,6 @@ func serveConversations(
 	mux *http.ServeMux,
 	deps conversation.InboundDeps,
 ) []frame.Option {
-	deps = buildConversations(ctx, cfg, repos, deps)
 	handlers.NewConversationHandler(conversation.NewStarter(
 		repos.Conversation, deps.Planner, repos.State, deps.Preferences, deps.Messenger, deps.Routes,
 		cfg.DefaultChannel,
@@ -276,7 +296,7 @@ func serveConversations(
 		Usage: repos.LLMUsage, Messenger: deps.Messenger,
 	})
 	maintainer := conversation.NewMaintainer(conversation.MaintainerDeps{
-		Planner: deps.Planner, Retention: repos.Retention, Workers: svc.WorkManager(),
+		Planner: deps.Planner, Retention: repos.Retention, Workers: svc.WorkManager(), Calendar: deps.Calendar,
 	})
 	jobs := conversation.NewJobs(svc.QueueManager())
 	handlers.NewJobsHandler(jobs, cfg.JobCallerNames()).RegisterRoutes(mux)

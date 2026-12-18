@@ -13,6 +13,7 @@ import (
 	"github.com/pitabwire/util"
 	"go.opentelemetry.io/otel/attribute"
 
+	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
@@ -22,6 +23,7 @@ const (
 	StepRepublish = "republish"
 	StepRearm     = "rearm"
 	StepReplan    = "replan"
+	StepCalendar  = "calendar"
 	StepDelete    = "delete"
 )
 
@@ -31,6 +33,8 @@ const (
 	// stuckAfter is how long a check-in may take to reach Trustage, and a goal to
 	// have its check-ins planned.
 	stuckAfter = 10 * time.Minute
+	// missedWithin is how far back events are looked at for the calendar.
+	missedWithin = 2 * time.Hour
 	// overdueAfter is how late a timer may be before it counts as lost.
 	overdueAfter = time.Hour
 
@@ -52,6 +56,8 @@ type MaintainerDeps struct {
 	Planner   *Planner
 	Retention repository.RetentionRepository
 	Workers   workerpool.Manager
+	// Calendar is nil when no calendar can be connected.
+	Calendar *business.CalendarService
 	// Batch is how many rows each step takes; 0 means 5,000.
 	Batch int
 	// StepBudget is how long a step may take; 0 means 5 seconds.
@@ -155,7 +161,7 @@ func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 	checkins, pending := m.Planner.Checkins, m.Planner.Pending
 	stuck, overdue, expired := now.Add(-stuckAfter), now.Add(-overdueAfter), now.Add(-keepFor)
 	limit := countBatches * m.Batch
-	return []maintenanceStep{{
+	steps := []maintenanceStep{{
 		// Check-ins that did not reach Trustage.
 		name: StepRepublish,
 		run: func(ctx context.Context) (int64, bool, error) {
@@ -189,6 +195,19 @@ func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 		},
 		left: func(ctx context.Context) (int64, error) { return m.Retention.CountExpired(ctx, expired, limit) },
 	}}
+	if m.Calendar == nil {
+		return steps
+	}
+	return append(steps, maintenanceStep{
+		// Goals whose calendar was not told of what happened. They are only queued here,
+		// so another batch would find the same ones; the next run sees what is left.
+		name: StepCalendar,
+		run: func(ctx context.Context) (int64, bool, error) {
+			queued, err := m.Calendar.SyncMissed(ctx, now.Add(-missedWithin), stuck, m.Batch)
+			return queued, false, err
+		},
+		left: func(context.Context) (int64, error) { return 0, nil },
+	})
 }
 
 // each has do deal with rows, several at a time, until one fails or the step is

@@ -4,9 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
-
-	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
@@ -19,6 +18,8 @@ const (
 	schedulingLeadTime = 15 * time.Minute
 	maxEventTitleRunes = 200
 	daysPerWeek        = 7
+	// suggestPatience is how long a person waits for a suggestion.
+	suggestPatience = 2 * time.Second
 )
 
 // CalendarDeps is what the calendar service works with.
@@ -26,7 +27,11 @@ type CalendarDeps struct {
 	Entries     repository.CalendarEntryRepository
 	Connections repository.OAuthTokenRepository
 	Preferences repository.UserPreferencesRepository
-	Providers   map[models.CalendarProvider]calendar.Provider
+	Goals       repository.GoalRepository
+	Events      repository.EventRepository
+	// Queue carries the work that Sync does.
+	Queue     QueuePublisher
+	Providers map[models.CalendarProvider]calendar.Provider
 	// EncryptionKey seals the stored tokens.
 	EncryptionKey []byte
 	StateSigner   *OAuthStateSigner
@@ -69,83 +74,9 @@ func (s *CalendarService) GetAuthURL(userID string, provider models.CalendarProv
 	return p.GetAuthURL(state), nil
 }
 
-// ScheduleWorkSession books the first free slot inside the user's working
-// hours, or the agreed scheduledAt when one is given. It returns ErrCalendarNotConnected when the user has no calendar
-// connected, and the existing entry when the task was already scheduled.
-func (s *CalendarService) ScheduleWorkSession(
-	ctx context.Context,
-	userID, goalID, goalTitle, taskEventID, taskTitle string,
-	durationMinutes int,
-	scheduledAt *time.Time,
-) (*models.CalendarEntry, error) {
-	if existing, err := s.Entries.GetByTaskEventID(ctx, userID, taskEventID); err == nil {
-		if existing.Status == models.CalendarStatusScheduled {
-			return existing, nil
-		}
-	} else if !repository.IsNotFound(err) {
-		return nil, fmt.Errorf("get calendar entry: %w", err)
-	}
-
-	conn, err := s.connection(ctx, userID)
-	if err != nil {
-		return nil, err
-	}
-
-	duration := time.Duration(durationMinutes) * time.Minute
-	var slot calendar.TimeSlot
-	if scheduledAt != nil {
-		slot = calendar.TimeSlot{Start: *scheduledAt, End: scheduledAt.Add(duration)}
-	} else if slot, err = conn.firstFreeSlot(ctx, duration); err != nil {
-		return nil, err
-	}
-
-	title := taskTitle
-	if title == "" {
-		title = "Work on " + goalTitle
-	}
-	event := &calendar.Event{
-		IdempotencyKey: fmt.Sprintf("%s:%d", taskEventID, slot.Start.Unix()),
-		Title:          truncateRunes(title, maxEventTitleRunes),
-		Description:    fmt.Sprintf("Overdo: %s", goalTitle),
-		Start:          slot.Start,
-		End:            slot.End,
-	}
-
-	var externalID string
-	err = conn.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
-		var createErr error
-		externalID, createErr = conn.provider.CreateEvent(ctx, tokens, conn.calendarID, event)
-		return createErr
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create calendar event: %w", err)
-	}
-
-	entry := &models.CalendarEntry{
-		UserID:          userID,
-		GoalID:          goalID,
-		TaskEventID:     taskEventID,
-		Provider:        conn.name,
-		ExternalEventID: externalID,
-		CalendarID:      conn.calendarID,
-		StartsAt:        slot.Start,
-		EndsAt:          slot.End,
-		Status:          models.CalendarStatusScheduled,
-	}
-	// Trying again finds the same event, so nothing is undone when this fails.
-	if createErr := s.Entries.Create(ctx, entry); createErr != nil {
-		if repository.IsUniqueViolation(createErr) {
-			return s.Entries.GetByTaskEventID(ctx, userID, taskEventID)
-		}
-		return nil, fmt.Errorf("persist calendar entry: %w", createErr)
-	}
-
-	util.Log(ctx).Info("work session scheduled", "goal_id", goalID, "starts_at", slot.Start.Format(time.RFC3339))
-	return entry, nil
-}
-
 // SuggestSlot returns the first time that is free for so many minutes in the
-// person's calendar and working hours, or nil when none is connected.
+// person's calendar and working hours, or nil when none is connected. It is for
+// someone who waits for an answer, and gives up after a short time.
 func (s *CalendarService) SuggestSlot(ctx context.Context, userID string, minutes int) (*time.Time, error) {
 	conn, err := s.connection(ctx, userID)
 	if errors.Is(err, ErrCalendarNotConnected) {
@@ -154,39 +85,18 @@ func (s *CalendarService) SuggestSlot(ctx context.Context, userID string, minute
 	if err != nil {
 		return nil, err
 	}
-	slot, err := conn.firstFreeSlot(ctx, time.Duration(minutes)*time.Minute)
+	// Only what comes after the gate is bounded, so that it can be released.
+	bounded, cancel := context.WithTimeout(conn.gated(ctx), suggestPatience)
+	defer cancel()
+	free, err := conn.freeTime(bounded, nil)
 	if err != nil {
 		return nil, err
 	}
+	slot, ok := free.next(time.Duration(minutes) * time.Minute)
+	if !ok {
+		return nil, ErrNoFreeSlot
+	}
 	return &slot.Start, nil
-}
-
-// CancelForTask removes the calendar block of a task, if one exists.
-func (s *CalendarService) CancelForTask(ctx context.Context, userID, taskEventID string) error {
-	entry, err := s.Entries.GetByTaskEventID(ctx, userID, taskEventID)
-	if err != nil {
-		if repository.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("get calendar entry: %w", err)
-	}
-	if entry.Status != models.CalendarStatusScheduled {
-		return nil
-	}
-
-	if p, ok := s.Providers[entry.Provider]; ok {
-		conn := s.connectionTo(userID, entry.Provider, p, nil)
-		conn.calendarID = entry.CalendarID
-		if delErr := conn.delete(ctx, entry.ExternalEventID); delErr != nil {
-			util.Log(ctx).WithError(delErr).Warn("failed to delete calendar event")
-		}
-	}
-
-	entry.Status = models.CalendarStatusCancelled
-	if _, updateErr := s.Entries.Update(ctx, entry, "status"); updateErr != nil {
-		return fmt.Errorf("update calendar entry: %w", updateErr)
-	}
-	return nil
 }
 
 // ListUpcoming returns the user's scheduled entries.
@@ -282,36 +192,81 @@ func truncateRunes(s string, n int) string {
 	return string(r[:n])
 }
 
-// delete removes an event that Overdo created.
-func (c *connection) delete(ctx context.Context, externalID string) error {
-	return c.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
-		return c.provider.DeleteEvent(ctx, tokens, c.calendarID, externalID)
+// inWorkingHours reports whether block lies within the working hours of its day.
+func inWorkingHours(prefs *models.UserPreferences, block calendar.TimeSlot) bool {
+	windows, err := WorkingWindows(prefs, block.Start.AddDate(0, 0, -1), 1)
+	return err == nil && slices.ContainsFunc(windows, func(w calendar.TimeSlot) bool {
+		return !block.Start.Before(w.Start) && !block.End.After(w.End)
 	})
 }
 
-// firstFreeSlot finds the first slot of the given duration inside the user's
-// working hours that does not collide with a busy period.
-func (c *connection) firstFreeSlot(ctx context.Context, duration time.Duration) (calendar.TimeSlot, error) {
-	windows, err := WorkingWindows(c.prefs, c.service.Now(), c.service.SearchDays)
+// freeTime is what a person's calendar and working hours have room for.
+type freeTime struct {
+	windows []calendar.TimeSlot // of days that are not full
+	busy    []calendar.TimeSlot
+	loc     *time.Location
+	events  map[string]int // Overdo's own, by day
+}
+
+// freeTime looks at the coming days, and at the time of entry if there is one,
+// which is not counted itself.
+func (c *connection) freeTime(ctx context.Context, entry *models.CalendarEntry) (*freeTime, error) {
+	now := c.service.Now()
+	windows, err := WorkingWindows(c.prefs, now, c.service.SearchDays)
 	if err != nil {
-		return calendar.TimeSlot{}, err
+		return nil, err
 	}
-	if len(windows) == 0 {
-		return calendar.TimeSlot{}, errors.New("no working hours configured")
+	loc, err := time.LoadLocation(c.prefs.Timezone)
+	if err != nil {
+		return nil, fmt.Errorf("load timezone %q: %w", c.prefs.Timezone, err)
 	}
-	var busy []calendar.TimeSlot
+	from, to := now, now.AddDate(0, 0, c.service.SearchDays+1)
+	if entry != nil && entry.EndsAt.After(to) {
+		to = entry.EndsAt
+	}
+	// Whole days, as a full one counts what is already over.
+	live, err := c.service.Entries.ListLive(ctx, c.userID, from.AddDate(0, 0, -1), to.AddDate(0, 0, 1))
+	if err != nil {
+		return nil, err
+	}
+	free := &freeTime{loc: loc, events: map[string]int{}}
+	var own []calendar.TimeSlot // one may be about to be created
+	for _, e := range live {
+		if entry == nil || e.GetID() != entry.GetID() {
+			free.events[free.day(e.StartsAt)]++
+			own = append(own, calendar.TimeSlot{Start: e.StartsAt, End: e.EndsAt})
+		}
+	}
+	for _, w := range windows {
+		if !free.full(w.Start) {
+			free.windows = append(free.windows, w)
+		}
+	}
 	err = c.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
 		var busyErr error
-		busy, busyErr = c.provider.BusyPeriods(ctx, tokens, c.calendarID, windows[0].Start, windows[len(windows)-1].End)
+		free.busy, busyErr = c.provider.BusyPeriods(ctx, tokens, c.calendarID, from, to)
 		return busyErr
 	})
 	if err != nil {
-		return calendar.TimeSlot{}, fmt.Errorf("read busy periods: %w", err)
+		return nil, err
 	}
-	slot, found := calendar.FirstFreeSlot(windows, busy, duration)
-	if !found {
-		return calendar.TimeSlot{}, fmt.Errorf("no free %d minutes in the next %d days",
-			int(duration.Minutes()), c.service.SearchDays)
-	}
-	return slot, nil
+	free.busy = append(free.busy, own...)
+	return free, nil
+}
+
+func (f *freeTime) day(t time.Time) string { return t.In(f.loc).Format(time.DateOnly) }
+
+// full reports whether the day of t has as many of Overdo's events as it may.
+func (f *freeTime) full(t time.Time) bool { return f.events[f.day(t)] >= maxDailyEvents }
+
+// at reports whether nothing else is at the time of block.
+func (f *freeTime) at(block calendar.TimeSlot) bool {
+	return !slices.ContainsFunc(f.busy, func(b calendar.TimeSlot) bool {
+		return b.Start.Before(block.End) && b.End.After(block.Start)
+	})
+}
+
+// next returns the first time that is free for so long.
+func (f *freeTime) next(length time.Duration) (calendar.TimeSlot, bool) {
+	return calendar.FirstFreeSlot(f.windows, f.busy, length)
 }

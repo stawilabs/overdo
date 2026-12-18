@@ -345,7 +345,8 @@ func (f *Firer) deliver(ctx context.Context, r *firing, v *verdict) (string, err
 		return "", err
 	}
 	// First, so that an answer that comes at once is understood.
-	if err = f.remember(ctx, r.c.UserID, exchange{MessageID: messageID, Overdo: text}, v.next); err != nil {
+	said := exchange{MessageID: messageID, Overdo: text}
+	if err = remember(ctx, f.States, r.c.UserID, said, &v.next); err != nil {
 		return "", err
 	}
 	return messageID, f.Messenger.SendTemplate(ctx, r.c.UserID, r.conv.Channel, messageID, name, vars)
@@ -363,10 +364,17 @@ func templateOf(kind string) string {
 	}
 }
 
-// remember turns the conversation to what was said, once for each message.
-func (f *Firer) remember(ctx context.Context, userID string, said exchange, next focus) error {
+// remember turns the conversation to what was said, once for each message. Without
+// next it stays with what it was about.
+func remember(
+	ctx context.Context,
+	states repository.StateRepository,
+	userID string,
+	said exchange,
+	next *focus,
+) error {
 	said.Overdo = truncate(said.Overdo, maxRecentChars)
-	return f.changeState(ctx, userID, func(state *models.ConversationState) (bool, error) {
+	return changeState(ctx, states, userID, func(state *models.ConversationState) (bool, error) {
 		known, err := hasExchange(state.Turns, said.MessageID)
 		if err != nil || known {
 			return false, err
@@ -374,8 +382,10 @@ func (f *Firer) remember(ctx context.Context, userID string, said exchange, next
 		if state.Turns, err = addExchange(state.Turns, said); err != nil {
 			return false, err
 		}
-		state.FocusGoalID, state.Awaiting = next.goalID, next.awaiting
-		state.OfferedTaskID, state.OfferedAt = next.taskID, next.offeredAt
+		if next != nil {
+			state.FocusGoalID, state.Awaiting = next.goalID, next.awaiting
+			state.OfferedTaskID, state.OfferedAt = next.taskID, next.offeredAt
+		}
 		return true, nil
 	})
 }
@@ -387,7 +397,7 @@ func (f *Firer) forget(ctx context.Context, c *models.Checkin) error {
 	if err != nil {
 		return err
 	}
-	return f.changeState(ctx, c.UserID, func(state *models.ConversationState) (bool, error) {
+	return changeState(ctx, f.States, c.UserID, func(state *models.ConversationState) (bool, error) {
 		all, decodeErr := decodeExchanges(state.Turns)
 		at := slices.IndexFunc(all, func(e exchange) bool { return e.MessageID == stored.MessageID })
 		if decodeErr != nil || at < 0 {
@@ -407,15 +417,16 @@ func (f *Firer) forget(ctx context.Context, c *models.Checkin) error {
 
 // changeState saves the person's conversation state if change reports that it
 // changed it, again when someone else was faster.
-func (f *Firer) changeState(
+func changeState(
 	ctx context.Context,
+	states repository.StateRepository,
 	userID string,
 	change func(state *models.ConversationState) (bool, error),
 ) error {
 	var err error
 	for range stateSaveTries {
 		var state *models.ConversationState
-		state, err = f.States.Get(ctx, userID)
+		state, err = states.Get(ctx, userID)
 		if repository.IsNotFound(err) {
 			state, err = &models.ConversationState{UserID: userID}, nil
 		}
@@ -426,7 +437,7 @@ func (f *Firer) changeState(
 		if changeErr != nil || !changed {
 			return changeErr
 		}
-		if err = f.States.Save(ctx, state); !errors.Is(err, repository.ErrConflict) {
+		if err = states.Save(ctx, state); !errors.Is(err, repository.ErrConflict) {
 			return err
 		}
 	}

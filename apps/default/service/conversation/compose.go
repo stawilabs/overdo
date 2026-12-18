@@ -42,7 +42,10 @@ const (
 		"write. Say “resume” when you want me back."
 	reviewSavedText = "Thanks for looking back, your review is saved. I couldn't work out what to change just now: " +
 		"say “next” a bit later and we'll pick a step."
-	stillQuietText         = " I still won't write to you first; say just “resume” to change that."
+	stillQuietText   = " I still won't write to you first; say just “resume” to change that."
+	calendarLostText = "I've lost access to your calendar, so I can't keep it up to date. " +
+		"Our plan stands. Say “connect my calendar” to link it again."
+	keepTimeText           = "OK, then I'll leave it out of your calendar. Our plan stands."
 	connectCalendarText    = "Connecting a calendar isn't available here yet. We can still agree on times together: say “next”."
 	disconnectCalendarText = "Disconnecting a calendar isn't available here yet. Everything else works as usual."
 
@@ -80,11 +83,8 @@ func (r *request) acceptedText(
 		text = fmt.Sprintf("Great, it's a plan for %s: %s.",
 			r.when(*result.ScheduledAt), stepText(task.Description, task.EstimatedMinutes))
 	}
-	switch {
-	case result.Scheduled != nil:
-		text += " It's on your calendar."
-	case result.ScheduleError != "":
-		text += " I couldn't add it to your calendar, though."
+	if result.Scheduling == business.SchedulingPending {
+		text += " I'm adding it to your calendar."
 	}
 	text += "\n"
 	if reminder {

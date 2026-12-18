@@ -12,6 +12,7 @@ import (
 
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/pkg/calendar"
 )
 
 const (
@@ -139,6 +140,10 @@ func retry(ctx context.Context, retryFor time.Duration, id string, attempt func(
 			giveUpAt = time.Now().Add(retryFor)
 		}
 		wait := firstRetryPause + rand.N(pause) //nolint:gosec // retry jitter, not security
+		var throttled *calendar.ThrottledError
+		if errors.As(err, &throttled) {
+			wait += throttled.RetryAfter // sooner is pointless
+		}
 		if time.Now().Add(wait).After(giveUpAt) {
 			return err
 		}

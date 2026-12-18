@@ -21,6 +21,7 @@ func TestValidateRuntime(t *testing.T) {
 	cfg.GoogleRedirectURI = "https://x/cb"
 	cfg.OAuthStateTTL = 1
 	cfg.GoogleCalendarQPS, cfg.MicrosoftCalendarQPS, cfg.MaxReplicas = 10, 10, 5
+	cfg.QueueCalendarOpsURI = "mem://x"
 	cfg.CalendarUserMinInterval, cfg.CalendarHTTPTimeout = time.Second, 15*time.Second
 	cfg.TokenEncryptionKey = strings.Repeat("00", 32)
 	cfg.OAuthStateSecret = strings.Repeat("ab", 32)

@@ -2,6 +2,7 @@ package business_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -178,11 +179,37 @@ func (f *fakeGoogle) count(request string) int {
 	return n
 }
 
+// opsQueue keeps what was put on the calendar queue.
+type opsQueue struct {
+	mu  sync.Mutex
+	err error
+	ops []business.CalendarOp
+}
+
+func (q *opsQueue) Publish(_ context.Context, ref string, payload any, _ ...map[string]string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if op, ok := payload.(business.CalendarOp); ok && ref == business.CalendarQueue && q.err == nil {
+		q.ops = append(q.ops, op)
+	}
+	return q.err
+}
+
+// take returns what is on the queue, and empties it.
+func (q *opsQueue) take() []business.CalendarOp {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	ops := q.ops
+	q.ops = nil
+	return ops
+}
+
 // replica returns a calendar service as one more replica would have it: it shares
 // only the database with the others.
 func (e *env) replica(google *fakeGoogle, minInterval time.Duration) *business.CalendarService {
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: e.repos.CalendarEntry, Connections: e.repos.OAuthToken, Preferences: e.repos.UserPreferences,
+		Goals: e.repos.Goal, Events: e.repos.Event, Queue: e.queue,
 		Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 			models.CalendarProviderGoogle: calendar.NewGoogleProvider("id", "secret", "https://overdo.test/cb",
 				&http.Client{Transport: google, Timeout: 5 * time.Second}, calendar.NewLimiter(1000, 1)),

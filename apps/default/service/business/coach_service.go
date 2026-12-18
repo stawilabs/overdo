@@ -1,9 +1,9 @@
 package business
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -27,13 +27,11 @@ type CoachProvider interface {
 	Interpret(ctx context.Context, input *InterpretInput) (*Intent, error)
 }
 
-// WorkScheduler places an accepted task on the user's calendar.
+// WorkScheduler puts agreed steps in people's calendars.
 type WorkScheduler interface {
-	// ScheduleWorkSession returns ErrCalendarNotConnected when the user has no calendar connected.
-	// A non-nil scheduledAt is the time the user agreed to; otherwise the first free slot is used.
-	ScheduleWorkSession(ctx context.Context, userID, goalID, goalTitle, taskEventID, taskTitle string,
-		durationMinutes int, scheduledAt *time.Time) (*models.CalendarEntry, error)
-	CancelForTask(ctx context.Context, userID, taskEventID string) error
+	// Enqueue has op carried out later, and reports false when the person has no
+	// calendar connected. Repeating it has no further effect.
+	Enqueue(ctx context.Context, op CalendarOp) (bool, error)
 }
 
 // CoachInput assembles all context for the LLM.
@@ -73,14 +71,19 @@ type ReviewImprovement struct {
 	EstimatedMinutes int    `json:"estimated_minutes"`
 }
 
+// Whether the time of an accepted step goes into a calendar.
+const (
+	SchedulingPending = "pending" // it is being booked
+	SchedulingNone    = "none"    // there is no time, or no calendar
+)
+
 // AcceptResult reports what accepting a proposal did.
 type AcceptResult struct {
-	TaskEventID string                `json:"task_event_id"`
-	Scheduled   *models.CalendarEntry `json:"scheduled,omitempty"`
-	// ScheduleError explains why a connected calendar could not be updated.
-	ScheduleError string `json:"schedule_error,omitempty"`
+	TaskEventID string `json:"task_event_id"`
 	// ScheduledAt is the time the user agreed to, when they gave one.
-	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
+	ScheduledAt *time.Time `json:"scheduled_at"`
+	// Scheduling is one of the Scheduling values.
+	Scheduling string `json:"scheduling"`
 }
 
 // GoalDashboard aggregates all goal data for display.
@@ -231,9 +234,9 @@ func (s *CoachService) replayedProposal(ctx context.Context, userID, goalID stri
 
 // AcceptProposal accepts the goal's open proposal. A taskEventID names the one
 // that was answered: if another is open by now it returns ErrProposalChanged
-// and changes nothing. When the user has a
-// calendar connected, schedules it. Accepting an already accepted proposal is
-// a no-op that returns the existing schedule state.
+// and changes nothing. An agreed time goes into the user's calendar, if they have
+// one connected. Accepting an accepted proposal again changes only what is given
+// and different: the time or the duration.
 func (s *CoachService) AcceptProposal(
 	ctx context.Context,
 	userID, goalID, taskEventID string,
@@ -270,56 +273,55 @@ func (s *CoachService) AcceptProposal(
 	if taskEventID != "" && taskEventID != task.Proposal.GetID() {
 		return nil, ErrProposalChanged
 	}
-	taskEventID = task.Proposal.GetID()
-	result := &AcceptResult{TaskEventID: taskEventID}
+
+	accepted := models.TaskAcceptedPayload{
+		TaskEventID: task.Proposal.GetID(), DurationMinutes: durationMinutes, ScheduledAt: scheduledAt,
+	}
+	earlier, known := models.TaskAcceptedPayload{
+		DurationMinutes: cmp.Or(decodeProposal(task.Proposal).EstimatedMinutes, minEstimateMinutes),
+	}, false
 	if task.Accepted {
+		_, earlier = lastAccepted(allEvents, task.Proposal)
+		known = true
+	}
+	if accepted.DurationMinutes == 0 {
+		accepted.DurationMinutes = earlier.DurationMinutes
+	}
+	if accepted.ScheduledAt == nil {
+		accepted.ScheduledAt = earlier.ScheduledAt
+	}
+	if !known || accepted.DurationMinutes != earlier.DurationMinutes ||
+		(scheduledAt != nil && (earlier.ScheduledAt == nil || !scheduledAt.Equal(*earlier.ScheduledAt))) {
+		if _, err = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskAccepted, &accepted); err != nil {
+			return nil, err
+		}
+	}
+	return s.schedule(ctx, userID, goalID, &accepted)
+}
+
+// schedule has the time that was accepted booked, also when that was done before:
+// whoever did may not have got this far.
+func (s *CoachService) schedule(
+	ctx context.Context,
+	userID, goalID string,
+	accepted *models.TaskAcceptedPayload,
+) (*AcceptResult, error) {
+	result := &AcceptResult{
+		TaskEventID: accepted.TaskEventID, ScheduledAt: accepted.ScheduledAt, Scheduling: SchedulingNone,
+	}
+	if s.scheduler == nil || accepted.ScheduledAt == nil {
 		return result, nil
 	}
-
-	proposed := decodeProposal(task.Proposal)
-	if durationMinutes == 0 {
-		durationMinutes = proposed.EstimatedMinutes
+	queued, err := s.scheduler.Enqueue(ctx, CalendarOp{
+		UserID: userID, GoalID: goalID, TaskEventID: accepted.TaskEventID,
+		Start: accepted.ScheduledAt, Minutes: accepted.DurationMinutes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: the step is accepted, but not in the calendar yet: %w", ErrTryAgain, err)
 	}
-	if durationMinutes == 0 {
-		durationMinutes = minEstimateMinutes
+	if queued {
+		result.Scheduling = SchedulingPending
 	}
-
-	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskAccepted,
-		&models.TaskAcceptedPayload{
-			DurationMinutes: durationMinutes, TaskEventID: taskEventID, ScheduledAt: scheduledAt,
-		}); appendErr != nil {
-		return nil, appendErr
-	}
-
-	result.ScheduledAt = scheduledAt
-
-	if s.scheduler == nil {
-		return result, nil
-	}
-
-	entry, schedErr := s.scheduler.ScheduleWorkSession(ctx, userID, goalID, goal.Title, taskEventID,
-		proposed.Description, durationMinutes, scheduledAt)
-	switch {
-	case errors.Is(schedErr, ErrCalendarNotConnected):
-		// Nothing to schedule into; the task is still accepted.
-	case schedErr != nil:
-		// The task stays accepted; the calendar is a reminder surface, not the source of truth.
-		util.Log(ctx).WithError(schedErr).Warn("calendar scheduling failed", "goal_id", goalID)
-		result.ScheduleError = "could not add this task to your calendar"
-		_, _ = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventCalendarSyncFailed,
-			map[string]string{"task_event_id": taskEventID})
-	case entry != nil:
-		result.Scheduled = entry
-		_, _ = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventCalendarCreated,
-			&models.CalendarCreatedPayload{
-				Provider:    string(entry.Provider),
-				ExternalID:  entry.ExternalEventID,
-				TaskEventID: taskEventID,
-				StartsAt:    entry.StartsAt.Format(time.RFC3339),
-				EndsAt:      entry.EndsAt.Format(time.RFC3339),
-			})
-	}
-
 	return result, nil
 }
 
@@ -337,7 +339,7 @@ func (s *CoachService) replayedAccept(ctx context.Context, userID, goalID string
 	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
 		return nil, fmt.Errorf("decode replayed acceptance: %w", unmarshalErr)
 	}
-	return &AcceptResult{TaskEventID: payload.TaskEventID, ScheduledAt: payload.ScheduledAt}, nil
+	return s.schedule(ctx, userID, goalID, &payload)
 }
 
 // RejectProposal rejects the goal's open proposal, provided it is taskEventID
@@ -377,12 +379,6 @@ func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, taskE
 	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskRejected,
 		map[string]string{"reason": reason, "task_event_id": taskEventID}); appendErr != nil {
 		return appendErr
-	}
-
-	if task.Accepted && s.scheduler != nil {
-		if cancelErr := s.scheduler.CancelForTask(ctx, userID, taskEventID); cancelErr != nil {
-			util.Log(ctx).WithError(cancelErr).Warn("failed to cancel calendar entry", "task_event_id", taskEventID)
-		}
 	}
 	return nil
 }

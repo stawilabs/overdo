@@ -5,8 +5,11 @@ import (
 	"errors"
 	"time"
 
+	"github.com/pitabwire/util"
+
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/pkg/calendar"
 )
 
 // neutralConfidence stands in for the 1-5 rating a review needs, which a
@@ -250,7 +253,9 @@ func (h *inboundHandler) createGoal(ctx context.Context, r *request) (*outcome, 
 	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, goal.GetID(), r.text)
 	switch {
 	case err == nil:
-		return r.offer(
+		return h.offer(
+			ctx,
+			r,
 			goal.GetID(),
 			proposal.TaskEventID,
 			"Let's start small: ",
@@ -269,7 +274,15 @@ func (h *inboundHandler) propose(ctx context.Context, r *request) (*outcome, err
 	if err != nil {
 		return nil, err
 	}
-	out := r.offer(r.plan.GoalID, proposal.TaskEventID, "Next: ", proposal.NextAction, proposal.EstimatedMinutes)
+	out := h.offer(
+		ctx,
+		r,
+		r.plan.GoalID,
+		proposal.TaskEventID,
+		"Next: ",
+		proposal.NextAction,
+		proposal.EstimatedMinutes,
+	)
 	if why := sentence(proposal.Rationale); why != "" {
 		out.text = why + "\n" + out.text
 	}
@@ -311,6 +324,12 @@ func (h *inboundHandler) reject(ctx context.Context, r *request) (*outcome, erro
 	if p.TaskID == "" {
 		return h.offerCurrent(ctx, r, sameStepLead)
 	}
+	if p.Awaiting == awaitingSlot {
+		// That was about the time, not about the step.
+		out := p.stillAbout(awaitingMinutes, keepTimeText)
+		out.next.offeredAt = nil
+		return out, nil
+	}
 	err := h.Coach.RejectProposal(ctx, r.userID, p.GoalID, p.TaskID, p.Intent.Reason)
 	if errors.Is(err, business.ErrProposalChanged) {
 		return h.offerCurrent(ctx, r, sameStepLead)
@@ -335,7 +354,7 @@ func (h *inboundHandler) offerCurrent(ctx context.Context, r *request, lead stri
 	case task == nil:
 		return nil, business.ErrNoOpenProposal
 	}
-	return r.offer(r.plan.GoalID, task.TaskEventID, lead, task.Description, task.EstimatedMinutes), nil
+	return h.offer(ctx, r, r.plan.GoalID, task.TaskEventID, lead, task.Description, task.EstimatedMinutes), nil
 }
 
 func (h *inboundHandler) logSession(ctx context.Context, r *request) (*outcome, error) {
@@ -369,7 +388,9 @@ func (h *inboundHandler) logSession(ctx context.Context, r *request) (*outcome, 
 	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, goalID, "")
 	switch {
 	case err == nil:
-		return r.offer(
+		return h.offer(
+			ctx,
+			r,
 			goalID,
 			proposal.TaskEventID,
 			logged+"\nNext: ",
@@ -409,7 +430,9 @@ func (h *inboundHandler) review(ctx context.Context, r *request) (*outcome, erro
 		return nil, err
 	}
 	lead := "Thanks for looking back. One thing to try: " + sentence(improvement.ProcessChange) + "\nNext: "
-	return r.offer(
+	return h.offer(
+		ctx,
+		r,
 		r.plan.GoalID,
 		improvement.TaskEventID,
 		lead,
@@ -543,7 +566,7 @@ func (h *inboundHandler) offerOpenTask(
 	if task == nil || task.Accepted || dashboard.Goal.Status != models.GoalStatusActive {
 		return nil, nil //nolint:nilnil // nil means "nothing to offer"
 	}
-	return r.offer(goalID, task.TaskEventID, lead+"\nNext: ", task.Description, task.EstimatedMinutes), nil
+	return h.offer(ctx, r, goalID, task.TaskEventID, lead+"\nNext: ", task.Description, task.EstimatedMinutes), nil
 }
 
 func (h *inboundHandler) setPreference(ctx context.Context, r *request) (*outcome, error) {
@@ -580,25 +603,46 @@ func smalltalk(r *request) *outcome {
 	return say(smalltalkText(r.title(r.plan.GoalID)))
 }
 
-// suggestTime is the time offered with a proposal of that many minutes: the
-// next at which it fits the person's working hours. It is nil when their
-// timezone is unknown, since any time would then be a guess.
-func (r *request) suggestTime(minutes int) *time.Time {
+// suggestTime is the time offered with a proposal of that many minutes, and
+// anything there is to say about the calendar. The time is the next that is free,
+// as far as the calendar can tell soon enough; without one, the next at which the
+// step fits the person's working hours. It is nil when their timezone is unknown,
+// since any time would then be a guess.
+func (h *inboundHandler) suggestTime(ctx context.Context, r *request, minutes int) (*time.Time, string) {
 	if !timezoneKnown(r.conv, r.prefs) {
-		return nil
+		return nil, ""
+	}
+	note := ""
+	if h.Calendar != nil {
+		at, err := h.Calendar.SuggestSlot(ctx, r.userID, minutes)
+		switch {
+		case errors.Is(err, business.ErrNoFreeSlot):
+			return nil, ""
+		case errors.Is(err, calendar.ErrRevoked):
+			note = calendarLostText + "\n"
+		case err != nil:
+			util.Log(ctx).WithError(err).Warn("suggesting a time without the calendar")
+		case at != nil:
+			return at, ""
+		}
 	}
 	at, ok := business.NextWindowStart(r.prefs, r.now, time.Duration(minutes)*time.Minute)
 	if !ok {
-		return nil
+		return nil, note
 	}
-	return &at
+	return &at, note
 }
 
 // offer proposes a step with a time and waits for a yes to exactly that.
-func (r *request) offer(goalID, taskID, lead, action string, minutes int) *outcome {
-	at := r.suggestTime(minutes)
+func (h *inboundHandler) offer(
+	ctx context.Context,
+	r *request,
+	goalID, taskID, lead, action string,
+	minutes int,
+) *outcome {
+	at, note := h.suggestTime(ctx, r, minutes)
 	return &outcome{
-		text: lead + stepText(action, minutes) + ".\n" + r.askText(at),
+		text: note + lead + stepText(action, minutes) + ".\n" + r.askText(at),
 		next: &focus{goalID: goalID, awaiting: awaitingAccept, taskID: taskID, offeredAt: at},
 	}
 }

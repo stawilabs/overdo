@@ -292,14 +292,18 @@ func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) 
 ) {
 	task, start, end := agreedBlock(events)
 	block := find(rows, models.CheckinBlockStart, task)
+	followUp := find(rows, models.CheckinBlockFollowup, task)
 	asking := end.Add(followUpAfter)
+	// What was said of an earlier time does not count for a later one.
+	moved := func(c *models.Checkin) bool { return !live(c) && c.AgreedAt.Before(wholeSecond(start)) }
 	switch {
 	case task == "":
-	case now.Before(end) && (block == nil || (live(block) && wholeSecond(start).Before(block.AgreedAt))):
+	case now.Before(end) && (block == nil || moved(block) ||
+		(live(block) && wholeSecond(start).Before(block.AgreedAt))):
 		return block, models.CheckinBlockStart, task, start
 	case (began(block) || (block == nil && !now.Before(end))) && now.Before(asking.Add(followUpStillPlanned)) &&
-		find(rows, models.CheckinBlockFollowup, task) == nil && worthAsking(events, task):
-		return nil, models.CheckinBlockFollowup, task, asking
+		(followUp == nil || moved(followUp)) && worthAsking(events, task):
+		return followUp, models.CheckinBlockFollowup, task, asking
 	}
 	return nil, "", "", time.Time{}
 }

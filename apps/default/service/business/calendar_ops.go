@@ -1,0 +1,468 @@
+package business
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"time"
+
+	"github.com/pitabwire/util"
+
+	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
+	"stawi.org/overdo/pkg/calendar"
+)
+
+// CalendarQueue is the reference of the queue of work on people's calendars.
+const CalendarQueue = "overdo.calendar.ops"
+
+// QueuePublisher puts a message on one of Overdo's queues.
+type QueuePublisher interface {
+	Publish(ctx context.Context, reference string, payload any, headers ...map[string]string) error
+}
+
+// CalendarOp is the message on CalendarQueue: the calendar has to follow what
+// happened to a goal. The rest is what was agreed when it was sent, if anything.
+// What is done goes by what is agreed when it arrives.
+type CalendarOp struct {
+	UserID      string     `json:"user_id"`
+	GoalID      string     `json:"goal_id"`
+	TaskEventID string     `json:"task_event_id,omitempty"`
+	Start       *time.Time `json:"start,omitempty"`
+	Minutes     int        `json:"minutes,omitempty"`
+}
+
+const (
+	// maxDailyEvents is how many events Overdo puts in a person's calendar a day.
+	maxDailyEvents = 4
+	// bookingLease is how long an entry that is being booked is left alone after it
+	// changed. The calls between two changes take less.
+	bookingLease = 2 * time.Minute
+
+	syncTries = 5
+)
+
+// ErrBookingBusy means that the event which has to go is just being created.
+var ErrBookingBusy = errors.New("the calendar event is still being created")
+
+// ErrNoFreeSlot means the calendar has no room in the days that were looked at.
+var ErrNoFreeSlot = errors.New("no free time in the coming days")
+
+// Enqueue has the calendar follow op. It reports false, and does nothing, when the
+// person has no calendar connected.
+func (s *CalendarService) Enqueue(ctx context.Context, op CalendarOp) (bool, error) {
+	if _, err := s.connection(ctx, op.UserID); err != nil {
+		if errors.Is(err, ErrCalendarNotConnected) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, s.Requeue(ctx, op)
+}
+
+// Requeue is Enqueue without looking for a connection.
+func (s *CalendarService) Requeue(ctx context.Context, op CalendarOp) error {
+	if err := s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
+		return fmt.Errorf("queue calendar work: %w", err)
+	}
+	return nil
+}
+
+// Follow returns events with the calendar following them: when a step or a goal
+// ends, the event that is to come for it is removed. What cannot be queued is left
+// to maintenance.
+func (s *CalendarService) Follow(events repository.EventRepository) repository.EventRepository {
+	return &followedEvents{EventRepository: events, calendar: s}
+}
+
+type followedEvents struct {
+	repository.EventRepository
+	calendar *CalendarService
+}
+
+// Append implements repository.EventRepository.
+func (r *followedEvents) Append(ctx context.Context, event *models.Event) error {
+	if err := r.EventRepository.Append(ctx, event); err != nil {
+		return err
+	}
+	if !slices.Contains(repository.BlockEndingEvents, event.Type) {
+		return nil
+	}
+	if err := r.calendar.queueRemoval(ctx, event.UserID, event.GoalID); err != nil {
+		util.Log(ctx).WithError(err).Error("could not queue calendar work; maintenance will", "goal_id", event.GoalID)
+	}
+	return nil
+}
+
+func (s *CalendarService) queueRemoval(ctx context.Context, userID, goalID string) error {
+	entries, err := s.Entries.ListByGoal(ctx, goalID)
+	if err != nil {
+		return err
+	}
+	now := s.Now()
+	if !slices.ContainsFunc(entries, func(e *models.CalendarEntry) bool { return e.Live() && e.StartsAt.After(now) }) {
+		return nil
+	}
+	return s.Requeue(ctx, CalendarOp{UserID: userID, GoalID: goalID})
+}
+
+// agreedStep is the step a goal is at, when a time was agreed for it.
+type agreedStep struct {
+	acceptedID  string
+	acceptedAt  time.Time
+	taskID      string
+	description string
+	start       time.Time
+	minutes     int
+}
+
+func (a *agreedStep) end() time.Time { return a.start.Add(time.Duration(a.minutes) * time.Minute) }
+
+// agreedIn returns the step that events, from its proposal on, agree on a time
+// for, or nil.
+func agreedIn(events []*models.Event) *agreedStep {
+	task := CurrentTask(events)
+	if !task.Accepted {
+		return nil
+	}
+	event, accepted := lastAccepted(events, task.Proposal)
+	if event == nil || accepted.ScheduledAt == nil {
+		return nil
+	}
+	return &agreedStep{
+		acceptedID: event.GetID(), acceptedAt: event.CreatedAt,
+		taskID: task.Proposal.GetID(), description: decodeProposal(task.Proposal).Description,
+		start: *accepted.ScheduledAt, minutes: accepted.DurationMinutes,
+	}
+}
+
+// lastAccepted returns the latest acceptance of proposal, or nil.
+func lastAccepted(events []*models.Event, proposal *models.Event) (*models.Event, models.TaskAcceptedPayload) {
+	for _, e := range slices.Backward(events) {
+		var accepted models.TaskAcceptedPayload
+		if e.Type == models.EventTaskAccepted && answers(e, proposal) && json.Unmarshal(e.Payload, &accepted) == nil {
+			return e, accepted
+		}
+	}
+	return nil, models.TaskAcceptedPayload{}
+}
+
+// Booking is what became of an agreed time, for the person to be told.
+type Booking struct {
+	GoalID, TaskEventID, Step string
+	Minutes                   int
+	Start                     time.Time
+	// Reason is empty when the event is in the calendar, else one of the Reason
+	// values.
+	Reason string
+	// NextSlot is a time that is free instead, if there is one.
+	NextSlot *time.Time
+	// AcceptedAt is when the person agreed to the time.
+	AcceptedAt time.Time
+	// MessageID is the id of the message that tells them.
+	MessageID string
+
+	entry *models.CalendarEntry
+}
+
+// Sync brings the calendar in line with the goal: it removes the events to come of
+// steps that are not agreed any more, and books the agreed time of the current one,
+// at exactly that time or not at all. It can be called again at any point, and by
+// several at once, to the same effect. A Booking is returned until it is settled.
+func (s *CalendarService) Sync(ctx context.Context, goalID string) (*Booking, error) {
+	for range syncTries {
+		booking, again, err := s.sync(ctx, goalID)
+		if err != nil && !errors.Is(err, repository.ErrConflict) {
+			return nil, err
+		}
+		if err == nil && !again {
+			return booking, nil
+		}
+	}
+	return nil, fmt.Errorf("calendar of a goal: %w", repository.ErrConflict)
+}
+
+// Settle notes that the person was told of the booking.
+func (s *CalendarService) Settle(ctx context.Context, b *Booking) error {
+	if b.entry == nil {
+		return nil
+	}
+	b.entry.SettledAt = timePtr(s.Now())
+	err := s.Entries.Save(ctx, b.entry)
+	if errors.Is(err, repository.ErrConflict) {
+		return nil // settled by someone else, or about another time by now
+	}
+	return err
+}
+
+// sync makes one pass, and reports whether another has to follow. It reads the
+// entries before the goal and its events: whoever ends a step stores that first and
+// then looks for an entry, so one of the two sees the other.
+func (s *CalendarService) sync(ctx context.Context, goalID string) (*Booking, bool, error) {
+	entries, err := s.Entries.ListByGoal(ctx, goalID)
+	if err != nil {
+		return nil, false, err
+	}
+	goal, err := s.Goals.GetByID(ctx, goalID)
+	if repository.IsNotFound(err) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("get goal: %w", err)
+	}
+	events, err := s.Events.ListFromTasks(ctx, goalID)
+	if err != nil {
+		return nil, false, err
+	}
+	agreed := agreedIn(events)
+	if goal.Status == models.GoalStatusCompleted || goal.Status == models.GoalStatusAbandoned {
+		agreed = nil
+	}
+
+	now := s.Now()
+	var entry *models.CalendarEntry
+	for _, e := range entries {
+		if e.Live() && e.StartsAt.After(now) && (agreed == nil || e.AcceptedEventID != agreed.acceptedID) {
+			if lost, removeErr := s.remove(ctx, e); lost != nil || removeErr != nil {
+				return lost, false, removeErr
+			}
+		}
+		if agreed != nil && e.TaskEventID == agreed.taskID {
+			entry = e
+		}
+	}
+	if agreed == nil {
+		return nil, false, nil
+	}
+	if entry == nil || entry.AcceptedEventID != agreed.acceptedID {
+		if goal.Status != models.GoalStatusActive || !agreed.start.After(now) {
+			return nil, false, nil
+		}
+		reserved, reserveErr := s.reserve(ctx, goal, agreed, entry)
+		return nil, reserved, reserveErr
+	}
+	if entry.SettledAt != nil {
+		return nil, false, nil
+	}
+	if entry.Status == models.CalendarStatusBooking {
+		if err = s.book(ctx, goal, agreed, entry); err != nil {
+			return nil, false, err
+		}
+	}
+	return newBooking(ctx, agreed, entry), false, s.record(ctx, agreed, entry)
+}
+
+// reserve stores that agreed is being booked, over what entry says of an earlier
+// acceptance. It reports false when no calendar is connected.
+func (s *CalendarService) reserve(
+	ctx context.Context,
+	goal *models.Goal,
+	agreed *agreedStep,
+	entry *models.CalendarEntry,
+) (bool, error) {
+	conn, err := s.connection(ctx, goal.UserID)
+	if errors.Is(err, ErrCalendarNotConnected) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if entry == nil {
+		entry = &models.CalendarEntry{UserID: goal.UserID, GoalID: goal.GetID(), TaskEventID: agreed.taskID}
+		entry.CopyPartitionInfo(&goal.BaseModel)
+	}
+	entry.Status, entry.AcceptedEventID = models.CalendarStatusBooking, agreed.acceptedID
+	entry.Provider, entry.CalendarID, entry.ExternalEventID = conn.name, conn.calendarID, ""
+	entry.StartsAt, entry.EndsAt = agreed.start, agreed.end()
+	entry.Reason, entry.NextSlot, entry.SettledAt = "", nil, nil
+	return true, s.Entries.Save(ctx, entry)
+}
+
+// book creates the event of entry, or finds the one an earlier try created, and
+// stores how that went.
+func (s *CalendarService) book(
+	ctx context.Context,
+	goal *models.Goal,
+	agreed *agreedStep,
+	entry *models.CalendarEntry,
+) error {
+	externalID, reason, next, err := s.place(ctx, goal, agreed, entry)
+	switch {
+	case errors.Is(err, calendar.ErrRevoked), errors.Is(err, ErrCalendarNotConnected):
+		reason = models.ReasonDisconnected
+	case errors.Is(err, calendar.ErrEventRemoved):
+		reason = models.ReasonRemoved
+	case err != nil:
+		return err
+	}
+	entry.Status, entry.ExternalEventID = models.CalendarStatusScheduled, externalID
+	if reason != "" {
+		entry.Status, entry.Reason, entry.NextSlot = models.CalendarStatusFailed, reason, next
+	}
+	err = s.Entries.Save(ctx, entry)
+	if errors.Is(err, repository.ErrConflict) && externalID != "" {
+		return errors.Join(err, s.discard(ctx, entry))
+	}
+	return err
+}
+
+// discard removes the event that was created for entry, unless the stored entry is
+// still for the same acceptance.
+func (s *CalendarService) discard(ctx context.Context, entry *models.CalendarEntry) error {
+	entries, err := s.Entries.ListByGoal(ctx, entry.GoalID)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.TaskEventID == entry.TaskEventID && e.Live() && e.AcceptedEventID == entry.AcceptedEventID {
+			return nil
+		}
+	}
+	conn, ok := s.connectionOf(entry, nil)
+	if !ok {
+		return nil
+	}
+	return conn.delete(conn.gated(ctx), entry.ExternalEventID)
+}
+
+// place puts the event in the calendar if the time is free, within working hours
+// and the day has room, and returns its id. Otherwise it returns the reason, and
+// the next time that will do.
+func (s *CalendarService) place(
+	ctx context.Context,
+	goal *models.Goal,
+	agreed *agreedStep,
+	entry *models.CalendarEntry,
+) (string, string, *time.Time, error) {
+	now := s.Now()
+	if !entry.StartsAt.After(now) {
+		return "", models.ReasonTooLate, nil, nil
+	}
+	prefs, err := s.Preferences.GetByUserID(ctx, entry.UserID)
+	if err != nil {
+		return "", "", nil, fmt.Errorf("get preferences: %w", err)
+	}
+	conn, ok := s.connectionOf(entry, prefs)
+	if !ok {
+		return "", "", nil, ErrCalendarNotConnected
+	}
+	ctx = conn.gated(ctx)
+	free, err := conn.freeTime(ctx, entry)
+	if err != nil {
+		return "", "", nil, err
+	}
+	block := calendar.TimeSlot{Start: entry.StartsAt, End: entry.EndsAt}
+	event := eventOf(goal, agreed, entry)
+	reason := ""
+	switch {
+	case !inWorkingHours(prefs, block):
+		reason = models.ReasonOutsideHours
+	case free.full(block.Start):
+		reason = models.ReasonDayFull
+	case !free.at(block):
+		// It may be taken by the very event, from a try that did not get to say so.
+		found, findErr := conn.find(ctx, event)
+		if findErr != nil || found != "" {
+			return found, "", nil, findErr
+		}
+		reason = models.ReasonSlotTaken
+	}
+	if reason != "" {
+		slot, hasSlot := free.next(block.End.Sub(block.Start))
+		if !hasSlot {
+			return "", reason, nil, nil
+		}
+		return "", reason, &slot.Start, nil
+	}
+
+	// This also makes sure that nobody has taken over the entry.
+	if err = s.Entries.Save(ctx, entry); err != nil {
+		return "", "", nil, err
+	}
+	id, err := conn.create(ctx, event)
+	return id, "", nil, err
+}
+
+// eventOf is the event for entry. Its key makes it the same one however often it is
+// created.
+func eventOf(goal *models.Goal, agreed *agreedStep, entry *models.CalendarEntry) *calendar.Event {
+	event := &calendar.Event{
+		IdempotencyKey: eventKey(entry), Start: entry.StartsAt, End: entry.EndsAt,
+		Title: truncateRunes(agreed.description, maxEventTitleRunes), Description: "Overdo: " + goal.Title,
+	}
+	if event.Title == "" {
+		event.Title = truncateRunes("Work on "+goal.Title, maxEventTitleRunes)
+	}
+	return event
+}
+
+func eventKey(entry *models.CalendarEntry) string {
+	return fmt.Sprintf("%s:%d", entry.AcceptedEventID, entry.StartsAt.Unix())
+}
+
+// remove takes the event of entry, and no other, out of the calendar. The person
+// is told when the connection turns out to be over.
+func (s *CalendarService) remove(ctx context.Context, entry *models.CalendarEntry) (*Booking, error) {
+	if entry.Status == models.CalendarStatusBooking && s.Now().Sub(entry.ModifiedAt) < bookingLease {
+		return nil, ErrBookingBusy
+	}
+	var lost *Booking
+	if conn, ok := s.connectionOf(entry, nil); ok {
+		err := conn.remove(conn.gated(ctx), entry)
+		switch {
+		case errors.Is(err, calendar.ErrRevoked):
+			lost = &Booking{
+				GoalID: entry.GoalID, Reason: models.ReasonDisconnected, AcceptedAt: s.Now(),
+				MessageID: turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.CreatedAt), "message"),
+			}
+		case errors.Is(err, ErrCalendarNotConnected):
+			util.Log(ctx).Info("a calendar event stays, as the calendar is disconnected", "goal_id", entry.GoalID)
+		case err != nil:
+			return nil, err
+		}
+	}
+	entry.Status = models.CalendarStatusCancelled
+	return lost, s.Entries.Save(ctx, entry)
+}
+
+// record stores the outcome of a booking in the goal's events, once.
+func (s *CalendarService) record(ctx context.Context, agreed *agreedStep, entry *models.CalendarEntry) error {
+	ctx = WithTurnKey(ctx, "booking:"+agreed.acceptedID, agreed.acceptedAt)
+	eventType, payload := models.EventCalendarCreated, any(&models.CalendarCreatedPayload{
+		Provider: string(entry.Provider), ExternalID: entry.ExternalEventID, TaskEventID: entry.TaskEventID,
+		StartsAt: entry.StartsAt.Format(time.RFC3339), EndsAt: entry.EndsAt.Format(time.RFC3339),
+	})
+	if entry.Reason != "" {
+		eventType, payload = models.EventCalendarSyncFailed, &models.CalendarSyncFailedPayload{
+			TaskEventID: entry.TaskEventID, Reason: entry.Reason, NextSlot: entry.NextSlot,
+		}
+	}
+	_, err := appendGoalEvent(ctx, s.Events, entry.UserID, entry.GoalID, eventType, payload)
+	return err
+}
+
+func newBooking(ctx context.Context, agreed *agreedStep, entry *models.CalendarEntry) *Booking {
+	return &Booking{
+		GoalID: entry.GoalID, TaskEventID: entry.TaskEventID, Step: agreed.description, Minutes: agreed.minutes,
+		Start: entry.StartsAt, Reason: entry.Reason, NextSlot: entry.NextSlot, AcceptedAt: agreed.acceptedAt,
+		MessageID: turnEntityID(WithTurnKey(ctx, "booking:"+agreed.acceptedID, agreed.acceptedAt), "message"),
+		entry:     entry,
+	}
+}
+
+// SyncMissed queues the goals whose calendar may have missed what happened between
+// after and before, up to limit, and returns how many there were.
+func (s *CalendarService) SyncMissed(ctx context.Context, after, before time.Time, limit int) (int64, error) {
+	goals, err := s.Entries.ListUnsynced(ctx, after, before, limit)
+	if err != nil {
+		return 0, err
+	}
+	for i, g := range goals {
+		if err = s.Requeue(ctx, CalendarOp{UserID: g.UserID, GoalID: g.GoalID}); err != nil {
+			return int64(i), err
+		}
+	}
+	return int64(len(goals)), nil
+}
