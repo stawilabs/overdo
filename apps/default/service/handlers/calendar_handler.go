@@ -1,20 +1,13 @@
 package handlers
 
 import (
-	"html"
 	"net/http"
-
-	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 )
 
 const upcomingEventsLimit = 10
-
-// OAuthCallbackPrefix is the path prefix of the provider redirects. These are
-// browser redirects without a bearer token; the signed state authenticates them.
-const OAuthCallbackPrefix = "/auth/"
 
 // CalendarHandler handles calendar connection and listing.
 type CalendarHandler struct {
@@ -31,8 +24,7 @@ func (h *CalendarHandler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/calendar/connect", h.ConnectCalendar)
 	mux.HandleFunc("POST /api/v1/calendar/disconnect", h.DisconnectCalendar)
 	mux.HandleFunc("GET /api/v1/calendar/upcoming", h.ListUpcoming)
-	mux.HandleFunc("GET "+OAuthCallbackPrefix+"google/callback", h.callback(models.CalendarProviderGoogle))
-	mux.HandleFunc("GET "+OAuthCallbackPrefix+"microsoft/callback", h.callback(models.CalendarProviderMicrosoft))
+	mux.HandleFunc("POST /api/v1/calendar/callback", h.CompleteConnection)
 }
 
 type providerRequest struct {
@@ -88,32 +80,33 @@ func (h *CalendarHandler) ListUpcoming(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
-func (h *CalendarHandler) callback(provider models.CalendarProvider) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if providerErr := q.Get("error"); providerErr != "" {
-			writeCallbackPage(w, http.StatusBadRequest, "Calendar not connected: "+providerErr)
-			return
-		}
-		code, state := q.Get("code"), q.Get("state")
-		if code == "" || state == "" {
-			writeCallbackPage(w, http.StatusBadRequest, "Calendar not connected: the link is incomplete.")
-			return
-		}
-		if err := h.calSvc.HandleOAuthCallback(r.Context(), provider, state, code); err != nil {
-			util.Log(r.Context()).WithError(err).Warn("oauth callback failed", "provider", string(provider))
-			writeCallbackPage(w, http.StatusBadRequest,
-				"Calendar not connected. The link may have expired; start again from the app.")
-			return
-		}
-		writeCallbackPage(w, http.StatusOK, "Calendar connected. You can close this window.")
-	}
+type callbackRequest struct {
+	Provider string `json:"provider"`
+	Code     string `json:"code"`
+	State    string `json:"state"`
 }
 
-func writeCallbackPage(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Content-Security-Policy", "default-src 'none'")
-	w.WriteHeader(status)
-	_, _ = w.Write([]byte("<!DOCTYPE html><html><body><p>" + html.EscapeString(msg) + "</p></body></html>"))
+// CompleteConnection finishes the OAuth flow. The provider redirects the
+// browser to the client app, which posts code and state here with the user's
+// token; the state must belong to that same user, so a link started by
+// someone else cannot attach the caller's calendar to their account.
+func (h *CalendarHandler) CompleteConnection(w http.ResponseWriter, r *http.Request) {
+	uid, ok := requireUser(w, r)
+	if !ok {
+		return
+	}
+	var req callbackRequest
+	if !decodeBody(w, r, &req, false) {
+		return
+	}
+	if req.Code == "" || req.State == "" {
+		writeError(w, http.StatusBadRequest, "code and state are required")
+		return
+	}
+	err := h.calSvc.HandleOAuthCallback(r.Context(), uid, models.CalendarProvider(req.Provider), req.State, req.Code)
+	if err != nil {
+		writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"connected": true})
 }
