@@ -3,6 +3,7 @@ package conversation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/pitabwire/util"
@@ -301,6 +302,9 @@ func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, erro
 		return h.offerCurrent(ctx, r, sameStepLead)
 	case errors.Is(err, business.ErrTimePassed):
 		return h.offerCurrent(ctx, r, "That time has gone by. Still up for this? ")
+	case errors.Is(err, business.ErrTooFarAhead):
+		lead := fmt.Sprintf("I can plan up to %d days ahead. Until then: ", business.MaxDaysAhead)
+		return h.offerCurrent(ctx, r, lead)
 	case err != nil:
 		return nil, err
 	}

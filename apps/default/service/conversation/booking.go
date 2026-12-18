@@ -137,6 +137,11 @@ func (r *request) bookingText(b *business.Booking) (string, *focus) {
 		return fmt.Sprintf("It's in your calendar for %s: %s.", r.when(b.Start), stepText(b.Step, b.Minutes)), nil
 	case models.ReasonDisconnected:
 		return calendarLostText, nil
+	case models.ReasonUnusable:
+		return calendarRefusedText, nil
+	case models.ReasonNotRemoved:
+		return "I couldn't take the block for " + r.when(b.Start) + " out of your calendar. " +
+			"Please delete it there yourself.", nil
 	case models.ReasonSlotTaken:
 		problem = "That time just filled up"
 	case models.ReasonDayFull:

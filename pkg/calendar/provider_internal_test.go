@@ -212,6 +212,41 @@ func TestFindEvent(t *testing.T) {
 	require.Empty(t, id)
 }
 
+// What stays refused is told apart from what may pass.
+func TestPermanentAnswers(t *testing.T) {
+	f, g, m := newFake(t)
+	for _, p := range []Provider{g, m} {
+		for code, reason := range map[int]string{400: "invalid", 403: "forbidden", 404: "notFound", 410: "gone"} {
+			f.script(googleError(code, reason))
+			_, err := p.BusyPeriods(f.ctx(), tokens, "primary", block.Start, block.End)
+			require.ErrorIs(t, err, ErrUnusable, code)
+			require.Len(t, f.got, 1)
+		}
+		for code, reason := range map[int]string{
+			401: "authError", 403: "quotaExceeded", 408: "timeout", 409: "conflict", 429: "", 500: "backendError", 503: "",
+		} {
+			f.script(googleError(code, reason))
+			_, err := p.BusyPeriods(f.as(reason), tokens, "primary", block.Start, block.End)
+			require.Error(t, err)
+			require.NotErrorIs(t, err, ErrUnusable, code)
+		}
+	}
+	for _, body := range []string{`{"calendars":{}}`, `{"calendars":{"primary":{"errors":[{"reason":"notFound"}]}}}`} {
+		f.script(answer{status: 200, body: body})
+		_, err := g.BusyPeriods(f.ctx(), tokens, "primary", block.Start, block.End)
+		require.ErrorIs(t, err, ErrUnusable)
+	}
+
+	// They hold up nobody, however many there are.
+	f, g, _ = newFake(t)
+	f.script(googleError(403, "forbidden"))
+	for i := range 20 {
+		_, err := g.BusyPeriods(f.as(strconv.Itoa(i)), tokens, "primary", block.Start, block.End)
+		require.ErrorIs(t, err, ErrUnusable)
+	}
+	require.Len(t, f.got, 20)
+}
+
 func TestAccount(t *testing.T) {
 	f, g, m := newFake(t)
 	f.script(answer{status: 200, body: `{"summary":"alice@example.com"}`})

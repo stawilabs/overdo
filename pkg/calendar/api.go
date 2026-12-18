@@ -18,6 +18,10 @@ import (
 // may do; when it does not either, the authorization is gone.
 var ErrUnauthorized = errors.New("calendar provider refused the access token")
 
+// ErrUnusable means the provider will not do this, however often it is asked: the
+// calendar is not there, or not the person's to use, or the request is refused.
+var ErrUnusable = errors.New("the calendar cannot be used")
+
 // Gate admits one request for one person's calendar and waits for its turn. Leave
 // ends the request; retryAfter is what the provider asked to wait, 0 for nothing.
 type Gate func(ctx context.Context) (leave func(retryAfter time.Duration), err error)
@@ -159,7 +163,8 @@ func throttle(status int, header http.Header, body []byte) (scope, bool) {
 
 // call makes a request with the person's access token and a JSON body, unless
 // payload is nil. It decodes an answer that has one of the statuses in want into
-// out, unless that is nil; other answers are a StatusError.
+// out, unless that is nil; other answers are a StatusError,
+// and ErrUnusable as well when asking again is pointless.
 func (a *api) call(
 	ctx context.Context,
 	method, apiURL, accessToken string,
@@ -192,7 +197,11 @@ func (a *api) call(
 	case status == http.StatusUnauthorized:
 		return ErrUnauthorized
 	case !slices.Contains(want, status):
-		return statusError(status, body)
+		err = statusError(status, body)
+		if permanent(status) {
+			return fmt.Errorf("%w: %w", ErrUnusable, err)
+		}
+		return err
 	case out == nil:
 		return nil
 	}
@@ -200,6 +209,13 @@ func (a *api) call(
 		return fmt.Errorf("decode calendar response: %w", err)
 	}
 	return nil
+}
+
+// permanent reports whether a status that is no throttling stays the same. A
+// conflict is for the caller to look into.
+func permanent(status int) bool {
+	return status >= http.StatusBadRequest && status < http.StatusInternalServerError && !slices.Contains(
+		[]int{http.StatusRequestTimeout, http.StatusConflict, http.StatusLocked, http.StatusTooEarly}, status)
 }
 
 // token requests tokens from endpoint.

@@ -471,6 +471,117 @@ func (s *Suite) TestTimeOfAnotherBookingIsTaken() {
 	})
 }
 
+// An answer that will not change ends the booking, after one request.
+func (s *Suite) TestPermanentAnswersEndTheBooking() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		refuse := func(code int, reason string) func(string, string) *http.Response {
+			return func(string, string) *http.Response {
+				return reply(code, map[string]any{"error": map[string]any{
+					"code": code, "errors": []map[string]string{{"reason": reason}},
+				}})
+			}
+		}
+		unknown := func(string, string) *http.Response {
+			return reply(http.StatusOK, map[string]any{"calendars": map[string]any{
+				"primary": map[string]any{"errors": []map[string]string{{"reason": "notFound"}}},
+			}})
+		}
+		for name, answer := range map[string]func(string, string) *http.Response{
+			"400": refuse(400, "invalid"), "403": refuse(403, "forbidden"), "404": refuse(404, "notFound"),
+			"410": refuse(410, "gone"), "unknown calendar": unknown,
+		} {
+			id, _ := b.goal(name)
+			b.accept(id, tomorrow(10, 0))
+			b.google.answer = answer
+			before := b.google.count("")
+			booking := b.book(id)
+			require.NotNil(t, booking, name)
+			require.Equal(t, models.ReasonUnusable, booking.Reason, name)
+			require.Nil(t, b.book(id), name)
+			require.Equal(t, before+1, b.google.count(""), name)
+			require.Equal(t, 1, b.count(id, models.EventCalendarSyncFailed), name)
+			b.google.answer = nil
+		}
+		for name, code := range map[string]int{"500": 500, "502": 502} {
+			id, _ := b.goal(name)
+			b.accept(id, tomorrow(10, 0))
+			b.google.answer = refuse(code, "backendError")
+			_, err := b.cal.Sync(ctx, id)
+			require.Error(t, err, name)
+			b.google.answer = nil
+			require.Zero(t, b.count(id, models.EventCalendarSyncFailed), name)
+			require.Empty(t, b.book(id).Reason, name)
+			require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", ""))
+			require.Nil(t, b.book(id))
+		}
+
+		// The same when the event is refused, or cannot be removed.
+		id, _ := b.goal("remove")
+		b.accept(id, tomorrow(10, 0))
+		require.Empty(t, b.book(id).Reason)
+		require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", ""))
+		b.google.answer = refuse(403, "forbidden")
+		before := b.google.count("")
+		require.Equal(t, models.ReasonNotRemoved, b.book(id).Reason)
+		require.Nil(t, b.book(id))
+		require.Equal(t, before+1, b.google.count(""))
+
+		// Connecting again goes back to the account's main calendar.
+		b.google.answer = nil
+		_, err := e.prefs.Update(ctx, "alice", &business.PreferencesUpdate{CalendarID: "someone-elses"})
+		require.NoError(t, err)
+		id, _ = b.goal("other calendar")
+		b.accept(id, tomorrow(12, 0))
+		require.Equal(t, models.ReasonUnusable, b.book(id).Reason)
+		authorize(t, b.cal)
+		b.accept(id, tomorrow(12, 15))
+		require.Empty(t, b.book(id).Reason)
+	})
+}
+
+// However far ahead a block is, the calendar is asked only for the days that are
+// searched and for the block itself.
+func (s *Suite) TestFarBlocksAskForLittle() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		id, _ := b.goal("Write")
+		tooFar := time.Now().AddDate(0, 0, 91)
+		_, err := b.coach.AcceptProposal(ctx, "alice", id, "", 30, &tooFar)
+		require.ErrorIs(t, err, business.ErrTooFarAhead)
+		require.ErrorIs(t, err, business.ErrInvalidArgument)
+		require.Zero(t, b.count(id, models.EventTaskAccepted))
+
+		at := tomorrow(10, 0).AddDate(0, 0, 88)
+		b.accept(id, at)
+		require.Empty(t, b.book(id).Reason)
+		require.Equal(t, []time.Duration{30 * time.Minute}, b.google.ranges)
+
+		taken, _ := b.goal("Run")
+		b.google.ranges = nil
+		b.accept(taken, at)
+		require.Equal(t, models.ReasonSlotTaken, b.book(taken).Reason)
+		require.Len(t, b.google.ranges, 1, "what is stored already says so")
+		require.LessOrEqual(t, b.google.ranges[0], 15*24*time.Hour+time.Hour)
+
+		// One that was stored before there was a limit ends as well.
+		old, task := b.goal("Old")
+		far := tomorrow(10, 0).AddDate(2, 0, 0)
+		raw, err := json.Marshal(models.TaskAcceptedPayload{TaskEventID: task, ScheduledAt: &far, DurationMinutes: 30})
+		require.NoError(t, err)
+		goal, err := e.repos.Goal.GetByID(ctx, old)
+		require.NoError(t, err)
+		seq, err := e.repos.Event.NextSeq(ctx, old)
+		require.NoError(t, err)
+		event := &models.Event{UserID: "alice", GoalID: old, Type: models.EventTaskAccepted, Payload: raw, Seq: seq}
+		event.CopyPartitionInfo(&goal.BaseModel)
+		require.NoError(t, e.repos.Event.Append(ctx, event))
+		b.google.ranges = nil
+		require.Empty(t, b.book(old).Reason)
+		require.Equal(t, []time.Duration{30 * time.Minute}, b.google.ranges)
+	})
+}
+
 // An event that the person deleted stays deleted.
 func (s *Suite) TestRemovedEventIsNotBookedAgain() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {

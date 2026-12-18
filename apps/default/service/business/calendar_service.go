@@ -96,7 +96,10 @@ func (s *CalendarService) SuggestSlot(ctx context.Context, userID string, minute
 	if err != nil {
 		return nil, err
 	}
-	slot, ok := free.next(time.Duration(minutes) * time.Minute)
+	slot, ok, err := free.next(bounded, time.Duration(minutes)*time.Minute)
+	if err != nil {
+		return nil, err
+	}
 	if !ok {
 		return nil, ErrNoFreeSlot
 	}
@@ -206,14 +209,18 @@ func inWorkingHours(prefs *models.UserPreferences, block calendar.TimeSlot) bool
 
 // freeTime is what a person's calendar and working hours have room for.
 type freeTime struct {
+	conn    *connection
+	search  calendar.TimeSlot   // the days to look for a time in
 	windows []calendar.TimeSlot // of days that are not full
-	busy    []calendar.TimeSlot
+	own     []calendar.TimeSlot // Overdo's events; one may be about to be created
+	busy    []calendar.TimeSlot // of the search, once it was looked up
+	known   bool                // whether busy was
 	loc     *time.Location
 	events  map[string]int // Overdo's own, by day
 }
 
-// freeTime looks at the coming days, and at the time of entry if there is one,
-// which is not counted itself.
+// freeTime prepares to look at the coming days, and at the time of entry if there
+// is one, which is not counted itself. The provider is only asked by at and next.
 func (c *connection) freeTime(ctx context.Context, entry *models.CalendarEntry) (*freeTime, error) {
 	now := c.service.Now()
 	windows, err := WorkingWindows(c.prefs, now, c.service.SearchDays)
@@ -224,21 +231,23 @@ func (c *connection) freeTime(ctx context.Context, entry *models.CalendarEntry) 
 	if err != nil {
 		return nil, fmt.Errorf("load timezone %q: %w", c.prefs.Timezone, err)
 	}
-	from, to := now, now.AddDate(0, 0, c.service.SearchDays+1)
+	free := &freeTime{
+		conn: c, loc: loc, events: map[string]int{},
+		search: calendar.TimeSlot{Start: now, End: now.AddDate(0, 0, c.service.SearchDays+1)},
+	}
+	to := free.search.End
 	if entry != nil && entry.EndsAt.After(to) {
 		to = entry.EndsAt
 	}
 	// Whole days, as a full one counts what is already over.
-	live, err := c.service.Entries.ListLive(ctx, c.userID, from.AddDate(0, 0, -1), to.AddDate(0, 0, 1))
+	live, err := c.service.Entries.ListLive(ctx, c.userID, now.AddDate(0, 0, -1), to.AddDate(0, 0, 1))
 	if err != nil {
 		return nil, err
 	}
-	free := &freeTime{loc: loc, events: map[string]int{}}
-	var own []calendar.TimeSlot // one may be about to be created
 	for _, e := range live {
 		if entry == nil || e.GetID() != entry.GetID() {
 			free.events[free.day(e.StartsAt)]++
-			own = append(own, calendar.TimeSlot{Start: e.StartsAt, End: e.EndsAt})
+			free.own = append(free.own, calendar.TimeSlot{Start: e.StartsAt, End: e.EndsAt})
 		}
 	}
 	for _, w := range windows {
@@ -246,15 +255,6 @@ func (c *connection) freeTime(ctx context.Context, entry *models.CalendarEntry) 
 			free.windows = append(free.windows, w)
 		}
 	}
-	err = c.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
-		var busyErr error
-		free.busy, busyErr = c.provider.BusyPeriods(ctx, tokens, c.calendarID, from, to)
-		return busyErr
-	})
-	if err != nil {
-		return nil, err
-	}
-	free.busy = append(free.busy, own...)
 	return free, nil
 }
 
@@ -263,14 +263,52 @@ func (f *freeTime) day(t time.Time) string { return t.In(f.loc).Format(time.Date
 // full reports whether the day of t has as many of Overdo's events as it may.
 func (f *freeTime) full(t time.Time) bool { return f.events[f.day(t)] >= maxDailyEvents }
 
-// at reports whether nothing else is at the time of block.
-func (f *freeTime) at(block calendar.TimeSlot) bool {
-	return !slices.ContainsFunc(f.busy, func(b calendar.TimeSlot) bool {
-		return b.Start.Before(block.End) && b.End.After(block.Start)
+// lookUp asks the provider what is busy in span.
+func (f *freeTime) lookUp(ctx context.Context, span calendar.TimeSlot) ([]calendar.TimeSlot, error) {
+	var busy []calendar.TimeSlot
+	err := f.conn.call(ctx, func(ctx context.Context, tokens *calendar.OAuthTokens) error {
+		var err error
+		busy, err = f.conn.provider.BusyPeriods(ctx, tokens, f.conn.calendarID, span.Start, span.End)
+		return err
 	})
+	return busy, err
+}
+
+// searched looks up the days to search, once.
+func (f *freeTime) searched(ctx context.Context) ([]calendar.TimeSlot, error) {
+	if !f.known {
+		busy, err := f.lookUp(ctx, f.search)
+		if err != nil {
+			return nil, err
+		}
+		f.busy, f.known = busy, true
+	}
+	return f.busy, nil
+}
+
+// at reports whether nothing else is at the time of block. A block after the days
+// to search is looked up by itself, so that the range stays small.
+func (f *freeTime) at(ctx context.Context, block calendar.TimeSlot) (bool, error) {
+	taken := func(b calendar.TimeSlot) bool { return b.Start.Before(block.End) && b.End.After(block.Start) }
+	if slices.ContainsFunc(f.own, taken) {
+		return false, nil
+	}
+	var busy []calendar.TimeSlot
+	var err error
+	if block.End.After(f.search.End) {
+		busy, err = f.lookUp(ctx, block)
+	} else {
+		busy, err = f.searched(ctx)
+	}
+	return err == nil && !slices.ContainsFunc(busy, taken), err
 }
 
 // next returns the first time that is free for so long.
-func (f *freeTime) next(length time.Duration) (calendar.TimeSlot, bool) {
-	return calendar.FirstFreeSlot(f.windows, f.busy, length)
+func (f *freeTime) next(ctx context.Context, length time.Duration) (calendar.TimeSlot, bool, error) {
+	busy, err := f.searched(ctx)
+	if err != nil {
+		return calendar.TimeSlot{}, false, err
+	}
+	slot, ok := calendar.FirstFreeSlot(f.windows, slices.Concat(busy, f.own), length)
+	return slot, ok, nil
 }

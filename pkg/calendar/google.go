@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"encoding/base32"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -108,9 +107,12 @@ func (g *GoogleProvider) BusyPeriods(ctx context.Context, tokens *OAuthTokens, c
 	}
 	cal, ok := result.Calendars[calendarID]
 	if !ok {
-		return nil, errors.New("freebusy returned no data for the calendar")
+		return nil, fmt.Errorf("%w: freebusy does not know it", ErrUnusable)
 	}
 	if len(cal.Errors) > 0 {
+		if cal.Errors[0].Reason == "notFound" {
+			return nil, fmt.Errorf("%w: freebusy did not find it", ErrUnusable)
+		}
 		return nil, fmt.Errorf("freebusy: %s", cal.Errors[0].Reason)
 	}
 	return cal.Busy, nil

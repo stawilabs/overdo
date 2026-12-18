@@ -983,6 +983,20 @@ func (s *InboundSuite) TestLateYesGetsANewTime() {
 	})
 }
 
+func (s *InboundSuite) TestYesToAFarTimeGetsAnotherOne() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.say("alice", "next")
+		state := e.state()
+		state.OfferedAt = new(time.Now().AddDate(0, 0, 91))
+		require.NoError(t, e.repos.State.Save(e.ctx, state))
+		require.Contains(t, e.say("alice", "yes"), "I can plan up to 90 days ahead.")
+		require.Zero(t, e.countEvents(goal.GetID())[models.EventTaskAccepted])
+		require.Contains(t, e.say("alice", "yes"), "it's a plan for today 12:15")
+	})
+}
+
 func (s *InboundSuite) TestMinutesAreAskedFor() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()

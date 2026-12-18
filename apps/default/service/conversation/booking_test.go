@@ -261,6 +261,8 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 	for _, tc := range []struct{ name, want string }{
 		{"revoked", "I've lost access to your calendar, so I can't keep it up to date. " +
 			"Our plan stands. Say “connect my calendar” to link it again."},
+		{"unusable", "Your calendar didn't accept this, so it's not in there. Our plan stands. " +
+			"To link it again, or another one, say “connect my calendar”."},
 		{"no room", "That time just filled up, and I see no free time in the coming days. " +
 			"Our plan stands, just not in your calendar."},
 		{"refused", "It's in your calendar for today 12:15: do the next thing, about 45 min."},
@@ -275,6 +277,8 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 			switch tc.name {
 			case "revoked":
 				e.google.fail = []error{calendar.ErrUnauthorized}
+			case "unusable":
+				e.google.fail = []error{calendar.ErrUnusable}
 			case "no room":
 				e.google.busy = []calendar.TimeSlot{{Start: e.now, End: e.now.AddDate(0, 0, 20)}}
 			case "refused":

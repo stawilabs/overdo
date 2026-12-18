@@ -34,6 +34,8 @@ const (
 	ReasonOutsideHours = "outside_hours"
 	ReasonDisconnected = "disconnected" // the provider ended the connection
 	ReasonRemoved      = "removed"      // the person deleted the event
+	ReasonUnusable     = "unusable"     // the provider refuses the calendar or the request
+	ReasonNotRemoved   = "not_removed"  // the provider refuses to remove an event
 	ReasonTooLate      = "too_late"     // the time passed before it could be booked
 )
 

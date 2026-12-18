@@ -27,6 +27,9 @@ type CoachProvider interface {
 	Interpret(ctx context.Context, input *InterpretInput) (*Intent, error)
 }
 
+// MaxDaysAhead is how far ahead a time can be agreed.
+const MaxDaysAhead = 90
+
 // WorkScheduler puts agreed steps in people's calendars.
 type WorkScheduler interface {
 	// Enqueue has op carried out later, and reports false when the person has no
@@ -249,6 +252,9 @@ func (s *CoachService) AcceptProposal(
 	}
 	if scheduledAt != nil && !scheduledAt.After(time.Now()) {
 		return nil, ErrTimePassed
+	}
+	if scheduledAt != nil && scheduledAt.After(time.Now().AddDate(0, 0, MaxDaysAhead)) {
+		return nil, ErrTooFarAhead
 	}
 	if durationMinutes != 0 && (durationMinutes < MinTaskMinutes || durationMinutes > MaxTaskMinutes) {
 		return nil, invalidf("duration_minutes must be between %d and %d", MinTaskMinutes, MaxTaskMinutes)

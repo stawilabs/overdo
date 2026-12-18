@@ -130,8 +130,9 @@ func (s *CalendarService) connect(
 	if err != nil {
 		return err
 	}
-	prefs.CalendarProvider = string(provider)
-	if _, err = s.Preferences.Update(ctx, prefs, "calendar_provider"); err != nil {
+	// The main calendar: one that was chosen before may be another account's.
+	prefs.CalendarProvider, prefs.CalendarID = string(provider), ""
+	if _, err = s.Preferences.Update(ctx, prefs, "calendar_provider", "calendar_id"); err != nil {
 		return fmt.Errorf("set calendar provider: %w", err)
 	}
 	util.Log(ctx).Info("calendar connected", "provider", string(provider))

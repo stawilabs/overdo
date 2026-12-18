@@ -1,6 +1,7 @@
 package business
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -223,18 +224,21 @@ func (s *CalendarService) sync(ctx context.Context, goalID string) (*Booking, bo
 
 	now := s.Now()
 	var entry *models.CalendarEntry
+	var notice *Booking
 	for _, e := range entries {
 		if e.Live() && e.StartsAt.After(now) && (agreed == nil || e.AcceptedEventID != agreed.acceptedID) {
-			if lost, removeErr := s.remove(ctx, e); lost != nil || removeErr != nil {
-				return lost, false, removeErr
+			problem, removeErr := s.remove(ctx, e)
+			if removeErr != nil {
+				return nil, false, removeErr
 			}
+			notice = cmp.Or(problem, notice)
 		}
 		if agreed != nil && e.TaskEventID == agreed.taskID {
 			entry = e
 		}
 	}
-	if agreed == nil {
-		return nil, false, nil
+	if agreed == nil || (notice != nil && notice.Reason == models.ReasonDisconnected) {
+		return notice, false, nil
 	}
 	if entry == nil || entry.AcceptedEventID != agreed.acceptedID {
 		if goal.Status != models.GoalStatusActive || !agreed.start.After(now) {
@@ -294,6 +298,9 @@ func (s *CalendarService) book(
 		reason = models.ReasonDisconnected
 	case errors.Is(err, calendar.ErrEventRemoved):
 		reason = models.ReasonRemoved
+	case errors.Is(err, calendar.ErrUnusable):
+		util.Log(ctx).WithError(err).Warn("a calendar refused a booking for good", "goal_id", entry.GoalID)
+		reason = models.ReasonUnusable
 	case err != nil:
 		return err
 	}
@@ -356,12 +363,19 @@ func (s *CalendarService) place(
 	block := calendar.TimeSlot{Start: entry.StartsAt, End: entry.EndsAt}
 	event := eventOf(goal, agreed, entry)
 	reason := ""
-	switch {
+	switch { // what needs no call comes first
 	case !inWorkingHours(prefs, block):
 		reason = models.ReasonOutsideHours
 	case free.full(block.Start):
 		reason = models.ReasonDayFull
-	case !free.at(block):
+	default:
+		isFree, atErr := free.at(ctx, block)
+		if atErr != nil {
+			return "", "", nil, atErr
+		}
+		if isFree {
+			break
+		}
 		// It may be taken by the very event, from a try that did not get to say so.
 		found, findErr := conn.find(ctx, event)
 		if findErr != nil || found != "" {
@@ -370,9 +384,9 @@ func (s *CalendarService) place(
 		reason = models.ReasonSlotTaken
 	}
 	if reason != "" {
-		slot, hasSlot := free.next(block.End.Sub(block.Start))
+		slot, hasSlot, nextErr := free.next(ctx, block.End.Sub(block.Start))
 		if !hasSlot {
-			return "", reason, nil, nil
+			return "", reason, nil, nextErr
 		}
 		return "", reason, &slot.Start, nil
 	}
@@ -403,20 +417,26 @@ func eventKey(entry *models.CalendarEntry) string {
 }
 
 // remove takes the event of entry, and no other, out of the calendar. The person
-// is told when the connection turns out to be over.
+// is told when the connection turns out to be over, or the event has to stay.
 func (s *CalendarService) remove(ctx context.Context, entry *models.CalendarEntry) (*Booking, error) {
 	if entry.Status == models.CalendarStatusBooking && s.Now().Sub(entry.ModifiedAt) < bookingLease {
 		return nil, ErrBookingBusy
 	}
-	var lost *Booking
+	var problem *Booking
+	notice := func(reason string) *Booking {
+		return &Booking{
+			GoalID: entry.GoalID, Reason: reason, Start: entry.StartsAt, AcceptedAt: s.Now(),
+			MessageID: turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.CreatedAt), "message"),
+		}
+	}
 	if conn, ok := s.connectionOf(entry, nil); ok {
 		err := conn.remove(conn.gated(ctx), entry)
 		switch {
 		case errors.Is(err, calendar.ErrRevoked):
-			lost = &Booking{
-				GoalID: entry.GoalID, Reason: models.ReasonDisconnected, AcceptedAt: s.Now(),
-				MessageID: turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.CreatedAt), "message"),
-			}
+			problem = notice(models.ReasonDisconnected)
+		case errors.Is(err, calendar.ErrUnusable):
+			util.Log(ctx).WithError(err).Warn("a calendar refuses to remove an event", "goal_id", entry.GoalID)
+			problem = notice(models.ReasonNotRemoved)
 		case errors.Is(err, ErrCalendarNotConnected):
 			util.Log(ctx).Info("a calendar event stays, as the calendar is disconnected", "goal_id", entry.GoalID)
 		case err != nil:
@@ -424,7 +444,7 @@ func (s *CalendarService) remove(ctx context.Context, entry *models.CalendarEntr
 		}
 	}
 	entry.Status = models.CalendarStatusCancelled
-	return lost, s.Entries.Save(ctx, entry)
+	return problem, s.Entries.Save(ctx, entry)
 }
 
 // record stores the outcome of a booking in the goal's events, once.

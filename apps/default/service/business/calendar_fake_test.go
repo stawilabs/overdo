@@ -34,6 +34,7 @@ type eventTime struct {
 // fakeGoogle answers the requests of the real Google provider: one person's
 // calendar, and the tokens for it.
 type fakeGoogle struct {
+	ranges []time.Duration // how much each look-up of free time asked for
 	mu     sync.Mutex
 	events map[string]*googleEvent
 	busy   []calendar.TimeSlot
@@ -115,6 +116,12 @@ func (f *fakeGoogle) token(body []byte) *http.Response {
 
 func (f *fakeGoogle) serve(method, path string, body []byte) *http.Response {
 	if path == "/freeBusy" {
+		var in struct {
+			TimeMin time.Time `json:"timeMin"`
+			TimeMax time.Time `json:"timeMax"`
+		}
+		_ = json.Unmarshal(body, &in)
+		f.ranges = append(f.ranges, in.TimeMax.Sub(in.TimeMin))
 		busy := append([]calendar.TimeSlot{}, f.busy...)
 		for _, ev := range f.events {
 			if !ev.Removed {

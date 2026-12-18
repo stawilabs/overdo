@@ -30,6 +30,8 @@ var (
 	ErrTransition = fmt.Errorf("%w: cannot move a goal", ErrConflict)
 	// ErrTimePassed means the agreed time is no longer in the future.
 	ErrTimePassed = fmt.Errorf("%w: scheduled_at must be in the future", ErrInvalidArgument)
+	// ErrTooFarAhead means the agreed time is after the last one that is planned for.
+	ErrTooFarAhead = fmt.Errorf("%w: scheduled_at must be within %d days", ErrInvalidArgument, MaxDaysAhead)
 	// ErrRateLimited means the caller used up its LLM quota.
 	ErrRateLimited = errors.New("rate limited")
 	// ErrUnavailable means a dependency (LLM, calendar) failed.

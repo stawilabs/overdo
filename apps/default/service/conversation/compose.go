@@ -45,6 +45,8 @@ const (
 	stillQuietText   = " I still won't write to you first; say just “resume” to change that."
 	calendarLostText = "I've lost access to your calendar, so I can't keep it up to date. " +
 		"Our plan stands. Say “connect my calendar” to link it again."
+	calendarRefusedText = "Your calendar didn't accept this, so it's not in there. Our plan stands. " +
+		"To link it again, or another one, say “connect my calendar”."
 	keepTimeText        = "OK, then I'll leave it out of your calendar. Our plan stands."
 	noCalendarText      = "Calendars aren't available here yet. We can still agree on times together: say “next”."
 	connectCalendarText = "Open this link in your browser to connect your calendar. " +
