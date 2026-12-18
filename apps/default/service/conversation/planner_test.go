@@ -261,8 +261,6 @@ func (s *InboundSuite) TestPauseUntilPlansResume() {
 		require.NoError(t, e.deliver("m1", "alice", "pause until Monday"))
 		require.WithinDuration(t, monday, resume().DueAt, 0)
 		require.EqualValues(t, 1, resume().Version)
-		require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goal.GetID(), monday))
-		require.EqualValues(t, 1, resume().Version, "planned once")
 
 		e.say("alice", "make that Friday")
 		require.WithinDuration(t, friday, resume().DueAt, 0, "the person moved it, later or not")
@@ -282,6 +280,24 @@ func (s *InboundSuite) TestPauseUntilPlansResume() {
 		require.True(t, live(resume()))
 		require.NoError(t, e.planner.PlanResume(e.ctx, "bob", goal.GetID(), friday), "not his goal")
 		require.WithinDuration(t, monday, resume().DueAt, 0)
+	})
+}
+
+// A planner that saw the goal running cancels the version it read. The pause the
+// person agreed to since has to be another one, also when it ends at the same time.
+func (s *InboundSuite) TestNewPauseSurvivesALateCancel() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID := e.goal("Run").GetID()
+		monday := e.now.Add(6 * day)
+		e.transition(goalID, models.GoalStatusPaused)
+		require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goalID, monday))
+		seen := e.planned(goalID, models.CheckinResumeGoal)
+
+		require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goalID, monday))
+		again := e.planned(goalID, models.CheckinResumeGoal)
+		require.Equal(t, seen.Version+1, again.Version, "once for each time it is agreed")
+		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, seen.GetID(), seen.Version))
+		require.True(t, live(e.planned(goalID, models.CheckinResumeGoal)))
 	})
 }
 
@@ -343,6 +359,22 @@ func (s *InboundSuite) TestLateSessionKeepsNewerFollowup() {
 		require.Equal(t, []string{newer}, followUps(), "the session was the old block's")
 		e.append(goalID, models.EventTaskSkipped, map[string]string{"task_event_id": newer})
 		require.Empty(t, followUps(), "there is nothing to ask about a step that was skipped")
+	})
+}
+
+// "I worked 20 minutes" after a block is about that block, also when the person
+// has agreed to another step since that has no time.
+func (s *InboundSuite) TestUnnamedSessionIsAboutTheBlockThatStarted() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.now = time.Now()
+		goalID := e.goal("Run").GetID()
+		block := e.propose(goalID)
+		e.agree(goalID, block, e.now.Add(-time.Hour))
+		e.followUp(goalID, block)
+		e.accept(goalID, nil)
+		require.Equal(t, []string{block}, e.liveSlots(goalID, models.CheckinBlockFollowup))
+		e.append(goalID, models.EventSessionCompleted, models.SessionCompletedPayload{DurationMinutes: 20})
+		require.Empty(t, e.liveSlots(goalID, models.CheckinBlockFollowup))
 	})
 }
 

@@ -119,7 +119,11 @@ func (p *Planner) PlanGoal(ctx context.Context, goalID string) error {
 // PlanResume schedules the end of a goal's pause at the time the person gave,
 // moving an earlier plan either way. A zero time means the pause has no end. It
 // plans nothing for a goal that is not paused any more.
+//
+// The version changes even when the time does not, so that whoever is about to
+// cancel the end of an earlier pause leaves this one alone.
 func (p *Planner) PlanResume(ctx context.Context, userID, goalID string, at time.Time) error {
+	placed := false
 	return untilSettled(func() (bool, error) {
 		goal, rows, err := p.load(ctx, goalID)
 		if err != nil || goal == nil || goal.UserID != userID {
@@ -131,10 +135,12 @@ func (p *Planner) PlanResume(ctx context.Context, userID, goalID string, at time
 			return false, p.dropResume(ctx, planned)
 		case at.IsZero():
 			return false, p.cancel(ctx, planned)
-		case live(planned) && planned.DueAt.Equal(wholeSecond(at)):
+		case placed && live(planned) && planned.DueAt.Equal(wholeSecond(at)):
 			return false, nil
 		}
-		return true, p.schedule(ctx, goal, planned, models.CheckinResumeGoal, slotResume, at)
+		err = p.schedule(ctx, goal, planned, models.CheckinResumeGoal, slotResume, at)
+		placed = err == nil
+		return true, err
 	})
 }
 
@@ -238,9 +244,10 @@ func obsolete(rows []*models.Checkin, events []*models.Event) []*models.Checkin 
 
 // worthAsking reports whether the latest agreed block is the one of task, with
 // no session logged since it began and the step not completed, skipped or
-// turned down. A session that names no step is one of the step accepted last.
+// turned down. A session that names no step is one of the latest agreed block,
+// whatever was accepted without a time since.
 func worthAsking(events []*models.Event, task string) bool {
-	var latest, accepted string
+	var latest string
 	var start, worked time.Time
 	for _, e := range events {
 		var about models.TaskAcceptedPayload // the fields read here are the same in all of them
@@ -249,12 +256,11 @@ func worthAsking(events []*models.Event, task string) bool {
 		}
 		switch e.Type {
 		case models.EventTaskAccepted:
-			accepted = about.TaskEventID
 			if about.ScheduledAt != nil {
 				latest, start = about.TaskEventID, *about.ScheduledAt
 			}
 		case models.EventSessionCompleted:
-			if about.TaskEventID == task || (about.TaskEventID == "" && accepted == task) {
+			if about.TaskEventID == task || (about.TaskEventID == "" && latest == task) {
 				worked = e.CreatedAt
 			}
 		case models.EventTaskCompleted, models.EventTaskSkipped, models.EventTaskRejected:
