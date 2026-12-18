@@ -249,6 +249,19 @@ func (r flakyStates) RenewClaim(ctx context.Context, userID, id string, from, un
 	return r.StateRepository.RenewClaim(ctx, userID, id, from, until)
 }
 
+// startStates fails the saves of what is not a reply.
+type startStates struct {
+	repository.StateRepository
+	fail *failOnce
+}
+
+func (r startStates) Save(ctx context.Context, s *models.ConversationState) error {
+	if err := r.fail.check("save check-in"); err != nil {
+		return err
+	}
+	return r.StateRepository.Save(ctx, s)
+}
+
 type flakyConversations struct {
 	repository.ConversationRepository
 	fail *failOnce
@@ -275,6 +288,22 @@ func (r flakyCheckins) Schedule(ctx context.Context, c *models.Checkin) (*models
 		return nil, err
 	}
 	return r.CheckinRepository.Schedule(ctx, c)
+}
+
+func (r flakyCheckins) ClaimMessageID(
+	ctx context.Context, id string, version uint, messageID string,
+) (string, error) {
+	if err := r.fail.check("claim message"); err != nil {
+		return "", err
+	}
+	return r.CheckinRepository.ClaimMessageID(ctx, id, version, messageID)
+}
+
+func (r flakyCheckins) MarkSent(ctx context.Context, id string, version uint, messageID string) (bool, error) {
+	if err := r.fail.check("mark sent"); err != nil {
+		return false, err
+	}
+	return r.CheckinRepository.MarkSent(ctx, id, version, messageID)
 }
 
 func (r flakyCheckins) CancelVersion(ctx context.Context, id string, version uint) error {
@@ -333,6 +362,7 @@ type inboundEnv struct {
 	planner   *conversation.Planner
 	events    repository.EventRepository // as the services see it
 	deps      conversation.InboundDeps
+	firer     *conversation.Firer
 	handler   queue.SubscribeWorker
 	now       time.Time
 	sent      int
@@ -503,6 +533,10 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 			Now:      func() time.Time { return e.now },
 		}
 		e.handler = conversation.NewInboundHandler(e.deps)
+		e.firer = conversation.NewFirer(conversation.FirerDeps{
+			Planner: e.planner, Goals: e.goals, Conversations: repos.Conversation,
+			States: startStates{repos.State, e.fail}, Usage: repos.LLMUsage, Messenger: e.messenger,
+		})
 		fn(t, e)
 	})
 }

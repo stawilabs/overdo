@@ -50,6 +50,8 @@ const (
 	overdueReviewWait = 24 * time.Hour
 	// justWorked is how long the session that made a review due counts as new.
 	justWorked = time.Hour
+	// followUpStillPlanned is how late a forgotten follow-up is still planned.
+	followUpStillPlanned = 24 * time.Hour
 	// maxJitterSeconds spreads the check-ins that have no agreed time.
 	maxJitterSeconds = 240
 
@@ -215,13 +217,30 @@ func (p *Planner) planGoal(ctx context.Context, goalID string) (bool, error) {
 			plan(review, models.CheckinReviewDue, slotReview, due.Add(jitter(goal.UserID)))
 		}
 	}
-	if task, start, end := agreedBlock(events); now.Before(end) {
-		block := find(rows, models.CheckinBlockStart, task)
-		if block == nil || (live(block) && wholeSecond(start).Before(block.DueAt)) {
-			plan(block, models.CheckinBlockStart, task, start)
-		}
+	if c, kind, task, due := nextOfBlock(rows, events, now); kind != "" {
+		plan(c, kind, task, due)
 	}
 	return scheduled, errors.Join(errs...)
+}
+
+// nextOfBlock returns what the agreed block still needs planned: its start until
+// it ends, and once that was announced the question how it went. An empty kind
+// means nothing.
+func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) (
+	*models.Checkin, string, string, time.Time,
+) {
+	task, start, end := agreedBlock(events)
+	block := find(rows, models.CheckinBlockStart, task)
+	asking := end.Add(followUpAfter)
+	switch {
+	case task == "":
+	case now.Before(end) && (block == nil || (live(block) && wholeSecond(start).Before(block.DueAt))):
+		return block, models.CheckinBlockStart, task, start
+	case block != nil && block.Status == models.CheckinSent && now.Before(asking.Add(followUpStillPlanned)) &&
+		find(rows, models.CheckinBlockFollowup, task) == nil && worthAsking(events, task):
+		return nil, models.CheckinBlockFollowup, task, asking
+	}
+	return nil, "", "", time.Time{}
 }
 
 // obsolete returns the check-ins about a step or a block that is behind the
@@ -310,29 +329,58 @@ func (p *Planner) schedule(
 		c = &models.Checkin{UserID: goal.UserID, GoalID: goal.GetID(), Kind: kind, SlotKey: slot}
 		c.CopyPartitionInfo(&goal.BaseModel)
 	}
-	c.DueAt = wholeSecond(due)
-	stored, err := p.Checkins.Schedule(ctx, c)
+	c.MessageID = "" // a new message
+	return p.place(ctx, c, due)
+}
+
+// place gives c a new version with the due time and hands it on. It keeps the
+// message id that c carries.
+func (p *Planner) place(ctx context.Context, c *models.Checkin, due time.Time) error {
+	next := *c
+	next.DueAt = wholeSecond(due)
+	stored, err := p.Checkins.Schedule(ctx, &next)
 	if err != nil {
-		return fmt.Errorf("%s: %w", kind, err)
+		return fmt.Errorf("%s: %w", c.Kind, err)
 	}
-	err = p.Queue.Publish(ctx, CheckinQueue,
-		CheckinTimer{CheckinID: stored.GetID(), Version: stored.Version, DueAt: stored.DueAt})
-	if err != nil {
+	if err = p.handOn(ctx, stored); err != nil {
 		util.Log(ctx).WithError(err).Warn("could not hand on a check-in; maintenance will",
-			"checkin_id", stored.GetID(), "kind", kind)
+			"checkin_id", stored.GetID(), "kind", c.Kind)
 	}
 	return nil
 }
 
-// nextReview returns when the goal is next due for a review, counting from the
-// last one or the last time one was asked for. One that was due already waits
-// another day. It reports false when the person's cadence does not call for one
-// yet.
+// handOn puts c's current version on the queue to Trustage.
+func (p *Planner) handOn(ctx context.Context, c *models.Checkin) error {
+	return p.Queue.Publish(ctx, CheckinQueue,
+		CheckinTimer{CheckinID: c.GetID(), Version: c.Version, DueAt: c.DueAt})
+}
+
+// nextReview returns when to plan the goal's next review for. One that has been
+// due for a while, or was due and dropped, waits another day.
 func (p *Planner) nextReview(
 	ctx context.Context,
 	goal *models.Goal,
 	last *models.Checkin,
 	now time.Time,
+) (time.Time, bool, error) {
+	due, ok, err := p.reviewDue(ctx, goal, last)
+	if err != nil || !ok || due.After(now) {
+		return due, ok, err
+	}
+	dropped := last != nil && last.Status == models.CheckinCancelled
+	if dropped || now.Sub(due) > justWorked {
+		return now.Add(overdueReviewWait), true, nil
+	}
+	return now, true, nil
+}
+
+// reviewDue returns when the goal is or was next due for a review, counting from
+// the last one or the last time one was asked for. It reports false when the
+// person's cadence does not call for one yet.
+func (p *Planner) reviewDue(
+	ctx context.Context,
+	goal *models.Goal,
+	last *models.Checkin,
 ) (time.Time, bool, error) {
 	prefs, err := p.Preferences.GetByUserID(ctx, goal.UserID)
 	if repository.IsNotFound(err) {
@@ -358,22 +406,14 @@ func (p *Planner) nextReview(
 
 	switch prefs.ReviewFrequency {
 	case models.ReviewFrequencyWeekly:
-		due := since.Add(reviewInterval)
-		if due.Before(now) {
-			due = now.Add(overdueReviewWait)
-		}
-		return due, true, nil
+		return since.Add(reviewInterval), true, nil
 	case models.ReviewFrequencyAfterNSessions:
 		n := max(prefs.ReviewSessionCount, 1)
 		sessions, listErr := p.Events.ListSessions(ctx, goal.GetID(), afterSeq, since, n)
 		if listErr != nil || len(sessions) < n {
 			return time.Time{}, false, listErr
 		}
-		dropped := last != nil && last.Status == models.CheckinCancelled
-		if dropped || now.Sub(sessions[n-1].CreatedAt) > justWorked {
-			return now.Add(overdueReviewWait), true, nil
-		}
-		return now, true, nil
+		return sessions[n-1].CreatedAt, true, nil
 	case models.ReviewFrequencyManual:
 	}
 	return time.Time{}, false, nil
@@ -416,8 +456,11 @@ func live(c *models.Checkin) bool { return c != nil && c.Status == models.Checki
 func wholeSecond(t time.Time) time.Time { return t.UTC().Truncate(time.Second) }
 
 // jitter is the person's own share of maxJitterSeconds.
-func jitter(userID string) time.Duration {
+func jitter(userID string) time.Duration { return share(userID, maxJitterSeconds) }
+
+// share is a whole number of seconds below limit that is the person's own.
+func share(userID string, limit uint32) time.Duration {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(userID))
-	return time.Duration(h.Sum32()%maxJitterSeconds) * time.Second
+	return time.Duration(h.Sum32()%limit) * time.Second
 }

@@ -15,6 +15,7 @@ import (
 	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/common/v3/servicecatalog"
 	"github.com/rs/xid"
+	"google.golang.org/protobuf/types/known/structpb"
 
 	"stawi.org/overdo/pkg/peer"
 )
@@ -27,6 +28,9 @@ type Messenger interface {
 	// valid xid is left out. ErrRefused means that sending the message again is
 	// pointless.
 	Send(ctx context.Context, userID, channel, messageID, parentID, text string) error
+	// SendTemplate is Send for a message Overdo starts: the notification service
+	// writes it from the template registered under that name and vars.
+	SendTemplate(ctx context.Context, userID, channel, messageID, template string, vars map[string]string) error
 }
 
 // ErrInvalidMessageID means a message id is not a valid xid. The notification
@@ -56,28 +60,39 @@ func NewMessenger(
 }
 
 func (m *messenger) Send(ctx context.Context, userID, channel, messageID, parentID, text string) error {
-	if _, err := xid.FromString(messageID); err != nil {
-		return fmt.Errorf("%w: %q", ErrInvalidMessageID, messageID)
-	}
 	if _, err := xid.FromString(parentID); err != nil {
 		parentID = ""
+	}
+	return m.deliver(ctx, userID, channel, &notificationv1.Notification{Id: messageID, ParentId: parentID, Data: text})
+}
+
+func (m *messenger) SendTemplate(
+	ctx context.Context,
+	userID, channel, messageID, template string,
+	vars map[string]string,
+) error {
+	payload := &structpb.Struct{Fields: make(map[string]*structpb.Value, len(vars))}
+	for name, value := range vars {
+		payload.Fields[name] = structpb.NewStringValue(value)
+	}
+	return m.deliver(ctx, userID, channel,
+		&notificationv1.Notification{Id: messageID, Template: template, Payload: payload})
+}
+
+// deliver addresses n and hands it over. n.Data must stay empty for a template,
+// as the notification service would send it instead.
+func (m *messenger) deliver(ctx context.Context, userID, channel string, n *notificationv1.Notification) error {
+	if _, err := xid.FromString(n.GetId()); err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidMessageID, n.GetId())
 	}
 	if _, ok := m.routes[channel]; !ok {
 		channel = m.defaultChannel
 	}
+	n.Recipient = &commonv1.ContactLink{ProfileId: userID}
+	n.Type, n.RouteId = channel, m.routes[channel]
+	n.OutBound, n.AutoRelease = true, true
 
-	stream, err := m.client.Send(ctx, &notificationv1.SendRequest{
-		Data: []*notificationv1.Notification{{
-			Id:          messageID,
-			ParentId:    parentID,
-			Recipient:   &commonv1.ContactLink{ProfileId: userID},
-			Type:        channel,
-			Data:        text,
-			RouteId:     m.routes[channel],
-			OutBound:    true,
-			AutoRelease: true,
-		}},
-	})
+	stream, err := m.client.Send(ctx, &notificationv1.SendRequest{Data: []*notificationv1.Notification{n}})
 	if err != nil {
 		return sendError(err)
 	}

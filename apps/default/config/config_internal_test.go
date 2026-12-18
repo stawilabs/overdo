@@ -247,3 +247,9 @@ func TestDailyLLMCallsFromEnv(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 60, cfg.DailyLLMCalls())
 }
+
+func TestTrustageMayRunJobsByDefault(t *testing.T) {
+	cfg, err := frameconfig.FromEnv[Config]()
+	require.NoError(t, err)
+	require.Equal(t, []string{"service_trustage"}, cfg.JobCallers)
+}

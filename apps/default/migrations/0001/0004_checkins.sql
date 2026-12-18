@@ -29,3 +29,10 @@ CREATE TABLE IF NOT EXISTS checkins (
 
 CREATE UNIQUE INDEX IF NOT EXISTS checkins_user_goal_kind_slot_uq ON checkins (user_id, goal_id, kind, slot_key);
 CREATE INDEX IF NOT EXISTS checkins_ingest_modified_idx ON checkins (ingest_status, modified_at);
+-- What hourly maintenance reads: finished and overdue check-ins, old messages and
+-- usage counts, and the goals that something happened to lately.
+CREATE INDEX IF NOT EXISTS checkins_status_modified_idx ON checkins (status, modified_at);
+CREATE INDEX IF NOT EXISTS checkins_status_due_idx ON checkins (status, due_at);
+CREATE INDEX IF NOT EXISTS conversation_turns_created_idx ON conversation_turns (created_at);
+CREATE INDEX IF NOT EXISTS llm_usage_day_idx ON llm_usage (day);
+CREATE INDEX IF NOT EXISTS events_created_idx ON events (created_at);

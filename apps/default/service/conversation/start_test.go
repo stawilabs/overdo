@@ -34,12 +34,28 @@ type recordingMessenger struct {
 	sent     []sentMessage
 }
 
-type sentMessage struct{ userID, channel, id, parent, text string }
+type sentMessage struct {
+	userID, channel, id, parent, text string
+
+	// template and vars are set instead of text for a check-in.
+	template string
+	vars     map[string]string
+}
 
 func (m *recordingMessenger) Send(_ context.Context, userID, channel, messageID, parentID, text string) error {
+	return m.record(sentMessage{userID: userID, channel: channel, id: messageID, parent: parentID, text: text})
+}
+
+func (m *recordingMessenger) SendTemplate(
+	_ context.Context, userID, channel, messageID, template string, vars map[string]string,
+) error {
+	return m.record(sentMessage{userID: userID, channel: channel, id: messageID, template: template, vars: vars})
+}
+
+func (m *recordingMessenger) record(sent sentMessage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.sent = append(m.sent, sentMessage{userID, channel, messageID, parentID, text})
+	m.sent = append(m.sent, sent)
 	if m.failures > 0 {
 		m.failures--
 		if m.failure != nil {

@@ -17,7 +17,7 @@ const columnIngestStatus = "ingest_status"
 
 // CheckinRepository stores the check-ins planned for each goal.
 type CheckinRepository interface {
-	// Schedule gives c, with its DueAt, a new version that is scheduled and has
+	// Schedule gives c, with its DueAt and MessageID, a new version that is scheduled and has
 	// yet to reach Trustage. A c without an id is new; otherwise it must be as
 	// it was read. When someone else scheduled, sent or cancelled it meanwhile
 	// nothing is written and the error is ErrConflict.
@@ -31,12 +31,21 @@ type CheckinRepository interface {
 	// MarkIngested records that Trustage has the timer of version. It is a
 	// no-op when the check-in has moved on.
 	MarkIngested(ctx context.Context, id string, version uint) error
+	// ClaimMessageID stores messageID as the id that version is sent under
+	// unless one is stored, and returns the stored one. The error is ErrConflict
+	// when the check-in is not scheduled at that version.
+	ClaimMessageID(ctx context.Context, id string, version uint, messageID string) (string, error)
 	// MarkSent records that version was sent as messageID. It reports false
 	// when the check-in is not scheduled at that version.
 	MarkSent(ctx context.Context, id string, version uint, messageID string) (bool, error)
 	// StuckIngests returns scheduled check-ins of any user that have been
 	// waiting to reach Trustage since before olderThan, oldest first.
 	StuckIngests(ctx context.Context, olderThan time.Time, limit int) ([]*models.Checkin, error)
+	// TouchIngest restarts the wait of a version that was handed on again.
+	TouchIngest(ctx context.Context, id string, version uint) error
+	// Overdue returns check-ins of any user that Trustage has had the timer of
+	// and that are still scheduled though due before dueBefore, oldest first.
+	Overdue(ctx context.Context, dueBefore time.Time, limit int) ([]*models.Checkin, error)
 }
 
 type checkinRepository struct {
@@ -54,7 +63,7 @@ func NewCheckinRepository(ctx context.Context, dbPool pool.Pool, workMan workerp
 
 func (r *checkinRepository) Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error) {
 	next := *c
-	next.Status, next.IngestStatus, next.MessageID = models.CheckinScheduled, models.IngestPending, ""
+	next.Status, next.IngestStatus = models.CheckinScheduled, models.IngestPending
 	db := r.Pool().DB(ctx, false)
 	if c.ID == "" {
 		err := db.Create(&next).Error
@@ -130,6 +139,30 @@ func (r *checkinRepository) MarkIngested(ctx context.Context, id string, version
 	return nil
 }
 
+func (r *checkinRepository) ClaimMessageID(
+	ctx context.Context,
+	id string,
+	version uint,
+	messageID string,
+) (string, error) {
+	res := r.scheduled(ctx).Where("id = ? AND version = ? AND message_id = ''", id, version).
+		Updates(map[string]any{columnMessageID: messageID, columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return "", fmt.Errorf("claim check-in message id: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return messageID, nil
+	}
+	c, err := r.Get(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if c.Version != version || c.Status != models.CheckinScheduled || c.MessageID == "" {
+		return "", fmt.Errorf("claim check-in message id: %w", ErrConflict)
+	}
+	return c.MessageID, nil
+}
+
 func (r *checkinRepository) MarkSent(
 	ctx context.Context,
 	id string,
@@ -159,6 +192,31 @@ func (r *checkinRepository) StuckIngests(
 		Order("modified_at").Limit(limit).Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("find stuck check-ins: %w", err)
+	}
+	return rows, nil
+}
+
+func (r *checkinRepository) TouchIngest(ctx context.Context, id string, version uint) error {
+	err := r.scheduled(ctx).Where("id = ? AND version = ?", id, version).
+		Updates(map[string]any{columnModifiedAt: time.Now()}).Error
+	if err != nil {
+		return fmt.Errorf("touch check-in: %w", err)
+	}
+	return nil
+}
+
+func (r *checkinRepository) Overdue(
+	ctx context.Context,
+	dueBefore time.Time,
+	limit int,
+) ([]*models.Checkin, error) {
+	var rows []*models.Checkin
+	err := r.Pool().DB(ctx, false).
+		Where("status = ? AND due_at < ?", models.CheckinScheduled, dueBefore).
+		Where("ingest_status = ? AND deleted_at IS NULL", models.IngestDone).
+		Order("due_at").Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, fmt.Errorf("find overdue check-ins: %w", err)
 	}
 	return rows, nil
 }

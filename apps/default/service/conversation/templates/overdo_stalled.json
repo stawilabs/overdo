@@ -1,0 +1,7 @@
+{
+  "name": "overdo_stalled",
+  "language": "en",
+  "data": {
+    "text": "“{{.goal}}” is here whenever you're ready.{{if .step}} The step we had in mind: {{.step}}.{{end}}\nSay “next” and I'll suggest something small for today."
+  }
+}

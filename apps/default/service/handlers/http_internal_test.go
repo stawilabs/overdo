@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/conversation"
 )
 
 func TestRequestsWithoutSubjectAreRejected(t *testing.T) {
@@ -76,5 +79,87 @@ func TestAcceptScheduledAtInThePastIs400(t *testing.T) {
 		rec := httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		require.Equal(t, http.StatusBadRequest, rec.Code, name)
+	}
+}
+
+// fakeJobs records what Trustage asked for.
+type fakeJobs struct {
+	id      string
+	version uint
+	runs    int
+	err     error
+}
+
+func (f *fakeJobs) Fire(_ context.Context, id string, version uint) (string, error) {
+	f.id, f.version = id, version
+	return "sent", f.err
+}
+
+func (f *fakeJobs) Run(context.Context) (conversation.Report, error) {
+	f.runs++
+	return conversation.Report{Deleted: 3, Republished: 2, Replanned: 1, Remaining: 9}, f.err
+}
+
+func callJob(jobs *fakeJobs, claims *security.AuthenticationClaims, path, body string) *httptest.ResponseRecorder {
+	mux := http.NewServeMux()
+	NewJobsHandler(jobs, jobs, []string{"service_trustage"}).RegisterRoutes(mux)
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	if claims != nil {
+		req = req.WithContext(claims.ClaimsToContext(req.Context()))
+	}
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestJobsRequireTrustage(t *testing.T) {
+	const fire = `{"checkin_id":"c1","version":"2"}`
+	for name, tt := range map[string]struct {
+		claims *security.AuthenticationClaims
+		want   int
+	}{
+		"nobody":         {nil, http.StatusForbidden},
+		"a person":       {&security.AuthenticationClaims{ProfileID: "alice"}, http.StatusForbidden},
+		"a root owner":   {&security.AuthenticationClaims{ProfileID: "o", Roles: []string{"owner", "internal"}}, http.StatusForbidden},
+		"other services": {&security.AuthenticationClaims{ServiceName: "service_chat"}, http.StatusForbidden},
+		"trustage":       {&security.AuthenticationClaims{ServiceName: "service_trustage"}, http.StatusOK},
+	} {
+		t.Run(name, func(t *testing.T) {
+			jobs := &fakeJobs{}
+			require.Equal(t, tt.want, callJob(jobs, tt.claims, "/internal/checkins/fire", fire).Code)
+			require.Equal(t, tt.want, callJob(jobs, tt.claims, "/internal/jobs/maintenance", "{}").Code)
+			require.Equal(t, tt.want == http.StatusOK, jobs.id == "c1" && jobs.version == 2 && jobs.runs == 1)
+		})
+	}
+}
+
+func TestJobRequestsAndReplies(t *testing.T) {
+	trustage := &security.AuthenticationClaims{ServiceName: "service_trustage"}
+	for body, want := range map[string]int{
+		`{"checkin_id":"c1","version":7}`:   http.StatusOK,
+		`{"checkin_id":"c1","version":"7"}`: http.StatusOK,
+		`{"checkin_id":"c1","version":"x"}`: http.StatusBadRequest,
+		`{"checkin_id":"c1","version":-1}`:  http.StatusBadRequest,
+		`{"checkin_id":"c1"}`:               http.StatusBadRequest,
+		`{"version":7}`:                     http.StatusBadRequest,
+	} {
+		jobs := &fakeJobs{}
+		rec := callJob(jobs, trustage, "/internal/checkins/fire", body)
+		require.Equal(t, want, rec.Code, body)
+		if want == http.StatusOK {
+			require.JSONEq(t, `{"result":"sent"}`, rec.Body.String())
+			require.EqualValues(t, 7, jobs.version)
+		}
+	}
+	rec := callJob(&fakeJobs{}, trustage, "/internal/jobs/maintenance", "")
+	require.JSONEq(t, `{"deleted":3,"republished":2,"replanned":1}`, rec.Body.String())
+
+	// Trustage never repeats a call that got a 4xx.
+	for _, err := range []error{business.ErrNotFound, business.ErrConflict, errors.New("secret detail")} {
+		for _, path := range []string{"/internal/checkins/fire", "/internal/jobs/maintenance"} {
+			rec = callJob(&fakeJobs{err: err}, trustage, path, `{"checkin_id":"c1","version":7}`)
+			require.Equal(t, http.StatusInternalServerError, rec.Code)
+			require.NotContains(t, rec.Body.String(), "secret")
+		}
 	}
 }

@@ -150,9 +150,10 @@ func (p *plan) pickPausedGoal(r *request) {
 }
 
 // quiet reports whether the person asked Overdo not to write first.
-func (r *request) quiet() bool {
-	return r.conv.Status == models.ConversationStopped ||
-		(r.conv.PausedUntil != nil && r.conv.PausedUntil.After(r.now))
+func (r *request) quiet() bool { return quiet(r.conv, r.now) }
+
+func quiet(conv *models.Conversation, now time.Time) bool {
+	return conv.Status == models.ConversationStopped || (conv.PausedUntil != nil && conv.PausedUntil.After(now))
 }
 
 func (r *request) goalsWith(status models.GoalStatus) []*models.Goal {

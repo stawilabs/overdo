@@ -38,6 +38,9 @@ type EventRepository interface {
 	) ([]*models.Event, error)
 	// LatestByGoalAndType returns the newest event of the given type, or a not-found error.
 	LatestByGoalAndType(ctx context.Context, goalID, eventType string) (*models.Event, error)
+	// ListActiveGoals returns the ids, in order and after the id given, of up to
+	// limit goals of any user with an event stored at or after since.
+	ListActiveGoals(ctx context.Context, since time.Time, after string, limit int) ([]string, error)
 	NextSeq(ctx context.Context, goalID string) (int64, error)
 	// GetByIdempotencyKey returns the user's event stored under key, or a not-found error.
 	GetByIdempotencyKey(ctx context.Context, userID, key string) (*models.Event, error)
@@ -190,4 +193,20 @@ func MarshalPayload(payload any) (json.RawMessage, error) {
 		return nil, fmt.Errorf("marshal event payload: %w", err)
 	}
 	return data, nil
+}
+
+func (r *eventRepository) ListActiveGoals(
+	ctx context.Context,
+	since time.Time,
+	after string,
+	limit int,
+) ([]string, error) {
+	var ids []string
+	err := r.Pool().DB(ctx, false).Model(&models.Event{}).
+		Where("created_at >= ? AND goal_id > ? AND deleted_at IS NULL", since, after).
+		Distinct("goal_id").Order("goal_id").Limit(limit).Pluck("goal_id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("list active goals: %w", err)
+	}
+	return ids, nil
 }

@@ -63,6 +63,7 @@ type Repositories struct {
 	State           StateRepository
 	LLMUsage        LLMUsageRepository
 	Checkin         CheckinRepository
+	Retention       RetentionRepository
 }
 
 // NewRepositories creates all repositories from a database pool.
@@ -79,5 +80,6 @@ func NewRepositories(ctx context.Context, dbPool pool.Pool, workMan workerpool.M
 		State:           NewStateRepository(ctx, dbPool, workMan),
 		LLMUsage:        NewLLMUsageRepository(ctx, dbPool, workMan),
 		Checkin:         NewCheckinRepository(ctx, dbPool, workMan),
+		Retention:       NewRetentionRepository(dbPool),
 	}
 }

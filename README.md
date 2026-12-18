@@ -67,6 +67,7 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 | `TRUSTAGE_SERVICE_URI` | Address of Trustage, which keeps the time of check-ins (required) |
 | `TRUSTAGE_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
 | `QUEUE_CHECKIN_INGEST_URI` | Overdo's own queue of check-ins to hand to Trustage, which it publishes to and consumes; same rules as the inbound queue |
+| `JOB_CALLERS` | Service names whose tokens may call `/internal/checkins/fire` and `/internal/jobs/maintenance` (`service_trustage`); everyone else gets 403 |
 | `CONVERSATION_PARTITIONS` | `<tenant>/<partition>` pairs messages are accepted from; others are dropped |
 | `CONVERSATION_INBOUND_LIMIT`, `CONVERSATION_INBOUND_WINDOW` | Messages per person per window (`20` per `10m`) |
 | `LLM_DAILY_CALLS_PER_USER` | Model calls per person per day, shared with the API (`30` when conversations are on) |

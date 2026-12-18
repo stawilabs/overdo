@@ -44,6 +44,28 @@ func TestMessengerBuildsNotification(t *testing.T) {
 	require.True(t, n.GetOutBound())
 }
 
+func TestMessengerSendsTemplate(t *testing.T) {
+	fake, client := newFakeNotifier(t)
+	m := conversation.NewMessenger(client, testRoutes, "chat")
+
+	vars := map[string]string{"goal": "Run", "step": ""}
+	require.NoError(t, m.SendTemplate(t.Context(), "user-1", "sms", msgOne, "overdo_stalled", vars))
+
+	sent := fake.Sent()
+	require.Len(t, sent, 1)
+	n := sent[0]
+	require.Equal(t, msgOne, n.GetId())
+	require.Equal(t, "user-1", n.GetRecipient().GetProfileId())
+	require.Equal(t, "overdo-sms", n.GetRouteId())
+	require.Equal(t, "overdo_stalled", n.GetTemplate())
+	require.Equal(t, map[string]any{"goal": "Run", "step": ""}, n.GetPayload().AsMap())
+	require.Empty(t, n.GetData(), "data would be sent instead of the template")
+	require.True(t, n.GetAutoRelease())
+	require.True(t, n.GetOutBound())
+	require.ErrorIs(t, m.SendTemplate(t.Context(), "user-1", "sms", "m-1", "overdo_stalled", vars),
+		conversation.ErrInvalidMessageID)
+}
+
 func TestUnknownChannelUsesDefault(t *testing.T) {
 	fake, client := newFakeNotifier(t)
 	m := conversation.NewMessenger(client, testRoutes, "chat")

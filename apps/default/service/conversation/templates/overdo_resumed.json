@@ -1,0 +1,7 @@
+{
+  "name": "overdo_resumed",
+  "language": "en",
+  "data": {
+    "text": "“{{.goal}}” is active again, as we agreed.{{if .step}} Where we left off: {{.step}}.{{end}}\nSay “next” and we'll start with something small."
+  }
+}

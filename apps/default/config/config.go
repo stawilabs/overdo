@@ -82,6 +82,8 @@ type Config struct {
 	// QueueCheckinIngestURI is the queue that hands planned check-ins to Trustage.
 	// Overdo both publishes to it and consumes it.
 	QueueCheckinIngestURI string `env:"QUEUE_CHECKIN_INGEST_URI" envDefault:"mem://overdo.checkins.ingest"`
+	// JobCallers lists the service names that may call the job routes.
+	JobCallers []string `env:"JOB_CALLERS" envDefault:"service_trustage" envSeparator:","`
 
 	// CalendarHTTPTimeout bounds every call to Google/Microsoft.
 	CalendarHTTPTimeout time.Duration `env:"CALENDAR_HTTP_TIMEOUT" envDefault:"15s"`

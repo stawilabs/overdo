@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -570,14 +571,29 @@ type exchange struct {
 	Overdo    string `json:"overdo"`
 }
 
-// addExchange appends e to the stored exchanges, replacing what an earlier
-// delivery of the same message recorded, and keeps the last contextTurns.
-func addExchange(stored []byte, e exchange) ([]byte, error) {
+// decodeExchanges reads the exchanges kept in the conversation state.
+func decodeExchanges(stored []byte) ([]exchange, error) {
 	var all []exchange
 	if len(stored) > 0 {
 		if err := json.Unmarshal(stored, &all); err != nil {
 			return nil, fmt.Errorf("decode recent turns: %w", err)
 		}
+	}
+	return all, nil
+}
+
+// hasExchange reports whether messageID is among the stored exchanges.
+func hasExchange(stored []byte, messageID string) (bool, error) {
+	all, err := decodeExchanges(stored)
+	return slices.ContainsFunc(all, func(e exchange) bool { return e.MessageID == messageID }), err
+}
+
+// addExchange appends e to the stored exchanges, replacing what an earlier
+// delivery of the same message recorded, and keeps the last contextTurns.
+func addExchange(stored []byte, e exchange) ([]byte, error) {
+	all, err := decodeExchanges(stored)
+	if err != nil {
+		return nil, err
 	}
 	kept := make([]exchange, 0, len(all)+1)
 	for _, old := range all {
@@ -594,13 +610,16 @@ func addExchange(stored []byte, e exchange) ([]byte, error) {
 }
 
 func recentTurns(state *models.ConversationState) []TurnSummary {
-	var all []exchange
-	if len(state.Turns) == 0 || json.Unmarshal(state.Turns, &all) != nil {
+	all, err := decodeExchanges(state.Turns)
+	if err != nil {
 		return nil // the context only helps the reading; go on without it
 	}
 	var out []TurnSummary
 	for _, e := range all {
-		out = append(out, TurnSummary{Role: "user", Text: e.User}, TurnSummary{Role: "overdo", Text: e.Overdo})
+		if e.User != "" { // empty when Overdo wrote first
+			out = append(out, TurnSummary{Role: "user", Text: e.User})
+		}
+		out = append(out, TurnSummary{Role: "overdo", Text: e.Overdo})
 	}
 	return out
 }

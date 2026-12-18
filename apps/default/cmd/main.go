@@ -107,15 +107,10 @@ func main() {
 		frame.WithHTTPHandler(mux),
 	}
 	if cfg.ConversationsEnabled {
-		starter, inbound := buildConversations(ctx, &cfg, repos, conversation.InboundDeps{
+		runtimeOpts = append(runtimeOpts, serveConversations(ctx, &cfg, repos, mux, conversation.InboundDeps{
 			Goals: goalSvc, Coach: coachSvc, Reviews: reviewSvc, Preferences: prefsSvc, Interpreter: coach,
 			Planner: planner,
-		})
-		handlers.NewConversationHandler(starter).RegisterRoutes(mux)
-		runtimeOpts = append(runtimeOpts,
-			conversation.SubscriberOptions(cfg.QueueConversationInboundURI, inbound)...)
-		runtimeOpts = append(runtimeOpts,
-			conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, &cfg, repos))...)
+		})...)
 	}
 	svc.Init(ctx, runtimeOpts...)
 
@@ -210,15 +205,40 @@ func buildCalendarService(
 	)
 }
 
-// buildConversations wires conversations to the notification service: what
-// opens one, and the worker that answers inbound messages. deps brings the
-// services the worker acts through; the rest is filled in here.
+// serveConversations registers the routes of conversations and check-ins on mux
+// and returns the options that connect their queues.
+func serveConversations(
+	ctx context.Context,
+	cfg *appconfig.Config,
+	repos *repository.Repositories,
+	mux *http.ServeMux,
+	deps conversation.InboundDeps,
+) []frame.Option {
+	deps = buildConversations(ctx, cfg, repos, deps)
+	handlers.NewConversationHandler(conversation.NewStarter(
+		repos.Conversation, repos.State, deps.Preferences, deps.Messenger, deps.Routes, cfg.DefaultChannel,
+	)).RegisterRoutes(mux)
+	handlers.NewJobsHandler(
+		conversation.NewFirer(conversation.FirerDeps{
+			Planner: deps.Planner, Goals: deps.Goals, Conversations: repos.Conversation, States: repos.State,
+			Usage: repos.LLMUsage, Messenger: deps.Messenger,
+		}),
+		conversation.NewMaintainer(conversation.MaintainerDeps{Planner: deps.Planner, Retention: repos.Retention}),
+		cfg.JobCallers,
+	).RegisterRoutes(mux)
+	return append(
+		conversation.SubscriberOptions(cfg.QueueConversationInboundURI, conversation.NewInboundHandler(deps)),
+		conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, cfg, repos))...)
+}
+
+// buildConversations completes deps, which brings the services that messages act
+// through, with what conversations keep and with the notification service.
 func buildConversations(
 	ctx context.Context,
 	cfg *appconfig.Config,
 	repos *repository.Repositories,
 	deps conversation.InboundDeps,
-) (*conversation.Starter, queue.SubscribeWorker) {
+) conversation.InboundDeps {
 	routes, err := cfg.ChannelRouteMap()
 	if err != nil {
 		util.Log(ctx).WithError(err).Fatal("invalid channel routes")
@@ -228,20 +248,16 @@ func buildConversations(
 	if err != nil {
 		util.Log(ctx).WithError(err).Fatal("failed to create notification client")
 	}
-	messenger := conversation.NewMessenger(notifier, routes, cfg.DefaultChannel)
-	starter := conversation.NewStarter(
-		repos.Conversation, repos.State, deps.Preferences, messenger, routes, cfg.DefaultChannel)
-
 	deps.Conversations = repos.Conversation
 	deps.Turns = repos.Turn
 	deps.States = repos.State
 	deps.Usage = repos.LLMUsage
-	deps.Messenger = messenger
+	deps.Messenger = conversation.NewMessenger(notifier, routes, cfg.DefaultChannel)
 	deps.Routes = routes
 	deps.DefaultChannel = cfg.DefaultChannel
 	deps.Partitions = cfg.ConversationPartitions
 	deps.InboundLimit = cfg.ConversationInboundLimit
 	deps.InboundWindow = cfg.ConversationInboundWindow
 	deps.DailyLLMCalls = cfg.DailyLLMCalls()
-	return starter, conversation.NewInboundHandler(deps)
+	return deps
 }
