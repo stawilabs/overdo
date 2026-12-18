@@ -289,7 +289,8 @@ Table `checkins(id, user_id, goal_id, kind, slot_key, due_at, version, status, i
 |---|---|---|
 | `task.accepted` with `scheduled_at` | `block_start` (slot = task id) | `scheduled_at` |
 | `block_start` delivered | `block_followup` | block end + 30 min |
-| `session.completed` for the task | cancels `block_followup` | — |
+| `session.completed` for the block | cancels `block_followup` | — |
+| step replaced, rejected, skipped or completed | cancels its `block_start`, and its `block_followup` unless the newer step is only proposed or has no time | — |
 | `goal.created`, `review.completed` | `review_due` | next review per cadence |
 | goal created or resumed (and no live stalled timer) | `stalled_checkin` (slot `stalled`) | now + 3 days |
 | pause until X | `resume_goal` | X |
@@ -329,7 +330,8 @@ of `fnv32(user_id) % 3600` seconds, so a timezone's mornings arrive over an hour
   - it's outside the message window (`block_start` and `resume_goal` are exempt; they fire at the agreed time);
   - there's no timezone yet;
   - the conversation is stopped or paused;
-  - 3 check-ins were already sent today.
+  - 3 check-ins were already sent today, counted per send on the person's local day and claimed before sending.
+    `block_start` and `resume_goal` don't count and don't wait: the person agreed to those times.
 - **Otherwise:** `messenger.Send` with a stored message id, set `status = sent`, and return `{"result":"sent"}`.
   `resume_goal` also resumes the goal. Check-ins are sent as notification **templates** (`overdo_block_start`,
   `overdo_block_followup`, `overdo_review_due`, `overdo_stalled`, `overdo_resumed`) with payload variables,
@@ -338,11 +340,13 @@ of `fnv32(user_id) % 3600` seconds, so a timezone's mornings arrive over an hour
   stay free text.
 
 **Safety net without polling a schedule.** The hourly maintenance workflow is the only periodic job. Trustage
-workflows cannot loop, so each run does one bounded batch (5,000 rows per table); at the expected volume that keeps
-up, and the metric `overdo_retention_backlog` alerts if it doesn't. Each run:
+workflows cannot loop, so each run works through batches of 5,000 rows within a time budget and reports what remains;
+the metric `overdo_retention_backlog` alerts if it doesn't keep up. Each run:
 - deletes `turns` and finished `checkins` older than 30 days;
 - re-publishes check-ins whose `ingest_status` has been `pending` for more than 10 minutes;
-- re-plans goals with events in the last 2 hours that have no live check-in of a kind they should have. This catches
+- re-schedules check-ins still `scheduled` more than an hour after they were due (Trustage gave up or never started
+  the timer);
+- re-plans goals with events in the last 2 hours whose live check-ins aren't the ones they should have. This catches
   a planner failure after a committed append (the observer cannot fail the append). It reads by `events.created_at`
   (indexed), so its cost grows with recent activity, not with users.
 
