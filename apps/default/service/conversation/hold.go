@@ -9,12 +9,19 @@ import (
 	"time"
 
 	"github.com/pitabwire/util"
+
+	appconfig "stawi.org/overdo/apps/default/config"
+	"stawi.org/overdo/apps/default/service/models"
 )
 
 const (
-	// turnLease is how long an attempt may go on without renewing what it
+	// turnLease is how long a delivery may go on without renewing what it
 	// holds; after that another may take over. The queue's ack_wait is longer.
-	turnLease = 3 * time.Minute
+	turnLease = appconfig.ConversationTurnLease
+
+	// maxWaiting is how many messages of one person may wait at a time. The next
+	// goes back to the queue, as each that waits keeps a worker busy.
+	maxWaiting = 3
 
 	defaultRetryFor = 30 * time.Second
 	firstRetryPause = 200 * time.Millisecond
@@ -24,11 +31,13 @@ const (
 var (
 	errTurnLeased    = errors.New("another delivery is working on this turn")
 	errPersonClaimed = errors.New("another message of this person is being worked on")
+	errTooManyWait   = errors.New("enough messages of this person are waiting already")
 )
 
-// hold is what one attempt holds exclusively: the turns it works on and, once
+// hold is what one delivery holds exclusively: the turns it works on and, once
 // claimed, the person. Every write that could undo someone else's is made
-// conditional on it.
+// conditional on it. Its own turn it holds between attempts too, which is how
+// newer messages see that one is waiting.
 type hold struct {
 	userID       string
 	messageID    string
@@ -66,6 +75,9 @@ func (h *inboundHandler) renew(ctx context.Context, hd *hold) error {
 		}
 		hd.leases[id] = until
 	}
+	if hd.claimedUntil.IsZero() {
+		return nil
+	}
 	if err := h.States.RenewClaim(ctx, hd.userID, hd.messageID, hd.claimedUntil, until); err != nil {
 		return err
 	}
@@ -73,13 +85,18 @@ func (h *inboundHandler) renew(ctx context.Context, hd *hold) error {
 	return nil
 }
 
-// release gives up hd so that another attempt can start at once. When it
-// fails, or the process dies, the leases run out instead.
-func (h *inboundHandler) release(ctx context.Context, hd *hold) {
+// release gives up the person and the turns in hd, its own only when own is
+// set, so that others can go on at once. When it fails, or the process dies,
+// the leases run out instead.
+func (h *inboundHandler) release(ctx context.Context, hd *hold, own bool) {
 	for id, until := range hd.leases {
+		if id == hd.messageID && !own {
+			continue
+		}
 		if err := h.Turns.ReleaseLease(ctx, id, until); err != nil {
 			util.Log(ctx).WithError(err).Warn("could not release a turn", "message_id", id)
 		}
+		delete(hd.leases, id)
 	}
 	if hd.claimedUntil.IsZero() {
 		return
@@ -87,6 +104,23 @@ func (h *inboundHandler) release(ctx context.Context, hd *hold) {
 	if err := h.States.ReleaseClaim(ctx, hd.userID, hd.messageID, hd.claimedUntil); err != nil {
 		util.Log(ctx).WithError(err).Warn("could not release a conversation", "message_id", hd.messageID)
 	}
+	hd.claimedUntil = time.Time{}
+}
+
+// awaitTurn fails while an older message of the person is being worked on or
+// waiting, so that they are taken in the order they came. One that nobody is
+// working on has no lease and is not waited for.
+func (h *inboundHandler) awaitTurn(ctx context.Context, turn *models.Turn) error {
+	older, err := h.Turns.ActiveBefore(ctx, turn, h.clock(), catchUpWindow)
+	switch {
+	case err != nil:
+		return err
+	case older > maxWaiting: // besides these, one is being worked on
+		return errTooManyWait
+	case older > 0:
+		return errPersonClaimed
+	}
+	return nil
 }
 
 // retry runs attempt until it succeeds, for up to RetryFor after it first
@@ -97,7 +131,7 @@ func (h *inboundHandler) retry(ctx context.Context, messageID string, attempt fu
 	var giveUpAt time.Time
 	for pause := firstRetryPause; ; pause = min(pause+pause, maxRetryPause) {
 		err := attempt()
-		if err == nil || ctx.Err() != nil {
+		if err == nil || ctx.Err() != nil || errors.Is(err, errTooManyWait) {
 			return err
 		}
 		if giveUpAt.IsZero() {

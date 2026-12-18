@@ -142,6 +142,8 @@ func (c *scriptedCoach) answers(byText map[string]business.Intent) {
 type failOnce struct {
 	mu  sync.Mutex
 	ops map[string]int
+	// busy, when set, makes the person look claimed to the messages it names.
+	busy func(messageID string) bool
 }
 
 var errDatabase = errors.New("database connection lost")
@@ -150,6 +152,13 @@ func (f *failOnce) next(op string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.ops = map[string]int{op: 1}
+}
+
+// nth fails the nth call of op from now.
+func (f *failOnce) nth(op string, n int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = map[string]int{op: n}
 }
 
 func (f *failOnce) check(op string) error {
@@ -182,6 +191,13 @@ type flakyTurns struct {
 	fail *failOnce
 }
 
+func (r flakyTurns) Get(ctx context.Context, id string) (*models.Turn, error) {
+	if err := r.fail.check("get turn"); err != nil {
+		return nil, err
+	}
+	return r.TurnRepository.Get(ctx, id)
+}
+
 func (r flakyTurns) SavePlan(ctx context.Context, id string, until time.Time, plan []byte) error {
 	if err := r.fail.check("save plan"); err != nil {
 		return err
@@ -208,6 +224,13 @@ func (r flakyTurns) MarkStatus(ctx context.Context, id, status string) error {
 type flakyStates struct {
 	repository.StateRepository
 	fail *failOnce
+}
+
+func (r flakyStates) Claim(ctx context.Context, userID, id string, now, until time.Time) (bool, error) {
+	if r.fail.busy != nil && r.fail.busy(id) {
+		return false, nil
+	}
+	return r.StateRepository.Claim(ctx, userID, id, now, until)
 }
 
 func (r flakyStates) SaveClaimed(ctx context.Context, s *models.ConversationState) error {

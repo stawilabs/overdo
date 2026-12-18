@@ -30,6 +30,8 @@ CREATE TABLE IF NOT EXISTS conversation_turns (
     tenant_id        VARCHAR(50)  NOT NULL,
     partition_id     VARCHAR(50)  NOT NULL DEFAULT '',
     access_id        VARCHAR(50)  NOT NULL DEFAULT '',
+    -- seq is the order the turns arrived in.
+    seq              BIGSERIAL    NOT NULL,
     message_id       VARCHAR(100) NOT NULL,
     user_id          VARCHAR(50)  NOT NULL,
     channel          VARCHAR(50)  NOT NULL DEFAULT '',

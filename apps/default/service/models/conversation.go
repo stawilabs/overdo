@@ -50,6 +50,9 @@ func (Conversation) TableName() string { return "conversations" }
 type Turn struct {
 	data.BaseModel `gorm:"embedded"`
 
+	// Seq is the order in which the database saw the turns. Ids do not give it:
+	// those of two replicas in the same second sort either way.
+	Seq         int64     `gorm:"column:seq;default:(-)"`
 	MessageID   string    `gorm:"column:message_id;not null;uniqueIndex"`
 	UserID      string    `gorm:"column:user_id;not null;index:conversation_turns_user_created_idx,priority:1"`
 	Channel     string    `gorm:"column:channel;not null;default:''"`

@@ -862,6 +862,32 @@ func (s *Suite) TestMarkStatusIsConditional() {
 	})
 }
 
+// Ids made by two replicas in the same second sort either way; the database
+// saw the turns in one order only.
+func (s *Suite) TestTurnsAreOrderedByArrival() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		turns := e.repos.Turn
+		first := &models.Turn{MessageID: "m1", UserID: "alice", LeasedUntil: leased}
+		second := &models.Turn{MessageID: "m2", UserID: "alice", LeasedUntil: leased}
+		first.ID = util.IDString()
+		second.ID = first.ID[:len(first.ID)-4] + "0000" // the same second
+		first.ID = first.ID[:len(first.ID)-4] + "vvvg"
+		for _, turn := range []*models.Turn{first, second} {
+			_, created, err := turns.Insert(ctx, turn)
+			require.NoError(t, err)
+			require.True(t, created)
+		}
+		require.Less(t, second.ID, first.ID)
+		require.NoError(t, turns.MarkApplied(ctx, "m1", leased, "pause", "r", "t"))
+		newer, err := turns.NewerApplied(ctx, second)
+		require.NoError(t, err)
+		require.False(t, newer, "m1 came first")
+		n, err := turns.CountUpTo(ctx, second, time.Hour)
+		require.NoError(t, err)
+		require.EqualValues(t, 2, n)
+	})
+}
+
 func (s *Suite) TestUpsertKeepsChannelWhenEmpty() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		require.NoError(t, e.repos.Conversation.Upsert(ctx,

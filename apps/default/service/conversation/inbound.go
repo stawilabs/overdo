@@ -142,16 +142,13 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 
 	ctx = actAs(ctx, userID, tenantID, partitionID)
 	m := &inbound{id: messageID, userID: userID, channel: n.GetType(), text: cleanText(n.GetData())}
-	return h.retry(ctx, messageID, func() error { return h.handleTurn(ctx, m) })
+	hd := &hold{userID: userID, messageID: messageID, leases: map[string]time.Time{}}
+	defer h.release(ctx, hd, true)
+	return h.retry(ctx, messageID, func() error { return h.handleTurn(ctx, hd, m) })
 }
 
 // inbound is one delivery of a message.
-type inbound struct {
-	id, userID, channel, text string
-	// redelivered marks that an earlier delivery already had this message. It is
-	// settled by the first attempt, which sets seen.
-	redelivered, seen bool
-}
+type inbound struct{ id, userID, channel, text string }
 
 // actAs makes ctx carry the person as the caller, in the given tenancy and
 // with no roles, in each of the places Frame's queue consumer sets.
@@ -163,14 +160,14 @@ func actAs(ctx context.Context, userID, tenantID, partitionID string) context.Co
 }
 
 // handleTurn is one attempt at m. A later one picks up where it got to.
-func (h *inboundHandler) handleTurn(ctx context.Context, m *inbound) error {
-	turn, hd, err := h.takeTurn(ctx, m)
+func (h *inboundHandler) handleTurn(ctx context.Context, hd *hold, m *inbound) error {
+	turn, err := h.takeTurn(ctx, hd, m)
 	if err != nil {
 		return err
 	}
 	if turn.Status == models.TurnReceived {
-		err = h.process(ctx, hd, turn, m)
-		h.release(ctx, hd)
+		err = h.process(ctx, hd, turn, m.text)
+		h.release(ctx, hd, false)
 		if err != nil {
 			return err
 		}
@@ -182,44 +179,46 @@ func (h *inboundHandler) handleTurn(ctx context.Context, m *inbound) error {
 }
 
 // takeTurn finds or creates m's turn and, when it still has to be applied,
-// leases it to this attempt.
-func (h *inboundHandler) takeTurn(ctx context.Context, m *inbound) (*models.Turn, *hold, error) {
+// makes sure this delivery holds its lease.
+func (h *inboundHandler) takeTurn(ctx context.Context, hd *hold, m *inbound) (*models.Turn, error) {
 	now := h.clock()
 	until := now.Add(turnLease)
-	created := false
 	turn, err := h.Turns.Get(ctx, m.id)
 	if repository.IsNotFound(err) {
+		var created bool
 		turn, created, err = h.Turns.Insert(ctx, &models.Turn{
 			MessageID: m.id, UserID: m.userID, Channel: knownChannel(h.Routes, m.channel), LeasedUntil: until,
 		})
+		if created {
+			hd.leases[m.id] = until
+			return turn, nil
+		}
 	}
+	if err != nil || turn.Status != models.TurnReceived {
+		return turn, err
+	}
+	if _, ok := hd.leases[m.id]; ok {
+		err = h.renew(ctx, hd)
+		if errors.Is(err, repository.ErrLeaseLost) {
+			delete(hd.leases, m.id)
+		}
+		return turn, err
+	}
+	taken, err := h.Turns.TakeLease(ctx, m.id, now, turnLease)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if !m.seen {
-		m.seen, m.redelivered = true, !created
+	if !taken {
+		return nil, errTurnLeased
 	}
-	if !created && turn.Status == models.TurnReceived {
-		taken, takeErr := h.Turns.TakeLease(ctx, m.id, now, turnLease)
-		if takeErr != nil {
-			return nil, nil, takeErr
-		}
-		if !taken {
-			return nil, nil, errTurnLeased
-		}
-		// Read again under the lease: the previous holder may have stored a plan.
-		if turn, err = h.Turns.Get(ctx, m.id); err != nil {
-			return nil, nil, err
-		}
-	}
-	return turn, &hold{
-		userID: m.userID, messageID: m.id, leases: map[string]time.Time{m.id: until},
-	}, nil
+	hd.leases[m.id] = until
+	// Read again under the lease: the previous holder may have stored a plan.
+	return h.Turns.Get(ctx, m.id)
 }
 
 // process applies turn, after anything the person wrote before it that was
 // understood but never finished.
-func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Turn, m *inbound) error {
+func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Turn, text string) error {
 	if len(turn.Plan) == 0 {
 		sent, err := h.Turns.CountUpTo(ctx, turn, h.InboundWindow)
 		if err != nil {
@@ -228,6 +227,9 @@ func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Tur
 		if sent > int64(h.InboundLimit) {
 			return h.slowDown(ctx, hd, turn)
 		}
+	}
+	if err := h.awaitTurn(ctx, turn); err != nil {
+		return err
 	}
 	if err := h.claimPerson(ctx, hd); err != nil {
 		return err
@@ -241,7 +243,7 @@ func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Tur
 			return err
 		}
 	}
-	return h.apply(ctx, hd, turn, m.text, m.redelivered)
+	return h.apply(ctx, hd, turn, text)
 }
 
 // finish completes an earlier turn whose own delivery was cut short.
@@ -255,7 +257,7 @@ func (h *inboundHandler) finish(ctx context.Context, hd *hold, turn *models.Turn
 		return errTurnLeased
 	}
 	hd.leases[turn.MessageID] = now.Add(turnLease)
-	if err = h.apply(ctx, hd, turn, "", true); err != nil {
+	if err = h.apply(ctx, hd, turn, ""); err != nil {
 		return err
 	}
 	// Its own redelivery sends the reply if this does not.
@@ -268,22 +270,14 @@ func (h *inboundHandler) finish(ctx context.Context, hd *hold, turn *models.Turn
 // apply works out what the message asks for, does it, and stores the reply on
 // the turn, which it leaves applied. It runs with the turn leased and the
 // person claimed.
-func (h *inboundHandler) apply(
-	ctx context.Context,
-	hd *hold,
-	turn *models.Turn,
-	text string,
-	redelivered bool,
-) error {
-	if redelivered {
-		// Doing an old message now could undo what a newer one did.
-		late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota)
-		if err != nil {
-			return err
-		}
-		if late {
-			return h.markApplied(ctx, hd, turn, models.TurnDeferred, deferredText)
-		}
+func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn, text string) error {
+	// Doing an old message now could undo what a newer one did.
+	late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota)
+	if err != nil {
+		return err
+	}
+	if late {
+		return h.markApplied(ctx, hd, turn, models.TurnDeferred, deferredText)
 	}
 
 	conv, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel)
@@ -345,7 +339,8 @@ func (h *inboundHandler) markApplied(
 	return nil
 }
 
-// reply sends an applied turn's stored reply and closes the turn.
+// reply sends an applied turn's stored reply and closes the turn. A reply that
+// can never be delivered closes it too.
 func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
 	channel := turn.Channel
 	if channel == "" {
@@ -358,19 +353,20 @@ func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
 			channel = conv.Channel
 		}
 	}
-	if err := h.Messenger.Send(ctx, turn.UserID, channel, turn.ReplyMessageID, turn.ReplyText); err != nil {
-		return fmt.Errorf("send reply: %w", err)
-	}
+	err := h.Messenger.Send(ctx, turn.UserID, channel, turn.ReplyMessageID, turn.ReplyText)
 	status := models.TurnReplied
-	if turn.Intent == models.TurnDeferred {
+	switch {
+	case err != nil:
+		return fmt.Errorf("send reply: %w", err)
+	case turn.Intent == models.TurnDeferred:
 		status = models.TurnDeferred
 	}
-	err := h.Turns.MarkStatus(ctx, turn.MessageID, status)
+	err = h.Turns.MarkStatus(ctx, turn.MessageID, status)
 	if err != nil && !errors.Is(err, repository.ErrConflict) {
 		return err
 	}
 	// A conflict means another delivery already closed the turn.
-	util.Log(ctx).Info("conversation turn answered",
+	util.Log(ctx).Info("conversation turn closed",
 		"message_id", turn.MessageID, "intent", turn.Intent, "status", status)
 	return nil
 }

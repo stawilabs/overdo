@@ -2,6 +2,7 @@ package conversation_test
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -238,12 +239,17 @@ func checkPausedOnce(t *testing.T, e *inboundEnv) {
 // crashedPause leaves a "pause" that was understood but not finished.
 func (e *inboundEnv) crashedPause() {
 	e.t.Helper()
+	e.crashedPauseOf("m1")
+}
+
+func (e *inboundEnv) crashedPauseOf(id string) {
+	e.t.Helper()
 	e.llm.answers(map[string]business.Intent{
 		"pause running":  {Kind: "pause", GoalRef: "Run"},
 		"resume running": {Kind: "resume", GoalRef: "Run"},
 	})
 	e.fail.next("append goal.paused")
-	require.ErrorIs(e.t, e.deliver("m1", "alice", "pause running"), errDatabase)
+	require.ErrorIs(e.t, e.deliver(id, "alice", "pause running"), errDatabase)
 }
 
 func (s *InboundSuite) TestCrashedPauseThenResumeEndsActive() {
@@ -382,5 +388,133 @@ func (s *InboundSuite) TestReviewIsSavedWithoutTheCoach() {
 		require.NotContains(t, reply, "try again")
 		require.Equal(t, models.TurnReplied, e.turn("auto-1").Status)
 		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventReviewCompleted])
+	})
+}
+
+// arrived returns once message id has its turn.
+func (e *inboundEnv) arrived(id string) {
+	e.t.Helper()
+	require.Eventually(e.t, func() bool {
+		_, err := e.repos.Turn.Get(e.ctx, id)
+		return err == nil
+	}, 10*time.Second, 5*time.Millisecond)
+}
+
+// However their retries fall, waiting messages are taken in the order they came.
+func (s *InboundSuite) TestWaitingMessagesKeepTheirOrder() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.messenger.sent = nil
+		e.llm.answers(map[string]business.Intent{
+			"pause running":  {Kind: "pause", GoalRef: "Run"},
+			"resume running": {Kind: "resume", GoalRef: "Run"},
+		})
+		e.retrying(25 * time.Second)
+		// The older message finds the person busy a little longer, so the newer
+		// one is the first to try.
+		var unlucky atomic.Bool
+		unlucky.Store(true)
+		e.fail.busy = func(id string) bool { return id == "m2" && unlucky.Load() }
+		started, release := e.blockProposals()
+
+		first := e.background("m1", "next")
+		<-started
+		second := e.background("m2", "pause running")
+		e.arrived("m2")
+		third := e.background("m3", "resume running")
+		e.arrived("m3")
+		close(release)
+		require.NoError(t, <-first)
+		select {
+		case err := <-third:
+			t.Errorf("the newer message did not wait: %v", err)
+		case <-time.After(5 * time.Second):
+		}
+		unlucky.Store(false)
+		require.NoError(t, <-second)
+		if !t.Failed() {
+			require.NoError(t, <-third)
+		}
+
+		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
+		sent := e.messenger.Sent()
+		require.Len(t, sent, 3)
+		require.Contains(t, sent[1].text, "Paused “Run”")
+		require.Contains(t, sent[2].text, "“Run” is active again")
+	})
+}
+
+// A message whose delivery died is nobody's turn to wait for, and when it comes
+// back it does not undo what was done meanwhile.
+func (s *InboundSuite) TestDeadMessageDoesNotHoldUpANewerOne() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.messenger.sent = nil
+		_, _, err := e.repos.Turn.Insert(e.rest(), &models.Turn{
+			MessageID: "m1", UserID: "alice", Channel: "chat", LeasedUntil: e.now.Add(3 * time.Minute),
+		})
+		require.NoError(t, err)
+		require.Error(t, e.deliver("m2", "alice", "pause"), "it may still be worked on")
+		e.now = e.now.Add(4 * time.Minute)
+		require.NoError(t, e.deliver("m2", "alice", "pause"))
+		require.NoError(t, e.deliver("m1", "alice", "resume"))
+		require.Equal(t, models.TurnDeferred, e.turn("m1").Status)
+
+		_, _, err = e.repos.Turn.Insert(e.rest(), &models.Turn{
+			MessageID: "old", UserID: "alice", Channel: "chat", LeasedUntil: e.now.Add(3 * time.Minute),
+		})
+		require.NoError(t, err)
+		require.NoError(t, e.db.DB(e.ctx, false).Exec(
+			"UPDATE conversation_turns SET created_at = created_at - INTERVAL '11 minutes' WHERE message_id = 'old'").
+			Error)
+		require.NoError(t, e.deliver("m3", "alice", "status"), "nor is one from over 10 minutes ago")
+	})
+}
+
+// One person's burst must not take every worker.
+func (s *InboundSuite) TestOnlyAFewMessagesOfAPersonWait() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.messenger.sent = nil
+		minutes := map[string]int{"ran 1": 1, "ran 2": 2, "ran 3": 3, "ran 4": 4}
+		e.llm.interpret = func(_ context.Context, in *business.InterpretInput) (*business.Intent, error) {
+			return &business.Intent{Kind: "log_session", Minutes: minutes[in.Text], Text: in.Text}, nil
+		}
+		e.retrying(20 * time.Second)
+		started, release := e.blockProposals()
+		pending := []<-chan error{e.background("m0", "next")}
+		<-started
+		for _, n := range []string{"1", "2", "3"} {
+			pending = append(pending, e.background("m"+n, "ran "+n))
+			e.arrived("m" + n)
+		}
+		at := time.Now()
+		require.Error(t, e.deliver("m4", "alice", "ran 4"))
+		require.Less(t, time.Since(at), 3*time.Second, "sent back at once")
+		close(release)
+		for _, done := range pending {
+			require.NoError(t, <-done)
+		}
+		require.NoError(t, e.deliver("m4", "alice", "ran 4"))
+		var read []string
+		for _, in := range e.llm.Inputs() {
+			read = append(read, in.Text)
+		}
+		require.Equal(t, []string{"ran 1", "ran 2", "ran 3", "ran 4"}, read)
+		require.Equal(t, 4, e.countEvents(goal.GetID())[models.EventSessionCompleted])
+	})
+}
+
+func (s *InboundSuite) TestFailedReadUnderTheLeaseReleasesIt() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.fail.next("save plan")
+		require.ErrorIs(t, e.deliver("m1", "alice", "help"), errDatabase)
+		e.fail.nth("get turn", 2)
+		require.ErrorIs(t, e.deliver("m1", "alice", "help"), errDatabase)
+		require.NoError(t, e.deliver("m1", "alice", "help"))
 	})
 }

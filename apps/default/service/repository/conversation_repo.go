@@ -196,12 +196,16 @@ type TurnRepository interface {
 	// runs until leasedUntil.
 	MarkApplied(ctx context.Context, messageID string, leasedUntil time.Time, intent, replyID, replyText string) error
 	// MarkStatus moves a turn to status. Replied and dropped turns never change and
-	// an applied one only becomes replied, or deferred when its intent is
-	// TurnDeferred; otherwise it returns ErrConflict.
+	// an applied one only becomes replied, refused, or deferred when its intent
+	// is TurnDeferred; otherwise it returns ErrConflict.
 	MarkStatus(ctx context.Context, messageID, status string) error
 	// CountUpTo counts the user's turns in the window that ends with t, t
 	// included. Later turns do not count, so a redelivery gets the same answer.
 	CountUpTo(ctx context.Context, t *models.Turn, window time.Duration) (int64, error)
+	// ActiveBefore counts the user's unapplied turns from the window before t
+	// whose lease still runs: those being worked on or waiting. Turns are
+	// ordered by arrival here and below.
+	ActiveBefore(ctx context.Context, t *models.Turn, now time.Time, window time.Duration) (int64, error)
 	// UnfinishedBefore returns the user's turns from the window before t that
 	// were understood but not applied, oldest first. Only turns of t's tenancy
 	// count, as the caller acts in that one.
@@ -328,7 +332,7 @@ func (r *turnRepository) MarkApplied(
 }
 
 func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status string) error {
-	// A replied or dropped turn is final; an applied one only ends as replied or deferred.
+	// A replied or dropped turn is final; an applied one ends by its reply.
 	db := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
 		Where("message_id = ? AND deleted_at IS NULL", messageID)
 	open := []string{models.TurnReceived, models.TurnDeferred}
@@ -353,12 +357,33 @@ func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status strin
 func (r *turnRepository) CountUpTo(ctx context.Context, t *models.Turn, window time.Duration) (int64, error) {
 	var n int64
 	err := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
-		Where("user_id = ? AND created_at >= ? AND id <= ? AND deleted_at IS NULL",
-			t.UserID, t.CreatedAt.Add(-window), t.GetID()).Count(&n).Error
+		Where("user_id = ? AND created_at >= ? AND seq <= ? AND deleted_at IS NULL",
+			t.UserID, t.CreatedAt.Add(-window), t.Seq).Count(&n).Error
 	if err != nil {
 		return 0, fmt.Errorf("count turns: %w", err)
 	}
 	return n, nil
+}
+
+func (r *turnRepository) ActiveBefore(
+	ctx context.Context,
+	t *models.Turn,
+	now time.Time,
+	window time.Duration,
+) (int64, error) {
+	var n int64
+	err := before(r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()), t, window).
+		Where("leased_until >= ?", now).Count(&n).Error
+	if err != nil {
+		return 0, fmt.Errorf("count active turns: %w", err)
+	}
+	return n, nil
+}
+
+// before selects the user's unapplied turns from the window before t.
+func before(db *gorm.DB, t *models.Turn, window time.Duration) *gorm.DB {
+	return db.Where("user_id = ? AND seq < ? AND created_at >= ? AND status = ? AND deleted_at IS NULL",
+		t.UserID, t.Seq, t.CreatedAt.Add(-window), models.TurnReceived)
 }
 
 func (r *turnRepository) UnfinishedBefore(
@@ -367,12 +392,10 @@ func (r *turnRepository) UnfinishedBefore(
 	window time.Duration,
 ) ([]*models.Turn, error) {
 	var turns []*models.Turn
-	err := r.Pool().DB(ctx, false).
-		Where("user_id = ? AND id < ? AND created_at >= ? AND deleted_at IS NULL",
-			t.UserID, t.GetID(), t.CreatedAt.Add(-window)).
-		Where("status = ? AND plan IS NOT NULL", models.TurnReceived).
+	err := before(r.Pool().DB(ctx, false), t, window).
+		Where("plan IS NOT NULL").
 		Where("tenant_id = ? AND partition_id = ?", t.TenantID, t.PartitionID).
-		Order("id").Find(&turns).Error
+		Order("seq").Find(&turns).Error
 	if err != nil {
 		return nil, fmt.Errorf("find unfinished turns: %w", err)
 	}
@@ -381,7 +404,7 @@ func (r *turnRepository) UnfinishedBefore(
 
 func (r *turnRepository) NewerApplied(ctx context.Context, t *models.Turn, idle ...string) (bool, error) {
 	db := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
-		Where("user_id = ? AND id > ? AND deleted_at IS NULL", t.UserID, t.GetID()).
+		Where("user_id = ? AND seq > ? AND deleted_at IS NULL", t.UserID, t.Seq).
 		Where("status IN ?", []string{models.TurnApplied, models.TurnReplied})
 	if len(idle) > 0 {
 		db = db.Where("intent NOT IN ?", idle)
