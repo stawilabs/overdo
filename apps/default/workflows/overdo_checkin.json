@@ -1,0 +1,114 @@
+{
+  "version": "1.2",
+  "name": "overdo_checkin",
+  "description": "Keeps the time of one scheduled version of an Overdo check-in: waits until due_at and tells Overdo once. Overdo decides then whether there is still something to say; a check-in that has to wait longer is another event, so an instance never loops.",
+  "input": {
+    "checkin_id": "the check-in",
+    "version": "which schedule of it this is; Overdo ignores all but the current one",
+    "due_at": "RFC 3339 timestamp"
+  },
+  "config": {
+    "terminal_states": ["stalled"],
+    "owner": "overdo"
+  },
+  "triggers": [
+    {
+      "event_type": "overdo.checkin.scheduled"
+    }
+  ],
+  "steps": [
+    {
+      "id": "waiting",
+      "type": "sequence",
+      "name": "WAITING: until the check-in is due",
+      "sequence": {
+        "steps": [
+          {
+            "id": "waiting_until_due",
+            "type": "delay",
+            "delay": {
+              "until": "timestamp(payload.due_at)"
+            },
+            "on_success": "firing"
+          }
+        ]
+      }
+    },
+    {
+      "id": "firing",
+      "type": "sequence",
+      "name": "FIRING: Overdo sends it, sets another timer, or finds it out of date",
+      "sequence": {
+        "steps": [
+          {
+            "id": "firing_call",
+            "type": "call",
+            "call": {
+              "action": "http.request",
+              "input": {
+                "url": "${SERVICE_ENDPOINT}/internal/checkins/fire",
+                "method": "POST",
+                "auth": {
+                  "mode": "service"
+                },
+                "body": {
+                  "checkin_id": "{{ payload.checkin_id }}",
+                  "version": "{{ payload.version }}"
+                }
+              }
+            },
+            "retry": {
+              "max_attempts": 5,
+              "initial_interval": "5s",
+              "backoff_coefficient": 2.0,
+              "max_interval": "5m"
+            },
+            "on_success": "end",
+            "on_failure": "stalled"
+          }
+        ]
+      }
+    },
+    {
+      "id": "stalled",
+      "type": "sequence",
+      "name": "STALLED (terminal): Overdo could not be told; its maintenance sets a new timer an hour after the check-in was due",
+      "sequence": {
+        "steps": [
+          {
+            "id": "stalled_record",
+            "type": "call",
+            "call": {
+              "action": "log.entry",
+              "input": {
+                "level": "error",
+                "message": "overdo check-in stalled: firing failed after retries",
+                "data": {
+                  "checkin_id": "{{ payload.checkin_id }}",
+                  "version": "{{ payload.version }}",
+                  "instance_id": "{{ metadata.instance_id }}"
+                }
+              }
+            },
+            "on_success": "end"
+          }
+        ]
+      }
+    },
+    {
+      "id": "end",
+      "type": "call",
+      "name": "END: instance terminal",
+      "call": {
+        "action": "log.entry",
+        "input": {
+          "level": "info",
+          "message": "overdo check-in timer done",
+          "data": {
+            "instance_id": "{{ metadata.instance_id }}"
+          }
+        }
+      }
+    }
+  ]
+}

@@ -300,7 +300,9 @@ func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, erro
 		// Finished or replaced elsewhere since.
 		return p.stillAbout(awaitingMinutes, "Great, it's a plan.\n"+tellMeText), nil
 	}
-	return p.stillAbout(awaitingMinutes, r.acceptedText(task, result)), nil
+	reminder := result.ScheduledAt != nil && !r.quiet() &&
+		h.Planner.reminds(ctx, r.userID, p.GoalID, result.TaskEventID)
+	return p.stillAbout(awaitingMinutes, r.acceptedText(task, result, reminder)), nil
 }
 
 // reject sets aside the step that was offered.

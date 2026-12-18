@@ -71,12 +71,16 @@ func (m *messenger) SendTemplate(
 	userID, channel, messageID, template string,
 	vars map[string]string,
 ) error {
-	payload := &structpb.Struct{Fields: make(map[string]*structpb.Value, len(vars))}
-	for name, value := range vars {
-		payload.Fields[name] = structpb.NewStringValue(value)
-	}
 	return m.deliver(ctx, userID, channel,
-		&notificationv1.Notification{Id: messageID, Template: template, Payload: payload})
+		&notificationv1.Notification{Id: messageID, Template: template, Payload: textStruct(vars)})
+}
+
+func textStruct(values map[string]string) *structpb.Struct {
+	out := &structpb.Struct{Fields: make(map[string]*structpb.Value, len(values))}
+	for name, value := range values {
+		out.Fields[name] = structpb.NewStringValue(value)
+	}
+	return out
 }
 
 // deliver addresses n and hands it over. n.Data must stay empty for a template,

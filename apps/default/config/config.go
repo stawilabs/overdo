@@ -79,6 +79,9 @@ type Config struct {
 	TrustageServiceURI string `env:"TRUSTAGE_SERVICE_URI"`
 	// TrustageHTTPTimeout is the client-level timeout of every Trustage call.
 	TrustageHTTPTimeout time.Duration `env:"TRUSTAGE_HTTP_TIMEOUT" envDefault:"10s"`
+	// TrustageCallbackEndpoint is where Trustage reaches this service; read it
+	// through CallbackEndpoint.
+	TrustageCallbackEndpoint string `env:"TRUSTAGE_CALLBACK_ENDPOINT"`
 	// QueueCheckinIngestURI is the queue that hands planned check-ins to Trustage.
 	// Overdo both publishes to it and consumes it.
 	QueueCheckinIngestURI string `env:"QUEUE_CHECKIN_INGEST_URI" envDefault:"mem://overdo.checkins.ingest"`
@@ -212,6 +215,38 @@ func (c *Config) ValidateRuntime() error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// ValidateSetup checks what the setup process needs beside the database: with
+// conversations on, it registers templates and workflows with other services.
+func (c *Config) ValidateSetup() error {
+	if !c.ConversationsEnabled {
+		return nil
+	}
+	var errs []error
+	for name, value := range map[string]string{
+		"NOTIFICATION_SERVICE_URI": c.NotificationServiceURI,
+		"TRUSTAGE_SERVICE_URI":     c.TrustageServiceURI,
+		"TRUSTAGE_CALLBACK_ENDPOINT, or an address as OAUTH2_RESOURCE_AUDIENCE,": c.CallbackEndpoint(),
+	} {
+		if strings.TrimSpace(value) == "" {
+			errs = append(errs, fmt.Errorf("%s is required to set up conversations", name))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// CallbackEndpoint is the address Trustage calls this service at: the configured
+// one, or else this service's own audience when that is an address, as it is on
+// the platform gateway. It is empty when neither is.
+func (c *Config) CallbackEndpoint() string {
+	for _, address := range []string{c.TrustageCallbackEndpoint, c.GetResourceAudience()} {
+		address = strings.TrimRight(strings.TrimSpace(address), "/")
+		if strings.HasPrefix(address, "https://") || strings.HasPrefix(address, "http://") {
+			return address
+		}
+	}
+	return ""
 }
 
 func (c *Config) validateConversations() []error {

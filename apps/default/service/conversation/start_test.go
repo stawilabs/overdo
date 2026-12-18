@@ -23,7 +23,7 @@ import (
 
 const (
 	welcomeText    = "Hi! I'm Overdo. What's one goal you want real progress on?"
-	askTimezoneTxt = " Where are you? I'll use it to suggest good times."
+	askTimezoneTxt = " Where are you? I'll keep reminders to your daytime."
 )
 
 // recordingMessenger records sends and can fail the first n of them.

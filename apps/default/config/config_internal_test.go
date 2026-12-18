@@ -253,3 +253,23 @@ func TestTrustageMayRunJobsByDefault(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"service_trustage"}, cfg.JobCallers)
 }
+
+func TestValidateSetup(t *testing.T) {
+	cfg := conversationsConfig()
+	require.ErrorContains(t, cfg.ValidateSetup(), "TRUSTAGE_CALLBACK_ENDPOINT")
+	cfg.Oauth2ResourceAudience = "overdo" // not an address
+	require.ErrorContains(t, cfg.ValidateSetup(), "TRUSTAGE_CALLBACK_ENDPOINT")
+	cfg.Oauth2ResourceAudience = "https://api.example.org/overdo/"
+	require.NoError(t, cfg.ValidateSetup())
+	require.Equal(t, "https://api.example.org/overdo", cfg.CallbackEndpoint())
+	cfg.TrustageCallbackEndpoint = "http://overdo.stawi.svc:80/"
+	require.Equal(t, "http://overdo.stawi.svc:80", cfg.CallbackEndpoint())
+
+	cfg.LLMAPIKey = ""
+	require.NoError(t, cfg.ValidateSetup(), "setup needs no model")
+	cfg.TrustageServiceURI, cfg.NotificationServiceURI = "", ""
+	require.ErrorContains(t, cfg.ValidateSetup(), "TRUSTAGE_SERVICE_URI")
+	require.ErrorContains(t, cfg.ValidateSetup(), "NOTIFICATION_SERVICE_URI")
+	cfg.ConversationsEnabled = false
+	require.NoError(t, cfg.ValidateSetup(), "only migrations")
+}

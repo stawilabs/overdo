@@ -8,7 +8,7 @@ Go 1.26, [Frame](https://github.com/pitabwire/frame) v3, Postgres, any OpenAI-co
 ```sh
 docker compose up -d postgres
 cp .env.example .env            # set LLM_*; leave calendar settings empty to run without calendar sync
-go run ./apps/default/cmd setup # migrations
+go run ./apps/default/cmd setup # migrations, and with conversations on: templates and workflows
 go run ./apps/default/cmd
 ```
 
@@ -66,6 +66,7 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 | `QUEUE_CONVERSATION_INBOUND_URI` | Queue that the `overdo-in` route publishes to; see below; `mem://` is refused in staging and production |
 | `TRUSTAGE_SERVICE_URI` | Address of Trustage, which keeps the time of check-ins (required) |
 | `TRUSTAGE_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
+| `TRUSTAGE_CALLBACK_ENDPOINT` | For `setup`: the address Trustage calls Overdo at. Defaults to `OAUTH2_RESOURCE_AUDIENCE` when that is an address |
 | `QUEUE_CHECKIN_INGEST_URI` | Overdo's own queue of check-ins to hand to Trustage, which it publishes to and consumes; same rules as the inbound queue |
 | `JOB_CALLERS` | Service names whose tokens may call `/internal/checkins/fire` and `/internal/jobs/maintenance` (`service_trustage`); everyone else gets 403 |
 | `CONVERSATION_PARTITIONS` | `<tenant>/<partition>` pairs messages are accepted from; others are dropped |
@@ -100,8 +101,19 @@ quiet, the end of a pause. Each one is a row, and its time is kept by Trustage, 
 nats://nats:4222?jetstream=true&subject=overdo.checkins.ingest&stream_name=OVERDO_CHECKINS&stream_subjects=overdo.checkins.ingest&stream_retention=workqueue&consumer_durable_name=overdo_checkins_ingest&consumer_filter_subject=overdo.checkins.ingest&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1
 ```
 
-The events carry Overdo's own identity, not the person's, so its service account needs `event_ingest` in Trustage, and
-the workflow must be registered under that same account.
+When the time has come, Trustage calls `POST /internal/checkins/fire`, and Overdo sends the message, sets a later timer, or
+drops it. Overdo writes first only between 8:00 and 20:00 where the person is and at most three times a day; the start
+of an agreed block and the end of a pause come at the time the person chose. Once an hour Trustage calls
+`POST /internal/jobs/maintenance`, which hands on check-ins that got lost, plans missing ones, and deletes messages,
+finished check-ins and usage counts older than 30 days. The metric `overdo_retention_backlog` is what a pass left over.
+
+The setup process (argument `setup`, not `migrate`) registers the message templates
+(`apps/default/service/conversation/templates`) with the notification service, then the workflows
+(`apps/default/workflows`) with Trustage. It needs the same `CONVERSATIONS_ENABLED`, service addresses and OAuth2 client
+as the service. Templates, workflows and events all belong to the partition of Overdo's own service account, which has
+to be the platform's root partition: that is where the notification service looks for a template the person's partition
+does not have. The account needs `event_ingest`, `workflow_view` and `workflow_manage` in Trustage, and
+`template_manage` and the permission to send in the notification service.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

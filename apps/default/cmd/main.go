@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"os"
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/client"
@@ -25,7 +27,17 @@ import (
 	"stawi.org/overdo/pkg/trustage"
 )
 
-const migrationsDir = "migrations/0001"
+// Directories of the image, relative to the working directory.
+const (
+	migrationsDir = "migrations/0001"
+	workflowsDir  = "workflows"
+)
+
+// Setup steps beside Frame's own.
+const (
+	stepTemplates = "templates"
+	stepWorkflows = "workflows"
+)
 
 func main() {
 	ctx := context.Background()
@@ -46,11 +58,13 @@ func main() {
 	ctx, svc := frame.NewServiceWithContext(ctx, serviceOpts...)
 	defer svc.Stop(ctx)
 
-	// Setup process (argv "setup"/"migrate", DO_SETUP, DO_MIGRATION): migrate, then exit.
-	svc.Setup().RegisterFunc(setup.NameMigrate, func(ctx context.Context) error {
-		return repository.Migrate(ctx, svc.DatastoreManager(), migrationsDir)
-	})
+	// Setup process (argv "setup", DO_SETUP): everything that is done once per
+	// deployment, then exit. "migrate" and DO_MIGRATION only migrate.
+	registerSetup(svc.Setup(), svc, &cfg)
 	if frame.ShouldRunSetup(&cfg) {
+		if validateErr := cfg.ValidateSetup(); validateErr != nil {
+			util.Log(ctx).WithError(validateErr).Fatal("invalid configuration")
+		}
 		if setupErr := svc.RunSetupForProcess(ctx, &cfg); setupErr != nil {
 			util.Log(ctx).WithError(setupErr).Fatal("setup failed")
 		}
@@ -119,6 +133,31 @@ func main() {
 	if runErr := svc.Run(ctx, ""); runErr != nil {
 		util.Log(ctx).WithError(runErr).Fatal("service stopped with error")
 	}
+}
+
+// registerSetup registers the setup steps in the order they run.
+func registerSetup(steps *setup.Registry, svc *frame.Service, cfg *appconfig.Config) {
+	steps.RegisterFunc(setup.NameMigrate, func(ctx context.Context) error {
+		return repository.Migrate(ctx, svc.DatastoreManager(), migrationsDir)
+	})
+	if !cfg.ConversationsEnabled {
+		return
+	}
+	steps.RegisterFunc(stepTemplates, func(ctx context.Context) error {
+		notifier, err := conversation.NewNotificationClient(
+			ctx, cfg, cfg.NotificationServiceURI, cfg.NotificationHTTPTimeout)
+		if err != nil {
+			return fmt.Errorf("notification client: %w", err)
+		}
+		return conversation.SyncTemplates(ctx, notifier)
+	})
+	// Last, so that Trustage being away keeps nothing else from being set up.
+	steps.RegisterFunc(stepWorkflows, func(ctx context.Context) error {
+		return trustage.SyncWorkflows(ctx, cfg, cfg.TrustageServiceURI, cfg.TrustageHTTPTimeout,
+			os.DirFS(workflowsDir), cfg.CallbackEndpoint())
+	})
+	steps.RunAfter(stepWorkflows, setup.NameMigrate)
+	steps.RunAfter(stepWorkflows, stepTemplates)
 }
 
 // planCheckins has check-ins planned from every event that repos stores from now

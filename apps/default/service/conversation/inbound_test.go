@@ -589,7 +589,8 @@ func (s *InboundSuite) TestConversationHappyPath() {
 
 		require.Equal(
 			t,
-			"Great, it's a plan for tomorrow 9:00: outline chapter 2, about 45 min.\nTell me how it went afterwards.",
+			"Great, it's a plan for tomorrow 9:00: outline chapter 2, about 45 min.\n"+
+				"I'll remind you at 9:00. Tell me how it went afterwards.",
 			talk("yes"),
 		)
 		accepted, err := e.repos.Event.LatestByGoalAndType(e.ctx, goal.GetID(), models.EventTaskAccepted)
@@ -607,7 +608,8 @@ func (s *InboundSuite) TestConversationHappyPath() {
 		require.Equal(t, 50, dash.Effort.TotalTimeSpent)
 		require.Equal(t, 1, dash.Progress.CompletedTasks)
 
-		require.Equal(t, "Paused “Finish my thesis”. Come back on Monday, say “resume”, and we'll pick it up again.",
+		require.Equal(t, "Paused “Finish my thesis”. I'll pick it up again on Monday and let you know. "+
+			"Say “resume” to start sooner.",
 			talk("pause the thesis until Monday exams"))
 		require.Contains(t, talk("resume"), "“Finish my thesis” is active again.\nNext: draft section 2.1")
 		require.Contains(t, talk("no"), "set that aside")

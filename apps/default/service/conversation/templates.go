@@ -1,12 +1,17 @@
 package conversation
 
 import (
+	"context"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"io/fs"
 	"strings"
 	"text/template"
+
+	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
+	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"github.com/pitabwire/util"
 )
 
 //go:embed templates/*.json
@@ -70,4 +75,23 @@ func renderTemplate(name string, vars map[string]string) (string, error) {
 		return text.String(), nil
 	}
 	return "", fmt.Errorf("no template %q", name)
+}
+
+// SyncTemplates registers the check-in templates with the notification service.
+// Repeating it updates them. They go to this service's own partition, the
+// platform's root: a template that the partition of a message does not have is
+// taken from there.
+func SyncTemplates(ctx context.Context, notifier notificationv1connect.NotificationServiceClient) error {
+	all, err := checkinTemplates()
+	if err != nil {
+		return err
+	}
+	ctx = util.SetTenancy(ctx, nil)
+	for _, t := range all {
+		req := &notificationv1.TemplateSaveRequest{Name: t.Name, LanguageCode: t.Language, Data: textStruct(t.Data)}
+		if _, err = notifier.TemplateSave(ctx, req); err != nil {
+			return fmt.Errorf("register template %s: %w", t.Name, err)
+		}
+	}
+	return nil
 }

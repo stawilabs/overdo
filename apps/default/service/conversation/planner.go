@@ -223,6 +223,15 @@ func (p *Planner) planGoal(ctx context.Context, goalID string) (bool, error) {
 	return scheduled, errors.Join(errs...)
 }
 
+// reminds reports whether the person will be told when the block of task starts.
+func (p *Planner) reminds(ctx context.Context, userID, goalID, task string) bool {
+	rows, err := p.Checkins.ListByGoal(ctx, userID, goalID)
+	if err != nil {
+		util.Log(ctx).WithError(err).Warn("could not see whether a reminder is planned", "goal_id", goalID)
+	}
+	return live(find(rows, models.CheckinBlockStart, task))
+}
+
 // nextOfBlock returns what the agreed block still needs planned: its start until
 // it ends, and once that was announced the question how it went. An empty kind
 // means nothing.

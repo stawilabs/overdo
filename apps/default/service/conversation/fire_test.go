@@ -623,3 +623,32 @@ func (s *InboundSuite) TestAnswerToCheckinIsReadInContext() {
 		require.Contains(t, in.Recent[0].Text, "“Run”")
 	})
 }
+
+// A reminder is promised only when there will be one.
+func (s *InboundSuite) TestPromisesOnlyPlannedReminders() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goalID := e.goal("Run").GetID()
+		const promise = "I'll remind you at 9:00. Tell me how it went afterwards."
+		agree := func() string {
+			e.say("alice", "next")
+			return e.say("alice", "yes")
+		}
+		require.Contains(t, agree(), promise)
+		require.NotEmpty(t, e.liveSlots(goalID, models.CheckinBlockStart))
+
+		e.say("alice", "next")
+		e.fail.next("schedule")
+		text := e.say("alice", "yes")
+		require.NotContains(t, text, "remind", "it was not planned")
+		require.Contains(t, text, "Great, it's a plan for tomorrow 9:00")
+
+		e.say("alice", "stop")
+		require.NotContains(t, agree(), "remind")
+		e.llm.answers(map[string]business.Intent{"pause running": {
+			Kind: "pause", GoalRef: "Run", Until: new(e.now.AddDate(0, 0, 6)),
+		}})
+		require.Equal(t, "Paused “Run”. It starts again on Monday. Say “resume” to start sooner.",
+			e.say("alice", "pause running"))
+	})
+}

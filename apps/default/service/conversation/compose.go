@@ -69,7 +69,12 @@ func (r *request) askText(at *time.Time) string {
 	}
 }
 
-func (r *request) acceptedText(task *business.CurrentTaskView, result *business.AcceptResult) string {
+// acceptedText confirms a step. reminder is whether its start will be announced.
+func (r *request) acceptedText(
+	task *business.CurrentTaskView,
+	result *business.AcceptResult,
+	reminder bool,
+) string {
 	text := "Great, it's a plan: " + stepText(task.Description, task.EstimatedMinutes) + "."
 	if result.ScheduledAt != nil {
 		text = fmt.Sprintf("Great, it's a plan for %s: %s.",
@@ -81,7 +86,11 @@ func (r *request) acceptedText(task *business.CurrentTaskView, result *business.
 	case result.ScheduleError != "":
 		text += " I couldn't add it to your calendar, though."
 	}
-	return text + "\n" + tellMeText
+	text += "\n"
+	if reminder {
+		text += fmt.Sprintf("I'll remind you at %s. ", r.clock(*result.ScheduledAt))
+	}
+	return text + tellMeText
 }
 
 // maxQuotedChars bounds how much of a person's message is quoted back.
@@ -140,7 +149,11 @@ func (r *request) goalPausedText(title string, until *time.Time) string {
 	if until == nil {
 		return fmt.Sprintf("Paused “%s”. Say “resume” when you're ready to pick it up again.", title)
 	}
-	return fmt.Sprintf("Paused “%s”. Come back %s, say “resume”, and we'll pick it up again.", title, r.day(*until))
+	if r.quiet() {
+		return fmt.Sprintf("Paused “%s”. It starts again %s. Say “resume” to start sooner.", title, r.day(*until))
+	}
+	return fmt.Sprintf("Paused “%s”. I'll pick it up again %s and let you know. Say “resume” to start sooner.",
+		title, r.day(*until))
 }
 
 func (r *request) quietText(until *time.Time) string {
@@ -246,10 +259,15 @@ func sentence(s string) string {
 	return s + "."
 }
 
+// clock is the time of day of t: "9:00".
+func (r *request) clock(t time.Time) string {
+	local := t.In(r.location())
+	return strconv.Itoa(local.Hour()) + local.Format(":04")
+}
+
 // when names a time the way a person would: "tomorrow 9:00", "Monday 9:00".
 func (r *request) when(t time.Time) string {
-	local := t.In(r.location())
-	clock := strconv.Itoa(local.Hour()) + local.Format(":04")
+	local, clock := t.In(r.location()), r.clock(t)
 	switch days := r.daysUntil(t); {
 	case days == 0:
 		return "today " + clock
