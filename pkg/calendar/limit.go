@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math/rand/v2"
 	"net/http"
 	"strconv"
@@ -25,6 +26,26 @@ const (
 	breakerFailures = 5
 	breakerWindow   = time.Minute
 	breakerPause    = time.Minute
+	// breakerPeople is how many different people the provider has to refuse before
+	// that counts as refusing everyone.
+	breakerPeople = 3
+	// breakerMaxPause is the longest that answers keep everyone waiting before one
+	// call finds out again, whatever they ask for.
+	breakerMaxPause = 5 * time.Minute
+	// refusalsKept is how long a person's refusals count for their backoff.
+	refusalsKept = 2 * backoffCap
+)
+
+// scope says whom a refusal is about.
+type scope int
+
+const (
+	// scopeUnclear is a refusal that does not say whether others are refused too.
+	scopeUnclear scope = iota
+	// scopePerson is about the limits of one person's calendar.
+	scopePerson
+	// scopeApp is about all of Overdo's calls.
+	scopeApp
 )
 
 // ErrRevoked means the provider no longer accepts the person's authorization:
@@ -108,12 +129,23 @@ func Backoff(attempt int) time.Duration {
 }
 
 // Breaker stops calls to a provider that throttles or fails all of them. It opens
-// after 5 failures in a row within a minute. A minute later, or when the provider
-// asked for, it lets one call through, which closes it if it succeeds.
+// after 5 failures in a row within a minute, when 3 different people were refused
+// within a minute, or when the provider says that it refuses the whole app. A
+// minute later, or up to 5 when the provider asked for longer, it lets one call
+// through, which closes it if it succeeds. What is about one person only counts for
+// their backoff.
 type Breaker struct {
 	mu        sync.Mutex
 	failures  []time.Time // the latest ones in a row, at most breakerFailures
 	openUntil time.Time   // zero while closed
+	people    map[string]refusals
+}
+
+// refusals are those of one person.
+type refusals struct {
+	count   int
+	last    time.Time
+	unclear time.Time // the last of unclear scope
 }
 
 // Allow returns how long calls have to wait, 0 when one may be made now.
@@ -126,22 +158,25 @@ func (b *Breaker) Allow(now time.Time) time.Duration {
 	if wait := b.openUntil.Sub(now); wait > 0 {
 		return wait
 	}
-	// This call finds out. Another may if it never reports back.
+	// This call finds out. Another does if it stays without a clear answer.
 	b.openUntil = now.Add(breakerPause)
 	return 0
 }
 
-// Success reports that the provider answered a call.
-func (b *Breaker) Success() {
+// Success reports that the provider did what person's call asked for.
+func (b *Breaker) Success(person string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.failures, b.openUntil = nil, time.Time{}
+	delete(b.people, person)
+	b.failures = nil
+	if !b.openUntil.IsZero() {
+		b.openUntil, b.people = time.Time{}, nil
+	}
 }
 
-// Failure reports a call that was throttled, with what the provider asked to
-// wait if it did, or that failed on its side. It returns how many there were in
-// a row.
-func (b *Breaker) Failure(now time.Time, retryAfter time.Duration) int {
+// Failure reports a call that failed on the provider's side, and what it asked to
+// wait if it did.
+func (b *Breaker) Failure(now time.Time, retryAfter time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.failures) == breakerFailures {
@@ -150,9 +185,48 @@ func (b *Breaker) Failure(now time.Time, retryAfter time.Duration) int {
 	b.failures = append(b.failures, now)
 	if !b.openUntil.IsZero() ||
 		(len(b.failures) == breakerFailures && now.Sub(b.failures[0]) <= breakerWindow) {
-		if until := now.Add(max(breakerPause, retryAfter)); until.After(b.openUntil) {
-			b.openUntil = until
-		}
+		b.open(now, retryAfter)
 	}
-	return len(b.failures)
+}
+
+// Refused reports that person's call was throttled, and what the provider asked to
+// wait if it did. It returns how many of theirs were in a row.
+func (b *Breaker) Refused(now time.Time, person string, about scope, retryAfter time.Duration) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.people == nil {
+		b.people = map[string]refusals{}
+	}
+	maps.DeleteFunc(b.people, func(_ string, r refusals) bool { return now.Sub(r.last) > refusalsKept })
+	r := b.people[person]
+	r.count, r.last = r.count+1, now
+	if about == scopeUnclear {
+		r.unclear = now
+	}
+	b.people[person] = r
+
+	switch about {
+	case scopeApp:
+		b.open(now, retryAfter)
+	case scopeUnclear:
+		different := 0
+		for _, other := range b.people {
+			if !other.unclear.IsZero() && now.Sub(other.unclear) <= breakerWindow {
+				different++
+			}
+		}
+		if different >= breakerPeople {
+			b.open(now, retryAfter)
+		}
+	case scopePerson:
+	}
+	return r.count
+}
+
+// open has everyone wait.
+func (b *Breaker) open(now time.Time, retryAfter time.Duration) {
+	until := now.Add(min(max(breakerPause, retryAfter), breakerMaxPause))
+	if until.After(b.openUntil) {
+		b.openUntil = until
+	}
 }

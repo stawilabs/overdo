@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -23,10 +24,16 @@ type Gate func(ctx context.Context) (leave func(retryAfter time.Duration), err e
 
 type gateKey struct{}
 
-// WithGate returns a context for calls to a provider on behalf of one person.
-// Every request they make goes through gate, and none is made without one.
-func WithGate(ctx context.Context, gate Gate) context.Context {
-	return context.WithValue(ctx, gateKey{}, gate)
+// admission is the gate of one person.
+type admission struct {
+	person string
+	gate   Gate
+}
+
+// WithGate returns a context for calls to a provider on behalf of person. Every
+// request they make goes through gate, and none is made without one.
+func WithGate(ctx context.Context, person string, gate Gate) context.Context {
+	return context.WithValue(ctx, gateKey{}, admission{person, gate})
 }
 
 // maxResponseBytes caps provider response bodies read into memory.
@@ -56,11 +63,11 @@ func newAPI(client *http.Client, limiter *Limiter) *api {
 // was throttled is a ThrottledError.
 func (a *api) send(req *http.Request) (int, []byte, error) {
 	ctx := req.Context()
-	gate, ok := ctx.Value(gateKey{}).(Gate)
+	admitted, ok := ctx.Value(gateKey{}).(admission)
 	if !ok {
 		return 0, nil, errors.New("calendar request outside of a person's gate")
 	}
-	leave, err := gate(ctx)
+	leave, err := admitted.gate(ctx)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -81,19 +88,29 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 			a.breaker.Failure(now, 0)
 		}
 		return 0, nil, err
-	case throttled(status, body):
+	case status >= http.StatusInternalServerError && status != http.StatusServiceUnavailable:
+		a.breaker.Failure(now, 0)
+		return status, nil, statusError(status, body)
+	}
+	about, throttled := throttle(status, header, body)
+	if throttled {
 		wait, asked := RetryAfter(header, now)
-		inARow := a.breaker.Failure(now, wait)
+		if status == http.StatusServiceUnavailable {
+			a.breaker.Failure(now, wait)
+		}
+		inARow := a.breaker.Refused(now, admitted.person, about, wait)
 		if !asked {
 			wait = Backoff(inARow)
 		}
 		retryAfter = wait
 		return status, nil, &ThrottledError{RetryAfter: wait}
-	case status >= http.StatusInternalServerError:
-		a.breaker.Failure(now, 0)
-		return status, nil, statusError(status, body)
 	}
-	a.breaker.Success()
+	if status < http.StatusBadRequest || slices.Contains(
+		[]int{http.StatusNotFound, http.StatusConflict, http.StatusGone}, status) {
+		a.breaker.Success(admitted.person)
+	}
+	// Any other refusal is about this person or this request, and tells nothing of
+	// how the provider is.
 	return status, body, nil
 }
 
@@ -110,18 +127,34 @@ func (a *api) roundTrip(req *http.Request) (int, http.Header, []byte, error) {
 	return resp.StatusCode, resp.Header, body, nil
 }
 
-// throttled reports whether an answer means "not now". Google says so with 403 too,
-// and 503 is how services shed load.
-func throttled(status int, body []byte) bool {
+// throttle reports whether an answer means "not now", and to whom. 503 is how
+// services shed load, and counts as a failure beside that.
+//
+// Google says so with 403 and 429. Its documentation ties userRateLimitExceeded and
+// quotaExceeded to the user, but uses rateLimitExceeded for limits of a calendar, a
+// user and the project alike. dailyLimitExceeded is the project's. At Microsoft a
+// mailbox has limits of its own, which do not affect other mailboxes, and the app
+// has one for all of them; only an x-ms-throttle-scope header tells them apart.
+func throttle(status int, header http.Header, body []byte) (scope, bool) {
 	switch status {
-	case http.StatusTooManyRequests, http.StatusServiceUnavailable:
-		return true
-	case http.StatusForbidden:
-		return slices.Contains([]string{
-			"rateLimitExceeded", "userRateLimitExceeded", "quotaExceeded", "dailyLimitExceeded",
-		}, reason(body))
+	case http.StatusServiceUnavailable:
+		return scopePerson, true
+	case http.StatusTooManyRequests, http.StatusForbidden:
+	default:
+		return 0, false
 	}
-	return false
+	switch reason(body) {
+	case "userRateLimitExceeded", "quotaExceeded":
+		return scopePerson, true
+	case "dailyLimitExceeded":
+		return scopeApp, true
+	case "rateLimitExceeded":
+		return scopeUnclear, true
+	}
+	if strings.HasPrefix(header.Get("X-Ms-Throttle-Scope"), "Application/") {
+		return scopeApp, true
+	}
+	return scopeUnclear, status == http.StatusTooManyRequests
 }
 
 // call makes a request with the person's access token and a JSON body, unless

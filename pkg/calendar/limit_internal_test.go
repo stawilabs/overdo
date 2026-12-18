@@ -90,7 +90,7 @@ func TestBreakerOpensAndRecovers(t *testing.T) {
 	b := &Breaker{}
 	fail(b, 4)
 	require.True(t, allowed(b))
-	b.Success()
+	b.Success("a")
 	fail(b, 4)
 	require.True(t, allowed(b), "only failures in a row count")
 	now = now.Add(61 * time.Second)
@@ -112,12 +112,54 @@ func TestBreakerOpensAndRecovers(t *testing.T) {
 	require.True(t, allowed(b))
 	now = now.Add(time.Minute)
 	require.True(t, allowed(b), "a probe that never reported is followed by another")
-	b.Success()
+	b.Success("a")
 	require.True(t, allowed(b))
 	require.True(t, allowed(b), "recovered")
 
 	for range 5 {
-		b.Failure(now, 10*time.Minute)
+		b.Failure(now, 4*time.Minute)
 	}
-	require.Equal(t, 10*time.Minute, b.Allow(now), "the provider may ask for longer")
+	require.Equal(t, 4*time.Minute, b.Allow(now), "the provider may ask for longer")
+	b.Failure(now, 20*time.Hour)
+	require.Equal(t, 5*time.Minute, b.Allow(now), "but everyone waits for 5 minutes at most")
+	now = now.Add(5 * time.Minute)
+	require.True(t, allowed(b), "then one call finds out")
+	require.False(t, allowed(b))
+}
+
+// Refusals of one person never hold up others; those of several different ones do.
+func TestBreakerTellsPeopleApart(t *testing.T) {
+	now := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	b := &Breaker{}
+	for n := 1; n <= 20; n++ {
+		require.Equal(t, n, b.Refused(now, "a", scopeUnclear, 23*time.Hour), "their own backoff grows")
+	}
+	b.Refused(now, "b", scopeUnclear, 0)
+	for _, person := range []string{"c", "d", "e", "f"} {
+		b.Refused(now, person, scopePerson, 0)
+	}
+	require.Zero(t, b.Allow(now))
+	now = now.Add(61 * time.Second)
+	b.Refused(now, "c", scopeUnclear, 0)
+	require.Zero(t, b.Allow(now), "the others were refused too long ago")
+	b.Refused(now, "d", scopeUnclear, 0)
+	b.Success("x")
+	b.Refused(now, "e", scopeUnclear, 23*time.Hour)
+	require.Equal(t, 5*time.Minute, b.Allow(now), "three people within a minute")
+
+	now = now.Add(5 * time.Minute)
+	require.Zero(t, b.Allow(now))
+	b.Refused(now, "f", scopePerson, 0)
+	require.Equal(t, time.Minute, b.Allow(now), "that does not tell how the provider is")
+	now = now.Add(time.Minute)
+	require.Zero(t, b.Allow(now))
+	b.Success("g")
+	b.Refused(now, "h", scopeUnclear, 0)
+	require.Zero(t, b.Allow(now), "recovered, and counted anew")
+
+	b.Refused(now, "h", scopeApp, 0)
+	require.Equal(t, time.Minute, b.Allow(now), "the whole app is refused at once")
+	require.Len(t, b.people, 1)
+	b.Refused(now.Add(time.Hour), "i", scopePerson, 0)
+	require.Len(t, b.people, 1, "old ones are forgotten")
 }

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -91,8 +92,11 @@ func (f *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // script has the provider say answers from now on, and forgets what it was asked.
 func (f *fakeProvider) script(answers ...answer) { f.answers, f.got, f.waits = answers, nil, nil }
 
-func (f *fakeProvider) ctx() context.Context {
-	return WithGate(f.t.Context(), func(context.Context) (func(time.Duration), error) {
+func (f *fakeProvider) ctx() context.Context { return f.as("alice") }
+
+// as returns a context for calls on behalf of person.
+func (f *fakeProvider) as(person string) context.Context {
+	return WithGate(f.t.Context(), person, func(context.Context) (func(time.Duration), error) {
 		return func(wait time.Duration) { f.waits = append(f.waits, wait) }, nil
 	})
 }
@@ -266,6 +270,78 @@ func TestBreakerStopsRequests(t *testing.T) {
 	require.ErrorAs(t, err, &throttledErr)
 	require.InDelta(t, time.Minute, throttledErr.RetryAfter, float64(5*time.Second))
 	require.Len(t, f.got, 5)
+
+	probe := func(say answer) {
+		g.api.breaker.openUntil = time.Now()
+		f.script(say)
+		_ = g.DeleteEvent(f.ctx(), tokens, "primary", "e")
+		_ = g.DeleteEvent(f.ctx(), tokens, "primary", "e")
+	}
+	probe(answer{status: 401})
+	require.Len(t, f.got, 1, "a refused token does not tell that the provider is back")
+	probe(answer{status: 204})
+	require.Len(t, f.got, 2)
+}
+
+// One person's limits and lost authorizations hold up nobody else, whatever their
+// call; being refused for several different people, or as an app, holds up everyone.
+func TestWhoseThrottleItIs(t *testing.T) {
+	long := map[string]string{"Retry-After": "80000"}
+	scoped := func(s string) answer {
+		return answer{status: 429, header: map[string]string{"Retry-After": "80000", "X-Ms-Throttle-Scope": s}}
+	}
+	for name, tc := range map[string]struct {
+		say   answer
+		holds int // how many different people it takes to hold up everyone; 0 for never
+	}{
+		"google user":           {googleError(403, "userRateLimitExceeded"), 0},
+		"google user by 429":    {googleError(429, "userRateLimitExceeded"), 0},
+		"google calendar usage": {googleError(403, "quotaExceeded"), 0},
+		"google unclear":        {googleError(403, "rateLimitExceeded"), 3},
+		"google 429":            {googleError(429, "rateLimitExceeded"), 3},
+		"google daily":          {googleError(403, "dailyLimitExceeded"), 1},
+		"microsoft 429":         {answer{status: 429, header: long, body: `{"error":{"code":"TooManyRequests"}}`}, 3},
+		"microsoft app":         {scoped("Application/ReadWrite/app/tenant"), 1},
+		"microsoft tenant":      {scoped("Tenant_Application/ReadWrite/app/tenant"), 3},
+		"revoked":               {answer{status: 400, body: `{"error":"invalid_grant"}`}, 0},
+		"refused token":         {answer{status: 401}, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, g, m := newFake(t)
+			for _, p := range []Provider{g, m} {
+				f.script(tc.say)
+				for range 10 { // of the same person
+					_ = second(p.RefreshToken(f.ctx(), "r"))
+					_ = second(p.ExchangeCode(f.ctx(), "c"))
+					_ = second(p.BusyPeriods(f.ctx(), tokens, "primary", at(9, 0), at(10, 0)))
+				}
+				if tc.holds != 1 {
+					require.Len(t, f.got, 30)
+				}
+				for i := 2; i <= 5; i++ {
+					before := len(f.got)
+					err := p.DeleteEvent(f.as(strconv.Itoa(i)), tokens, "primary", "e")
+					held := tc.holds != 0 && i > tc.holds
+					require.Equal(t, held, len(f.got) == before, "person %d", i)
+					var throttledErr *ThrottledError
+					if held && errors.As(err, &throttledErr) {
+						require.LessOrEqual(t, throttledErr.RetryAfter, 5*time.Minute)
+					}
+				}
+			}
+		})
+	}
+}
+
+// What a person was asked to wait stays theirs in full.
+func TestLongRetryAfterIsThePersons(t *testing.T) {
+	f, g, _ := newFake(t)
+	f.script(answer{status: 429, header: map[string]string{"Retry-After": "80000"}}, answer{status: 204})
+	var throttledErr *ThrottledError
+	require.ErrorAs(t, g.DeleteEvent(f.ctx(), tokens, "primary", "e"), &throttledErr)
+	require.Equal(t, 80000*time.Second, throttledErr.RetryAfter)
+	require.Equal(t, []time.Duration{80000 * time.Second}, f.waits)
+	require.NoError(t, g.DeleteEvent(f.as("bob"), tokens, "primary", "e"))
 }
 
 // Every request passes the gate and the limiter: pages, look-ups and tokens too.
@@ -284,7 +360,7 @@ func TestEveryRequestIsLimited(t *testing.T) {
 	require.Len(t, f.got, 1, "a redirect would be a request of its own")
 
 	shut := errors.New("not now")
-	refuse := WithGate(t.Context(), func(context.Context) (func(time.Duration), error) { return nil, shut })
+	refuse := WithGate(t.Context(), "alice", func(context.Context) (func(time.Duration), error) { return nil, shut })
 	f.script(answer{status: 200, body: `{"access_token":"a"}`})
 	for _, p := range []Provider{g, m} {
 		require.ErrorIs(t, second(p.ExchangeCode(refuse, "c")), shut)

@@ -41,7 +41,7 @@ func (s *CalendarService) gated(
 ) context.Context {
 	name := string(provider)
 	lease := s.CallTimeout + calendar.LimiterPatience + callMargin
-	return calendar.WithGate(ctx, func(callCtx context.Context) (func(time.Duration), error) {
+	return calendar.WithGate(ctx, userID, func(callCtx context.Context) (func(time.Duration), error) {
 		giveUpAt := time.Now().Add(gatePatience + s.MinInterval)
 		for {
 			// As precise as the database keeps it, since the release has to match it.
