@@ -20,6 +20,7 @@ import (
 	"github.com/pitabwire/frame/v3/queue"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/tenancy"
+	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -188,6 +189,13 @@ func (r flakyEvents) Append(ctx context.Context, e *models.Event) error {
 	return r.EventRepository.Append(ctx, e)
 }
 
+func (r flakyEvents) AppendPending(ctx context.Context, e *models.Event) error {
+	if err := r.fail.check("append " + e.Type); err != nil {
+		return err
+	}
+	return r.EventRepository.AppendPending(ctx, e)
+}
+
 type flakyTurns struct {
 	repository.TurnRepository
 	fail *failOnce
@@ -348,6 +356,7 @@ func (q *recordingQueue) of(id string) []conversation.CheckinTimer {
 
 type inboundEnv struct {
 	db        pool.Pool
+	workers   workerpool.Manager
 	t         *testing.T
 	ctx       context.Context // the queue's context: no claims
 	repos     *repository.Repositories
@@ -503,13 +512,13 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 		dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 		repos := repository.NewRepositories(ctx, dbPool, svc.WorkManager())
 		e := &inboundEnv{
-			db: dbPool,
-			t:  t, ctx: ctx, repos: repos, llm: &scriptedCoach{}, messenger: &recordingMessenger{},
+			db: dbPool, workers: svc.WorkManager(),
+			t: t, ctx: ctx, repos: repos, llm: &scriptedCoach{}, messenger: &recordingMessenger{},
 			fail: &failOnce{}, now: nextTuesdayNoon(t), queue: &recordingQueue{},
 		}
 		e.planner = conversation.NewPlanner(conversation.PlannerDeps{
 			Goals: repos.Goal, Events: repos.Event, Preferences: repos.UserPreferences,
-			Checkins: flakyCheckins{repos.Checkin, e.fail}, Queue: e.queue,
+			Checkins: flakyCheckins{repos.Checkin, e.fail}, Pending: repos.PendingPlan, Queue: e.queue,
 			Now: func() time.Time { return e.now },
 		})
 		events := repository.NewObservedEventRepository(flakyEvents{repos.Event, e.fail}, e.planner)

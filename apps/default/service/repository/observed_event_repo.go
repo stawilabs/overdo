@@ -6,10 +6,12 @@ import (
 	"stawi.org/overdo/apps/default/service/models"
 )
 
-// ActivityObserver is told about every event successfully appended. It cannot
-// fail an append: implementations log their own failures, and anything they
-// miss is repaired by periodic maintenance.
+// ActivityObserver is told about every event successfully appended of the types it
+// asks for. It cannot fail an append: implementations log their own failures. The
+// goal stays marked as pending until they clear it, so maintenance finds what they
+// missed.
 type ActivityObserver interface {
+	Observes(eventType string) bool
 	OnAppended(ctx context.Context, event *models.Event)
 }
 
@@ -19,7 +21,7 @@ type observedEventRepository struct {
 }
 
 // NewObservedEventRepository wraps inner so observer sees each successful
-// Append. A nil observer returns inner unchanged.
+// Append of a type it observes. A nil observer returns inner unchanged.
 func NewObservedEventRepository(inner EventRepository, observer ActivityObserver) EventRepository {
 	if observer == nil {
 		return inner
@@ -28,7 +30,10 @@ func NewObservedEventRepository(inner EventRepository, observer ActivityObserver
 }
 
 func (r *observedEventRepository) Append(ctx context.Context, event *models.Event) error {
-	if err := r.EventRepository.Append(ctx, event); err != nil {
+	if !r.observer.Observes(event.Type) {
+		return r.EventRepository.Append(ctx, event)
+	}
+	if err := r.EventRepository.AppendPending(ctx, event); err != nil {
 		return err
 	}
 	r.observer.OnAppended(ctx, event)

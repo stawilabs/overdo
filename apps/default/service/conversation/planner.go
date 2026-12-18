@@ -38,6 +38,7 @@ type PlannerDeps struct {
 	Events      repository.EventRepository
 	Preferences repository.UserPreferencesRepository
 	Checkins    repository.CheckinRepository
+	Pending     repository.PendingPlanRepository
 	Queue       Publisher
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
@@ -65,6 +66,8 @@ const (
 	clockGrace = time.Minute
 )
 
+var errUnsettled = errors.New("the goal kept changing while its check-ins were planned")
+
 // Planner keeps each goal's check-ins in step with what happens to the goal. It
 // works from the stored state rather than from the event that set it off, so it
 // can be told of an event late, twice, or not at all and then asked to PlanGoal.
@@ -83,36 +86,23 @@ func NewPlanner(deps PlannerDeps) *Planner {
 	return &Planner{deps}
 }
 
+// Observes implements repository.ActivityObserver.
+func (p *Planner) Observes(eventType string) bool {
+	switch eventType {
+	case models.EventGoalCreated, models.EventGoalResumed, models.EventGoalCompleted, models.EventGoalAbandoned,
+		models.EventTaskProposed, models.EventTaskAccepted, models.EventTaskRejected, models.EventTaskSkipped,
+		models.EventTaskCompleted, models.EventSessionCompleted, models.EventReviewCompleted:
+		return true
+	}
+	return false
+}
+
 // OnAppended implements repository.ActivityObserver.
 func (p *Planner) OnAppended(ctx context.Context, event *models.Event) {
-	var err error
-	switch event.Type {
-	case models.EventTaskProposed:
-		err = p.onProposed(ctx, event)
-	case models.EventGoalCreated, models.EventGoalResumed, models.EventGoalCompleted, models.EventGoalAbandoned,
-		models.EventTaskAccepted, models.EventTaskRejected, models.EventTaskSkipped, models.EventTaskCompleted,
-		models.EventSessionCompleted, models.EventReviewCompleted:
-		err = p.PlanGoal(ctx, event.GoalID)
-	}
-	if err != nil {
+	if err := p.PlanGoal(ctx, event.GoalID); err != nil {
 		util.Log(ctx).WithError(err).Error("could not plan check-ins; maintenance will",
 			"goal_id", event.GoalID, "event_type", event.Type)
 	}
-}
-
-// onProposed plans again when the new step takes the place of one whose start
-// is planned. Any other proposal changes nothing until it is accepted.
-func (p *Planner) onProposed(ctx context.Context, event *models.Event) error {
-	rows, err := p.Checkins.ListByGoal(ctx, event.UserID, event.GoalID)
-	if err != nil {
-		return err
-	}
-	if !slices.ContainsFunc(rows, func(c *models.Checkin) bool {
-		return live(c) && c.Kind == models.CheckinBlockStart
-	}) {
-		return nil
-	}
-	return p.PlanGoal(ctx, event.GoalID)
 }
 
 // OnTimezone implements repository.TimezoneObserver: timers that ended because
@@ -137,9 +127,17 @@ func (p *Planner) PlanPerson(ctx context.Context, userID string) error {
 // PlanGoal brings the goal's check-ins in line with its stored state: it
 // cancels the live ones that state has no place for, and schedules those an
 // active goal should have and does not. It moves a live one only for an agreed
-// time that is earlier.
+// time that is earlier. The goal is then no longer marked as pending, unless
+// something has happened to it since this call began.
 func (p *Planner) PlanGoal(ctx context.Context, goalID string) error {
-	return untilSettled(func() (bool, error) { return p.planGoal(ctx, goalID) })
+	pending, err := p.Pending.Latest(ctx, goalID)
+	if err != nil {
+		return err
+	}
+	if err = untilSettled(func() (bool, error) { return p.planGoal(ctx, goalID) }); err != nil || pending == "" {
+		return err
+	}
+	return p.Pending.Clear(ctx, goalID, pending)
 }
 
 // PlanResume schedules the end of a goal's pause at the time the person gave,
@@ -182,6 +180,9 @@ func untilSettled(plan func() (bool, error)) error {
 		if !errors.Is(err, repository.ErrConflict) && (err != nil || !scheduled) {
 			return err
 		}
+	}
+	if err == nil {
+		err = errUnsettled
 	}
 	return err
 }

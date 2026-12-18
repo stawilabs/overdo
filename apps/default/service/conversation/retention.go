@@ -4,57 +4,71 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pitabwire/frame/v3/telemetry"
+	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
+	"go.opentelemetry.io/otel/attribute"
 
+	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
+)
+
+// The steps of maintenance, by the name they are reported under.
+const (
+	StepRepublish = "republish"
+	StepRearm     = "rearm"
+	StepReplan    = "replan"
+	StepDelete    = "delete"
 )
 
 const (
 	// keepFor is how long messages, finished check-ins and usage counts are kept.
 	keepFor = 30 * 24 * time.Hour
-	// stuckAfter is how long a check-in may take to reach Trustage.
+	// stuckAfter is how long a check-in may take to reach Trustage, and a goal to
+	// have its check-ins planned.
 	stuckAfter = 10 * time.Minute
 	// overdueAfter is how late a timer may be before it counts as lost.
 	overdueAfter = time.Hour
-	// replanWindow covers the events since the last hourly pass, twice.
-	replanWindow = 2 * time.Hour
 
 	maintenanceBatch = 5000
-	// maintenanceStepBudget bounds each of the four steps, so that none keeps
-	// the others waiting and all fit in the 30 seconds Trustage waits.
+	// maintenanceStepBudget bounds each of the four steps, so that one delivery is
+	// over long before the queue would deliver it again.
 	maintenanceStepBudget = 5 * time.Second
+	// maintenanceWorkers is how many rows are worked on at a time.
+	maintenanceWorkers = 8
 )
 
 // MaintainerDeps is what maintenance works with, beside the planner's own.
 type MaintainerDeps struct {
 	Planner   *Planner
 	Retention repository.RetentionRepository
-	// Batch is how many rows are taken at a time; 0 means 5,000.
+	Workers   workerpool.Manager
+	// Batch is how many rows each step takes; 0 means 5,000.
 	Batch int
-	// StepBudget is how long each step may take; 0 means 5 seconds.
+	// StepBudget is how long a step may take; 0 means 5 seconds.
 	StepBudget time.Duration
 }
 
-// Maintainer makes up for what got lost on the way and deletes what is old.
+// Maintainer makes up for what got lost on the way and deletes what is old. What
+// it costs depends on how much there is of that, not on how many goals there are.
 type Maintainer struct {
 	MaintainerDeps
 
 	backlog telemetry.Gauge
 }
 
-// Report says what a maintenance pass did.
+// Report says what a maintenance pass did, by step.
 type Report struct {
-	// Deleted counts rows past their retention that went.
-	Deleted int64 `json:"deleted"`
-	// Republished counts check-ins handed to Trustage again.
-	Republished int `json:"republished"`
-	// Replanned counts goals whose check-ins were gone over.
-	Replanned int `json:"replanned"`
-	// Remaining counts rows past their retention that are left.
-	Remaining int64 `json:"-"`
+	// Done counts the rows a step dealt with.
+	Done map[string]int64
+	// Left counts those it did not get to.
+	Left map[string]int64
+	// More says that another pass should follow at once.
+	More bool
 }
 
 // NewMaintainer creates a maintainer.
@@ -66,134 +80,162 @@ func NewMaintainer(deps MaintainerDeps) *Maintainer {
 		deps.StepBudget = maintenanceStepBudget
 	}
 	return &Maintainer{MaintainerDeps: deps, backlog: telemetry.NewBusinessMetrics("overdo").
-		Gauge("overdo_retention_backlog", "Rows past their retention that the last maintenance pass left")}
+		Gauge("overdo_maintenance_backlog", "Rows that the last maintenance pass did not get to, by step")}
 }
 
-// Run makes one pass. Each step works until it is done or out of time, whatever
-// became of the others; the next pass goes on from there.
+// maintenanceStep takes one batch. run returns how many rows it dealt with and
+// whether there may be more; left counts those.
+type maintenanceStep struct {
+	name string
+	run  func(ctx context.Context) (int64, bool, error)
+	left func(ctx context.Context) (int64, error)
+}
+
+// Run makes one pass: one batch of each step, whatever became of the others. Two
+// passes at once do some of the work twice, to the same effect.
 func (m *Maintainer) Run(ctx context.Context) (Report, error) {
-	var report Report
-	now := m.Planner.Now()
-	err := errors.Join(
-		m.republish(ctx, now, &report),
-		m.rearm(ctx, now, &report),
-		m.replan(ctx, now, &report),
-		m.retain(ctx, now, &report),
-	)
-	util.Log(ctx).Info("maintenance ran", "deleted", report.Deleted, "republished", report.Republished,
-		"replanned", report.Replanned, "remaining", report.Remaining)
-	return report, err
+	report := Report{Done: map[string]int64{}, Left: map[string]int64{}}
+	var errs []error
+	for _, s := range m.steps(m.Planner.Now()) {
+		done, more, err := s.run(ctx)
+		if err == nil && more {
+			report.More = report.More || done > 0
+		}
+		var left int64
+		if err != nil || more {
+			var countErr error
+			left, countErr = s.left(ctx)
+			err = errors.Join(err, countErr)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("maintenance: %s: %w", s.name, err))
+		}
+		report.Done[s.name], report.Left[s.name] = done, left
+		m.backlog.Record(ctx, left, attribute.String("step", s.name))
+	}
+	util.Log(ctx).Info("maintenance ran", "done", report.Done, "left", report.Left)
+	return report, errors.Join(errs...)
 }
 
-// step calls batch until it reports that nothing is left, or time is up.
-func (m *Maintainer) step(ctx context.Context, name string, batch func(outOfTime func() bool) (bool, error)) error {
+func (m *Maintainer) steps(now time.Time) []maintenanceStep {
+	checkins, pending := m.Planner.Checkins, m.Planner.Pending
+	stuck, overdue, expired := now.Add(-stuckAfter), now.Add(-overdueAfter), now.Add(-keepFor)
+	return []maintenanceStep{{
+		// Check-ins that did not reach Trustage.
+		name: StepRepublish,
+		run: func(ctx context.Context) (int64, bool, error) {
+			rows, err := checkins.StuckIngests(ctx, stuck, m.Batch)
+			return each(ctx, m, rows, err, m.republish)
+		},
+		left: func(ctx context.Context) (int64, error) { return checkins.CountStuck(ctx, stuck) },
+	}, {
+		// Check-ins whose timer never fired.
+		name: StepRearm,
+		run: func(ctx context.Context) (int64, bool, error) {
+			rows, err := checkins.Overdue(ctx, overdue, m.Batch)
+			return each(ctx, m, rows, err, func(ctx context.Context, c *models.Checkin) error {
+				return m.rearm(ctx, c, now)
+			})
+		},
+		left: func(ctx context.Context) (int64, error) { return checkins.CountOverdue(ctx, overdue) },
+	}, {
+		// Goals whose check-ins could not be planned when something happened.
+		name: StepReplan,
+		run: func(ctx context.Context) (int64, bool, error) {
+			rows, err := pending.Oldest(ctx, stuck, m.Batch)
+			return each(ctx, m, rows, err, m.replan)
+		},
+		left: func(ctx context.Context) (int64, error) { return pending.Count(ctx, stuck) },
+	}, {
+		// What is past its retention.
+		name: StepDelete,
+		run: func(ctx context.Context) (int64, bool, error) {
+			return m.Retention.DeleteExpired(ctx, expired, m.Batch)
+		},
+		left: func(ctx context.Context) (int64, error) { return m.Retention.CountExpired(ctx, expired) },
+	}}
+}
+
+// each has do deal with rows, several at a time, until one fails or the step is
+// out of time, and reports whether there may be more. At least one is dealt with,
+// so that passes get somewhere however short their time is. It passes on the error
+// of reading the rows.
+func each[T any](
+	ctx context.Context,
+	m *Maintainer,
+	rows []T,
+	err error,
+	do func(context.Context, T) error,
+) (int64, bool, error) {
+	if err != nil || len(rows) == 0 {
+		return 0, false, err
+	}
 	end := time.Now().Add(m.StepBudget)
-	outOfTime := func() bool { return ctx.Err() != nil || time.Now().After(end) }
-	for {
-		more, err := batch(outOfTime)
-		if err != nil {
-			return fmt.Errorf("maintenance: %s: %w", name, err)
-		}
-		if !more {
-			return nil
-		}
-		if outOfTime() {
-			util.Log(ctx).Warn("maintenance ran out of time", "step", name)
-			return ctx.Err()
+	var next, done atomic.Int64
+	var failed atomic.Bool
+	failures := make(chan error, maintenanceWorkers)
+	work := func() {
+		for !failed.Load() && ctx.Err() == nil {
+			i := int(next.Add(1)) - 1
+			if i >= len(rows) || (i > 0 && time.Now().After(end)) {
+				return
+			}
+			if doErr := do(ctx, rows[i]); doErr != nil {
+				failed.Store(true)
+				failures <- doErr
+				return
+			}
+			done.Add(1)
 		}
 	}
+
+	var helpers sync.WaitGroup
+	if pool, poolErr := m.Workers.GetPool(); poolErr == nil {
+		for range maintenanceWorkers - 1 {
+			helpers.Add(1)
+			if pool.Submit(ctx, func() { defer helpers.Done(); work() }) != nil {
+				helpers.Done()
+				break // the pool is busy; go on with who is here
+			}
+		}
+	}
+	work()
+	helpers.Wait()
+	close(failures)
+	errs := []error{ctx.Err()}
+	for failure := range failures {
+		errs = append(errs, failure)
+	}
+	n := done.Load()
+	return n, n < int64(len(rows)) || len(rows) == m.Batch, errors.Join(errs...)
 }
 
-// republish hands on the check-ins that did not reach Trustage. Their wait
-// starts again, so an outage does not add a message for each of them every hour.
-func (m *Maintainer) republish(ctx context.Context, now time.Time, report *Report) error {
-	return m.step(ctx, "republish", func(outOfTime func() bool) (bool, error) {
-		rows, err := m.Planner.Checkins.StuckIngests(ctx, now.Add(-stuckAfter), m.Batch)
-		if err != nil {
-			return false, err
-		}
-		for _, c := range rows {
-			if outOfTime() {
-				return true, nil
-			}
-			if err = m.Planner.handOn(ctx, c); err != nil {
-				return false, err
-			}
-			if err = m.Planner.Checkins.TouchIngest(ctx, c.GetID(), c.Version); err != nil {
-				return false, err
-			}
-			report.Republished++
-		}
-		return len(rows) == m.Batch, nil
-	})
-}
-
-// rearm gives a new timer to check-ins whose timer never fired or whose fire
-// never succeeded.
-func (m *Maintainer) rearm(ctx context.Context, now time.Time, report *Report) error {
-	return m.step(ctx, "rearm", func(outOfTime func() bool) (bool, error) {
-		rows, err := m.Planner.Checkins.Overdue(ctx, now.Add(-overdueAfter), m.Batch)
-		if err != nil {
-			return false, err
-		}
-		for _, c := range rows {
-			if outOfTime() {
-				return true, nil
-			}
-			err = m.Planner.place(ctx, c, c.AgreedAt, now)
-			if errors.Is(err, repository.ErrConflict) {
-				continue // someone dealt with it meanwhile
-			}
-			if err != nil {
-				return false, err
-			}
-			report.Republished++
-		}
-		return len(rows) == m.Batch, nil
-	})
-}
-
-// replan goes over the goals something happened to lately, in case planning
-// failed then: it adds the check-ins they lack and cancels those they should
-// not have. One goal that fails does not stop the others.
-func (m *Maintainer) replan(ctx context.Context, now time.Time, report *Report) error {
-	after := ""
-	var failed []error
-	err := m.step(ctx, "replan", func(outOfTime func() bool) (bool, error) {
-		ids, err := m.Planner.Events.ListActiveGoals(ctx, now.Add(-replanWindow), after, m.Batch)
-		if err != nil {
-			return false, err
-		}
-		for _, id := range ids {
-			if outOfTime() {
-				return true, nil
-			}
-			after = id
-			if err = m.Planner.PlanGoal(ctx, id); err != nil {
-				failed = append(failed, fmt.Errorf("replan goal %s: %w", id, err))
-				continue
-			}
-			report.Replanned++
-		}
-		return len(ids) == m.Batch, nil
-	})
-	return errors.Join(append(failed, err)...)
-}
-
-// retain deletes what is past its retention and records how much is left.
-func (m *Maintainer) retain(ctx context.Context, now time.Time, report *Report) error {
-	before := now.Add(-keepFor)
-	err := m.step(ctx, "retain", func(func() bool) (bool, error) {
-		deleted, more, err := m.Retention.DeleteExpired(ctx, before, m.Batch)
-		report.Deleted += deleted
-		return more, err
-	})
-	if err != nil {
+// republish hands on a check-in again. Its wait starts anew, so an outage does not
+// add a message for it every hour.
+func (m *Maintainer) republish(ctx context.Context, c *models.Checkin) error {
+	if err := m.Planner.handOn(ctx, c); err != nil {
 		return err
 	}
-	if report.Remaining, err = m.Retention.CountExpired(ctx, before); err != nil {
-		return err
+	return m.Planner.Checkins.TouchIngest(ctx, c.GetID(), c.Version)
+}
+
+// rearm gives a check-in a new timer for now. It stays the message it was.
+func (m *Maintainer) rearm(ctx context.Context, c *models.Checkin, now time.Time) error {
+	err := m.Planner.place(ctx, c, c.AgreedAt, now)
+	if errors.Is(err, repository.ErrConflict) {
+		return nil // someone dealt with it meanwhile
 	}
-	m.backlog.Record(ctx, report.Remaining)
-	return nil
+	return err
+}
+
+// replan goes over a goal's check-ins. One that fails waits behind the others, so
+// that it does not stop them.
+func (m *Maintainer) replan(ctx context.Context, mark *models.PendingPlan) error {
+	err := m.Planner.PlanGoal(ctx, mark.GoalID)
+	if err == nil {
+		return nil
+	}
+	util.Log(ctx).WithError(err).Error("could not plan check-ins; the next maintenance will",
+		"goal_id", mark.GoalID)
+	return m.Planner.Pending.Postpone(ctx, mark.GoalID, mark.EventID)
 }

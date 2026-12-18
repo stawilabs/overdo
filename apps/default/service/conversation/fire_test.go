@@ -504,7 +504,8 @@ func (s *InboundSuite) TestMessageIDBelongsToTheAgreedTime() {
 		// An hour later its timer counts as lost.
 		require.NoError(t, e.repos.Checkin.MarkIngested(e.ctx, c.GetID(), c.Version))
 		e.now = at.Add(61 * time.Minute)
-		e.maintain()
+		_, err = e.maintainer(0).Run(e.ctx) // once: for the database it is still today
+		require.NoError(t, err)
 		c = e.stored(c)
 		require.EqualValues(t, 2, c.Version)
 		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))

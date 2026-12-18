@@ -122,9 +122,10 @@ From there Overdo sends the message, sets a later timer, or drops it:
 - Someone who said "stop", or whose timezone is unknown, gets nothing, and their timers end. "resume" or setting the
   timezone plans new ones.
 
-Once an hour Trustage calls `POST /internal/jobs/maintenance`, which hands on check-ins that got lost, plans missing ones,
-and deletes messages, finished check-ins and usage counts older than 30 days. The metric `overdo_retention_backlog` is what
-a pass left over.
+Once an hour Trustage calls `POST /internal/jobs/maintenance`, which queues maintenance: it hands on check-ins that got
+lost, plans those that could not be planned, and deletes messages, finished check-ins and usage counts older than 30 days.
+Each job does one batch of each and queues the next one while there is more. The metric `overdo_maintenance_backlog` is
+what the last batch left, by `step`.
 
 The setup process (argument `setup`, not `migrate`) registers the message templates
 (`apps/default/service/conversation/templates`) with the notification service, then the workflows

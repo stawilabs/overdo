@@ -127,7 +127,7 @@ func main() {
 			Planner: planner,
 		}
 		runtimeOpts = append(runtimeOpts,
-			serveConversations(ctx, &cfg, repos, svc.QueueManager(), mux, deps)...)
+			serveConversations(ctx, &cfg, repos, svc, mux, deps)...)
 	}
 	svc.Init(ctx, runtimeOpts...)
 
@@ -175,7 +175,7 @@ func planCheckins(
 	}
 	planner := conversation.NewPlanner(conversation.PlannerDeps{
 		Goals: repos.Goal, Events: repos.Event, Preferences: repos.UserPreferences,
-		Checkins: repos.Checkin, Queue: publisher,
+		Checkins: repos.Checkin, Pending: repos.PendingPlan, Queue: publisher,
 	})
 	repos.Event = repository.NewObservedEventRepository(repos.Event, planner)
 	repos.UserPreferences = repository.NewObservedPreferencesRepository(repos.UserPreferences, planner)
@@ -254,7 +254,7 @@ func serveConversations(
 	ctx context.Context,
 	cfg *appconfig.Config,
 	repos *repository.Repositories,
-	publisher conversation.Publisher,
+	svc *frame.Service,
 	mux *http.ServeMux,
 	deps conversation.InboundDeps,
 ) []frame.Option {
@@ -266,15 +266,15 @@ func serveConversations(
 		Planner: deps.Planner, Goals: deps.Goals, Conversations: repos.Conversation, States: repos.State,
 		Usage: repos.LLMUsage, Messenger: deps.Messenger,
 	})
-	handlers.NewJobsHandler(
-		conversation.NewJobs(publisher),
-		conversation.NewMaintainer(conversation.MaintainerDeps{Planner: deps.Planner, Retention: repos.Retention}),
-		cfg.JobCallers,
-	).RegisterRoutes(mux)
+	maintainer := conversation.NewMaintainer(conversation.MaintainerDeps{
+		Planner: deps.Planner, Retention: repos.Retention, Workers: svc.WorkManager(),
+	})
+	jobs := conversation.NewJobs(svc.QueueManager())
+	handlers.NewJobsHandler(jobs, cfg.JobCallers).RegisterRoutes(mux)
 	return slices.Concat(
 		conversation.SubscriberOptions(cfg.QueueConversationInboundURI, conversation.NewInboundHandler(deps)),
 		conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, cfg, repos)),
-		conversation.JobQueueOptions(cfg.QueueJobsURI, conversation.NewJobWorker(firer)),
+		conversation.JobQueueOptions(cfg.QueueJobsURI, conversation.NewJobWorker(firer, maintainer, jobs)),
 	)
 }
 

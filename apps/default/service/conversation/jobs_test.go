@@ -41,6 +41,9 @@ func TestFireIsQueued(t *testing.T) {
 		require.Equal(t, []string{"overdo.jobs"}, broker.refs)
 		require.Equal(t, []conversation.Job{{Kind: "fire", CheckinID: "c1", Version: 3}}, broker.jobs)
 
+		require.NoError(t, conversation.NewJobs(broker).QueueMaintenance(t.Context()))
+		require.Equal(t, conversation.Job{Kind: "maintain"}, broker.jobs[1])
+
 		// Trustage calls up to three times and waits 30 seconds for all of them.
 		start := time.Now()
 		broker.failures = 1000
@@ -69,7 +72,7 @@ func (f *slowFirer) Fire(_ context.Context, id string, _ uint) (string, error) {
 func TestJobWorkerFires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		firer := &slowFirer{failures: 2}
-		worker := conversation.NewJobWorker(firer)
+		worker := conversation.NewJobWorker(firer, nil, nil)
 		handle := func(body string) error { return worker.Handle(t.Context(), nil, []byte(body)) }
 		require.NoError(t, handle(`{"kind":"fire","checkin_id":"c1","version":3}`), "a short outage is ridden out")
 		require.Equal(t, []string{"c1", "c1", "c1"}, firer.calls)
@@ -90,6 +93,48 @@ func TestJobWorkerFires(t *testing.T) {
 			require.Less(t, time.Since(start), 51*time.Second)
 			require.Greater(t, time.Since(start), 15*time.Second)
 		}
+	})
+}
+
+// upkeep makes passes that report what it is given, then fails if told so.
+type upkeep struct {
+	more int
+	err  error
+}
+
+func (u *upkeep) Run(context.Context) (conversation.Report, error) {
+	u.more--
+	return conversation.Report{More: u.more >= 0}, u.err
+}
+
+// Maintenance goes on as one job at a time, so that check-ins get their turn.
+func TestMaintenanceQueuesWhatIsLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broker, work := &flakyPublisher{}, &upkeep{more: 2}
+		worker := conversation.NewJobWorker(nil, work, conversation.NewJobs(broker))
+		pass := func() error { return worker.Handle(t.Context(), nil, []byte(`{"kind":"maintain"}`)) }
+		for want := 1; want <= 2; want++ {
+			require.NoError(t, pass())
+			require.Len(t, broker.jobs, want)
+			require.Equal(t, conversation.Job{Kind: "maintain"}, broker.jobs[want-1])
+		}
+		require.NoError(t, pass())
+		require.Len(t, broker.jobs, 2, "done")
+
+		// Another hour has its own; jobs that failed must not pile up.
+		work.err = errDatabase
+		require.NoError(t, pass())
+		require.Len(t, broker.jobs, 2)
+		work.more = 1
+		require.NoError(t, pass(), "the other steps go on")
+		require.Len(t, broker.jobs, 3)
+
+		work.more, broker.failures = 1, 1000
+		require.ErrorIs(t, pass(), errBroker)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, worker.Handle(ctx, nil, []byte(`{"kind":"maintain"}`)), context.Canceled,
+			"a pass cut short by a shutdown comes back")
 	})
 }
 

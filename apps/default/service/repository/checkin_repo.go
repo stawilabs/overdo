@@ -44,11 +44,15 @@ type CheckinRepository interface {
 	// StuckIngests returns scheduled check-ins of any user that have been
 	// waiting to reach Trustage since before olderThan, oldest first.
 	StuckIngests(ctx context.Context, olderThan time.Time, limit int) ([]*models.Checkin, error)
+	// CountStuck returns how many StuckIngests has in all.
+	CountStuck(ctx context.Context, olderThan time.Time) (int64, error)
 	// TouchIngest restarts the wait of a version that was handed on again.
 	TouchIngest(ctx context.Context, id string, version uint) error
 	// Overdue returns check-ins of any user that Trustage has had the timer of
 	// and that are still scheduled though due before dueBefore, oldest first.
 	Overdue(ctx context.Context, dueBefore time.Time, limit int) ([]*models.Checkin, error)
+	// CountOverdue returns how many Overdue has in all.
+	CountOverdue(ctx context.Context, dueBefore time.Time) (int64, error)
 }
 
 type checkinRepository struct {
@@ -198,14 +202,23 @@ func (r *checkinRepository) StuckIngests(
 	limit int,
 ) ([]*models.Checkin, error) {
 	var rows []*models.Checkin
-	err := r.Pool().DB(ctx, false).
-		Where("ingest_status = ? AND modified_at < ?", models.IngestPending, olderThan).
-		Where("status = ? AND deleted_at IS NULL", models.CheckinScheduled).
-		Order("modified_at").Limit(limit).Find(&rows).Error
+	err := r.stuck(ctx, olderThan).Order("modified_at").Limit(limit).Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("find stuck check-ins: %w", err)
 	}
 	return rows, nil
+}
+
+func (r *checkinRepository) stuck(ctx context.Context, olderThan time.Time) *gorm.DB {
+	return r.scheduled(ctx).Where("ingest_status = ? AND modified_at < ?", models.IngestPending, olderThan)
+}
+
+func (r *checkinRepository) CountStuck(ctx context.Context, olderThan time.Time) (int64, error) {
+	var n int64
+	if err := r.stuck(ctx, olderThan).Count(&n).Error; err != nil {
+		return 0, fmt.Errorf("count stuck check-ins: %w", err)
+	}
+	return n, nil
 }
 
 func (r *checkinRepository) TouchIngest(ctx context.Context, id string, version uint) error {
@@ -223,12 +236,21 @@ func (r *checkinRepository) Overdue(
 	limit int,
 ) ([]*models.Checkin, error) {
 	var rows []*models.Checkin
-	err := r.Pool().DB(ctx, false).
-		Where("status = ? AND due_at < ?", models.CheckinScheduled, dueBefore).
-		Where("ingest_status = ? AND deleted_at IS NULL", models.IngestDone).
-		Order("due_at").Limit(limit).Find(&rows).Error
+	err := r.overdue(ctx, dueBefore).Order("due_at").Limit(limit).Find(&rows).Error
 	if err != nil {
 		return nil, fmt.Errorf("find overdue check-ins: %w", err)
 	}
 	return rows, nil
+}
+
+func (r *checkinRepository) overdue(ctx context.Context, dueBefore time.Time) *gorm.DB {
+	return r.scheduled(ctx).Where("due_at < ? AND ingest_status = ?", dueBefore, models.IngestDone)
+}
+
+func (r *checkinRepository) CountOverdue(ctx context.Context, dueBefore time.Time) (int64, error) {
+	var n int64
+	if err := r.overdue(ctx, dueBefore).Count(&n).Error; err != nil {
+		return 0, fmt.Errorf("count overdue check-ins: %w", err)
+	}
+	return n, nil
 }

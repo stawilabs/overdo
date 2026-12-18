@@ -12,7 +12,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"stawi.org/overdo/apps/default/service/business"
-	"stawi.org/overdo/apps/default/service/conversation"
 )
 
 func TestRequestsWithoutSubjectAreRejected(t *testing.T) {
@@ -95,14 +94,14 @@ func (f *fakeJobs) QueueFire(_ context.Context, id string, version uint) error {
 	return f.err
 }
 
-func (f *fakeJobs) Run(context.Context) (conversation.Report, error) {
+func (f *fakeJobs) QueueMaintenance(context.Context) error {
 	f.runs++
-	return conversation.Report{Deleted: 3, Republished: 2, Replanned: 1, Remaining: 9}, f.err
+	return f.err
 }
 
 func callJob(jobs *fakeJobs, claims *security.AuthenticationClaims, path, body string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
-	NewJobsHandler(jobs, jobs, []string{"service_trustage"}).RegisterRoutes(mux)
+	NewJobsHandler(jobs, []string{"service_trustage"}).RegisterRoutes(mux)
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 	if claims != nil {
 		req = req.WithContext(claims.ClaimsToContext(req.Context()))
@@ -152,7 +151,7 @@ func TestJobRequestsAndReplies(t *testing.T) {
 		}
 	}
 	rec := callJob(&fakeJobs{}, trustage, "/internal/jobs/maintenance", "")
-	require.JSONEq(t, `{"deleted":3,"republished":2,"replanned":1}`, rec.Body.String())
+	require.JSONEq(t, `{"result":"queued"}`, rec.Body.String())
 
 	// Trustage repeats a call at once only when it got a 502, 503 or 504.
 	for _, err := range []error{business.ErrNotFound, business.ErrConflict, errors.New("secret detail")} {

@@ -18,8 +18,11 @@ import (
 // job until it is done.
 const JobQueue = "overdo.jobs"
 
-// jobFire is the kind of job that fires a check-in.
-const jobFire = "fire"
+// The kinds of jobs.
+const (
+	jobFire     = "fire"     // fire a check-in
+	jobMaintain = "maintain" // make a maintenance pass
+)
 
 // queueRetryFor is how long a request tries to queue a job. Trustage may make
 // the request three times, and waits 30 seconds in all.
@@ -44,6 +47,11 @@ func (j *Jobs) QueueFire(ctx context.Context, checkinID string, version uint) er
 	return j.publish(ctx, Job{Kind: jobFire, CheckinID: checkinID, Version: version})
 }
 
+// QueueMaintenance has a maintenance pass made.
+func (j *Jobs) QueueMaintenance(ctx context.Context) error {
+	return j.publish(ctx, Job{Kind: jobMaintain})
+}
+
 func (j *Jobs) publish(ctx context.Context, job Job) error {
 	err := retry(ctx, queueRetryFor, job.Kind, func() error { return j.queue.Publish(ctx, JobQueue, job) })
 	if err != nil {
@@ -57,11 +65,21 @@ type CheckinFirer interface {
 	Fire(ctx context.Context, checkinID string, version uint) (string, error)
 }
 
-type jobWorker struct{ firer CheckinFirer }
+// MaintenanceRunner makes one bounded maintenance pass.
+type MaintenanceRunner interface {
+	Run(ctx context.Context) (Report, error)
+}
 
-// NewJobWorker returns the worker that does what is on JobQueue.
-func NewJobWorker(firer CheckinFirer) queue.SubscribeWorker {
-	return &jobWorker{firer: firer}
+type jobWorker struct {
+	firer  CheckinFirer
+	upkeep MaintenanceRunner
+	jobs   *Jobs
+}
+
+// NewJobWorker returns the worker that does what is on JobQueue. It puts what is
+// left of maintenance back on it through jobs.
+func NewJobWorker(firer CheckinFirer, upkeep MaintenanceRunner, jobs *Jobs) queue.SubscribeWorker {
+	return &jobWorker{firer: firer, upkeep: upkeep, jobs: jobs}
 }
 
 // Handle implements queue.SubscribeWorker.
@@ -70,10 +88,31 @@ func (w *jobWorker) Handle(ctx context.Context, _ map[string]string, body []byte
 	if err := json.Unmarshal(body, &job); err != nil {
 		return fmt.Errorf("job: %w", queue.ErrDecode)
 	}
-	if job.Kind != jobFire || job.CheckinID == "" {
-		return fmt.Errorf("job of kind %q: %w", job.Kind, queue.ErrDecode)
+	switch {
+	case job.Kind == jobFire && job.CheckinID != "":
+		return retry(ctx, appconfig.JobRetryFor, job.CheckinID, func() error { return w.fire(ctx, job) })
+	case job.Kind == jobMaintain:
+		return w.maintain(ctx)
 	}
-	return retry(ctx, appconfig.JobRetryFor, job.CheckinID, func() error { return w.fire(ctx, job) })
+	return fmt.Errorf("job of kind %q: %w", job.Kind, queue.ErrDecode)
+}
+
+// maintain makes one pass and, while there is more to do, has another follow. The
+// next one goes behind the check-ins that are waiting, and there is one at a time.
+// What fails is left to the next hour, not redelivered: it would be one more job
+// each hour of an outage.
+func (w *jobWorker) maintain(ctx context.Context) error {
+	report, err := w.upkeep.Run(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		util.Log(ctx).WithError(err).Error("maintenance failed; the next one goes on")
+	}
+	if !report.More {
+		return nil
+	}
+	return w.jobs.QueueMaintenance(ctx)
 }
 
 func (w *jobWorker) fire(ctx context.Context, job Job) error {

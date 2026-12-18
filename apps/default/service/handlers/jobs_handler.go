@@ -9,19 +9,14 @@ import (
 
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/util"
-
-	"stawi.org/overdo/apps/default/service/conversation"
 )
 
 // JobQueue takes the work that a request starts.
 type JobQueue interface {
 	// QueueFire has one version of a check-in fired.
 	QueueFire(ctx context.Context, checkinID string, version uint) error
-}
-
-// MaintenanceRunner makes one maintenance pass.
-type MaintenanceRunner interface {
-	Run(ctx context.Context) (conversation.Report, error)
+	// QueueMaintenance has maintenance done until there is none left to do.
+	QueueMaintenance(ctx context.Context) error
 }
 
 // JobsHandler serves what Trustage calls. Trustage calls once. Only its HTTP
@@ -29,13 +24,12 @@ type MaintenanceRunner interface {
 // ours is a 503.
 type JobsHandler struct {
 	jobs    JobQueue
-	upkeep  MaintenanceRunner
 	callers []string
 }
 
 // NewJobsHandler creates a jobs handler for the services named in callers.
-func NewJobsHandler(jobs JobQueue, upkeep MaintenanceRunner, callers []string) *JobsHandler {
-	return &JobsHandler{jobs: jobs, upkeep: upkeep, callers: callers}
+func NewJobsHandler(jobs JobQueue, callers []string) *JobsHandler {
+	return &JobsHandler{jobs: jobs, callers: callers}
 }
 
 // RegisterRoutes registers the job routes on mux.
@@ -72,18 +66,17 @@ func (h *JobsHandler) Fire(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"result": "queued"})
 }
 
-// Maintain makes one maintenance pass.
+// Maintain queues maintenance.
 func (h *JobsHandler) Maintain(w http.ResponseWriter, r *http.Request) {
 	if !h.allowed(w, r) {
 		return
 	}
-	report, err := h.upkeep.Run(r.Context())
-	if err != nil {
-		util.Log(r.Context()).WithError(err).Error("maintenance failed")
+	if err := h.jobs.QueueMaintenance(r.Context()); err != nil {
+		util.Log(r.Context()).WithError(err).Error("could not queue maintenance")
 		writeError(w, http.StatusServiceUnavailable, "try again")
 		return
 	}
-	writeJSON(w, http.StatusOK, report)
+	writeJSON(w, http.StatusOK, map[string]string{"result": "queued"})
 }
 
 // allowed answers 403 to anyone but the configured services. The internal role

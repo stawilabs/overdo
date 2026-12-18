@@ -33,9 +33,30 @@ CREATE TABLE IF NOT EXISTS checkins (
 CREATE UNIQUE INDEX IF NOT EXISTS checkins_user_goal_kind_slot_uq ON checkins (user_id, goal_id, kind, slot_key);
 CREATE INDEX IF NOT EXISTS checkins_ingest_modified_idx ON checkins (ingest_status, modified_at);
 -- What hourly maintenance reads: finished and overdue check-ins, old messages and
--- usage counts, and the goals that something happened to lately.
+-- usage counts.
 CREATE INDEX IF NOT EXISTS checkins_status_modified_idx ON checkins (status, modified_at);
 CREATE INDEX IF NOT EXISTS checkins_status_due_idx ON checkins (status, due_at);
 CREATE INDEX IF NOT EXISTS conversation_turns_created_idx ON conversation_turns (created_at);
 CREATE INDEX IF NOT EXISTS llm_usage_day_idx ON llm_usage (day);
-CREATE INDEX IF NOT EXISTS events_created_idx ON events (created_at);
+
+-- Goals whose check-ins have yet to be planned for what happened to them last. A
+-- row is stored with the event and deleted once they are. It is a table of its
+-- own because an index on goals would have to be built while goals is in use.
+CREATE TABLE IF NOT EXISTS pending_plans (
+    id            VARCHAR(50)  PRIMARY KEY,
+    tenant_id     VARCHAR(50)  NOT NULL,
+    partition_id  VARCHAR(50)  NOT NULL DEFAULT '',
+    access_id     VARCHAR(50)  NOT NULL DEFAULT '',
+    goal_id       VARCHAR(50)  NOT NULL,
+    event_id      VARCHAR(50)  NOT NULL,
+    pending_at    TIMESTAMPTZ  NOT NULL,
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    modified_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by    VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by   VARCHAR(50)  NOT NULL DEFAULT '',
+    deleted_at    TIMESTAMPTZ,
+    version       BIGINT       NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS pending_plans_goal_uq ON pending_plans (goal_id);
+CREATE INDEX IF NOT EXISTS pending_plans_pending_idx ON pending_plans (pending_at);
