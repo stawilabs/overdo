@@ -15,6 +15,7 @@ import (
 
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/conversation"
 	"stawi.org/overdo/apps/default/service/handlers"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
@@ -91,6 +92,10 @@ func main() {
 	if calSvc != nil {
 		handlers.NewCalendarHandler(calSvc).RegisterRoutes(mux)
 	}
+	if cfg.ConversationsEnabled {
+		starter := buildStarter(ctx, &cfg, repos, prefsSvc)
+		handlers.NewConversationHandler(starter).RegisterRoutes(mux)
+	}
 
 	authenticator := svc.SecurityManager().GetAuthenticator(ctx)
 	svc.Init(ctx,
@@ -145,4 +150,25 @@ func buildCalendarService(
 		business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
 		cfg.SchedulerSearchWindowDays,
 	)
+}
+
+// buildStarter wires the conversation starter to the notification service.
+func buildStarter(
+	ctx context.Context,
+	cfg *appconfig.Config,
+	repos *repository.Repositories,
+	prefsSvc *business.PreferencesService,
+) *conversation.Starter {
+	routes, err := cfg.ChannelRouteMap()
+	if err != nil {
+		util.Log(ctx).WithError(err).Fatal("invalid channel routes")
+	}
+	notifier, err := conversation.NewNotificationClient(
+		ctx, cfg, cfg.NotificationServiceURI, cfg.NotificationHTTPTimeout)
+	if err != nil {
+		util.Log(ctx).WithError(err).Fatal("failed to create notification client")
+	}
+	messenger := conversation.NewMessenger(notifier, routes, cfg.DefaultChannel)
+	return conversation.NewStarter(
+		repos.Conversation, repos.State, prefsSvc, messenger, routes, cfg.DefaultChannel)
 }

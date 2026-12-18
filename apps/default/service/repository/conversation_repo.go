@@ -29,6 +29,10 @@ type ConversationRepository interface {
 	// alone. c is filled with the stored row.
 	Upsert(ctx context.Context, c *models.Conversation) error
 	SetChannel(ctx context.Context, userID, channel string) error
+	// ClaimWelcomeMessageID stores id as the welcome message id unless one is
+	// already stored, and returns the id that is stored: id when this call
+	// won, the earlier one otherwise. Concurrent callers all get the same id.
+	ClaimWelcomeMessageID(ctx context.Context, userID, id string) (string, error)
 	// SetStatus sets the status and, with it, when a pause ends (nil clears it).
 	SetStatus(ctx context.Context, userID, status string, pausedUntil *time.Time) error
 }
@@ -82,6 +86,26 @@ func (r *conversationRepository) Upsert(ctx context.Context, c *models.Conversat
 
 func (r *conversationRepository) SetChannel(ctx context.Context, userID, channel string) error {
 	return r.update(ctx, userID, map[string]any{"channel": channel})
+}
+
+func (r *conversationRepository) ClaimWelcomeMessageID(ctx context.Context, userID, id string) (string, error) {
+	res := r.Pool().DB(ctx, false).Table(models.Conversation{}.TableName()).
+		Where("user_id = ? AND welcome_message_id = '' AND deleted_at IS NULL", userID).
+		Updates(map[string]any{"welcome_message_id": id, columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return "", fmt.Errorf("claim welcome message id: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return id, nil
+	}
+	c, err := r.Get(ctx, userID)
+	if err != nil {
+		return "", err
+	}
+	if c.WelcomeMessageID == "" {
+		return "", fmt.Errorf("claim welcome message id: %w", ErrConflict)
+	}
+	return c.WelcomeMessageID, nil
 }
 
 func (r *conversationRepository) SetStatus(
