@@ -63,10 +63,23 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 | `OAUTH2_SERVICE_CLIENT_SECRET` | Only with the two `client_secret` methods |
 | `NOTIFICATION_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
 | `CHANNEL_ROUTES`, `DEFAULT_CHANNEL` | Notification route per channel (`chat=overdo-chat`), and the fallback channel (`chat`) |
-| `QUEUE_CONVERSATION_INBOUND_URI` | Queue that the `overdo-in` route publishes to; `mem://` is refused in staging and production |
+| `QUEUE_CONVERSATION_INBOUND_URI` | Queue that the `overdo-in` route publishes to; see below; `mem://` is refused in staging and production |
 | `CONVERSATION_PARTITIONS` | `<tenant>/<partition>` pairs messages are accepted from; others are dropped |
 | `CONVERSATION_INBOUND_LIMIT`, `CONVERSATION_INBOUND_WINDOW` | Messages per person per window (`20` per `10m`) |
 | `LLM_DAILY_CALLS_PER_USER` | Model calls per person per day, shared with the API (`30` when conversations are on) |
 
-Give the inbound consumer an `ack_wait` of 5 minutes: longer than the 3-minute lease a replica holds on a message, so
-that a message whose replica crashed can be taken over when it is redelivered.
+A complete inbound queue URI for NATS:
+
+```text
+nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1
+```
+
+Overdo itself retries a message for about 30 seconds, which covers short problems. After that the queue brings it back:
+after 5 minutes, then 15, then every hour, for as long as it takes, so a longer outage loses no message and no reply.
+NATS takes `ack_wait` from the first `consumer_backoff` step. In staging and production a `nats://` URI is refused
+unless it has `jetstream=true`, a `consumer_durable_name`, `consumer_backoff` steps of 5 minutes or more, and
+`consumer_max_deliver=-1`.
+
+Each person's messages are worked on one at a time. If one is cut short, the person's next message finishes it first, up to
+10 minutes later.
+An old message that comes back after a newer one was applied is not applied; the person is asked to try again.

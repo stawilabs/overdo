@@ -4,6 +4,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -234,6 +236,44 @@ func (c *Config) validateConversations() []error {
 		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI is required when conversations are enabled"))
 	case strings.HasPrefix(uri, "mem://") && c.inDeployedEnvironment():
 		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI must not be mem:// in staging or production"))
+	case strings.HasPrefix(uri, "nats://") && c.inDeployedEnvironment():
+		errs = append(errs, validateInboundNATS(uri)...)
+	}
+	return errs
+}
+
+// minInboundBackoff is how long the inbound queue has to wait before it
+// delivers a message again. It is also the consumer's ack_wait, so it must be
+// longer than the 3 minutes a delivery may work on a message unchecked.
+const minInboundBackoff = 5 * time.Minute
+
+// validateInboundNATS checks that the consumer uri describes loses no message:
+// it outlives a restart, waits between deliveries, and never gives up. NATS
+// defaults to none of the first two. Errors leave out the URI, which may hold a
+// password.
+func validateInboundNATS(uri string) []error {
+	const name = "QUEUE_CONVERSATION_INBOUND_URI"
+	u, err := url.Parse(uri)
+	if err != nil {
+		return []error{errors.New(name + " is not a valid URI")}
+	}
+	var errs []error
+	q := u.Query()
+	if on, parseErr := strconv.ParseBool(q.Get("jetstream")); parseErr != nil || !on {
+		errs = append(errs, errors.New(name+" needs jetstream=true in staging or production"))
+	}
+	if q.Get("consumer_durable_name") == "" {
+		errs = append(errs, errors.New(name+" needs a consumer_durable_name in staging or production"))
+	}
+	for _, wait := range strings.Split(q.Get("consumer_backoff"), ",") {
+		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minInboundBackoff {
+			errs = append(errs, fmt.Errorf(
+				"%s needs a consumer_backoff of at least %s at every step, such as 5m,15m,1h", name, minInboundBackoff))
+			break
+		}
+	}
+	if q.Get("consumer_max_deliver") != "-1" {
+		errs = append(errs, errors.New(name+" needs consumer_max_deliver=-1, so that no message is given up"))
 	}
 	return errs
 }

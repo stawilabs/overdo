@@ -2,6 +2,7 @@ package config
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -46,7 +47,7 @@ func TestValidateConversations(t *testing.T) {
 
 	cfg.ServiceEnvironment = "production"
 	require.ErrorContains(t, cfg.ValidateRuntime(), "mem://")
-	cfg.QueueConversationInboundURI = "nats://x"
+	cfg.QueueConversationInboundURI = durableURI
 	require.NoError(t, cfg.ValidateRuntime())
 
 	cfg.DefaultChannel = "voice"
@@ -62,12 +63,60 @@ func TestValidateConversations(t *testing.T) {
 	require.NoError(t, cfg.ValidateRuntime(), "disabled conversations need no settings")
 }
 
+const durableURI = "nats://svc:secret@nats:4222?jetstream=true&subject=in&stream_name=IN" +
+	"&consumer_durable_name=overdo&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1"
+
+// A reply must survive an outage of any length, so the queue has to keep the
+// message and wait between deliveries.
+func TestDeployedInboundQueueKeepsMessages(t *testing.T) {
+	cfg := conversationsConfig()
+	cfg.ServiceEnvironment = "production"
+	require.NoError(t, cfg.ValidateRuntime())
+	cfg.QueueConversationInboundURI = "gcppubsub://projects/p/subscriptions/s"
+	require.NoError(t, cfg.ValidateRuntime(), "other brokers are configured elsewhere")
+
+	for name, tt := range map[string]struct{ old, new, want string }{
+		"plain nats":       {"jetstream=true&", "", "jetstream=true"},
+		"jetstream off":    {"jetstream=true", "jetstream=false", "jetstream=true"},
+		"ephemeral":        {"&consumer_durable_name=overdo", "", "consumer_durable_name"},
+		"no backoff":       {"&consumer_backoff=5m,15m,1h", "", "consumer_backoff"},
+		"short first wait": {"5m,", "30s,", "consumer_backoff"},
+		"short later wait": {"15m", "1m", "consumer_backoff"},
+		"not a duration":   {"15m", "soon", "consumer_backoff"},
+		"default limit":    {"&consumer_max_deliver=-1", "", "consumer_max_deliver=-1"},
+		"a limit":          {"max_deliver=-1", "max_deliver=10", "consumer_max_deliver=-1"},
+		"unreadable":       {"nats:4222", "nats:42 22", "not a valid URI"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Contains(t, durableURI, tt.old)
+			bad := conversationsConfig()
+			bad.QueueConversationInboundURI = strings.Replace(durableURI, tt.old, tt.new, 1)
+			require.NoError(t, bad.ValidateRuntime(), "anything goes in development")
+			bad.ServiceEnvironment = "staging"
+			err := bad.ValidateRuntime()
+			require.ErrorContains(t, err, tt.want)
+			require.NotContains(t, err.Error(), "secret")
+		})
+	}
+}
+
+// The URI people copy from the README must be one the service accepts.
+func TestDocumentedInboundURIIsAccepted(t *testing.T) {
+	readme, err := os.ReadFile("../../../README.md")
+	require.NoError(t, err)
+	cfg := conversationsConfig()
+	cfg.ServiceEnvironment = "production"
+	cfg.QueueConversationInboundURI = regexp.MustCompile(`nats://\S+`).FindString(string(readme))
+	require.NotEmpty(t, cfg.QueueConversationInboundURI)
+	require.NoError(t, cfg.ValidateRuntime())
+}
+
 func conversationsConfig() Config {
 	return Config{
 		LLMAPIKey: "k", LLMModel: "m", LLMRequestTimeout: 1, SchedulerSearchWindowDays: 7,
 		ConversationsEnabled: true, NotificationServiceURI: "https://notify", NotificationHTTPTimeout: 1,
 		ChannelRoutes: "chat=overdo-chat", DefaultChannel: "chat",
-		QueueConversationInboundURI: "nats://x", ConversationInboundLimit: 20, ConversationInboundWindow: 1,
+		QueueConversationInboundURI: durableURI, ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
 	}
 }
