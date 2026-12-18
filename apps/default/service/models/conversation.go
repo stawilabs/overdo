@@ -1,0 +1,82 @@
+package models
+
+import (
+	"time"
+
+	"github.com/pitabwire/frame/v3/data"
+	"gorm.io/datatypes"
+)
+
+// Conversation statuses.
+const (
+	ConversationActive  = "active"
+	ConversationStopped = "stopped"
+)
+
+// Turn statuses.
+const (
+	TurnReceived = "received"
+	TurnApplied  = "applied"
+	TurnReplied  = "replied"
+	TurnDropped  = "dropped"
+	TurnDeferred = "deferred"
+)
+
+// Conversation is the one chat a user has with Overdo.
+type Conversation struct {
+	data.BaseModel `gorm:"embedded"`
+
+	UserID           string     `gorm:"column:user_id;not null;uniqueIndex"`
+	Channel          string     `gorm:"column:channel;not null;default:''"`
+	Status           string     `gorm:"column:status;not null;default:active"`
+	PausedUntil      *time.Time `gorm:"column:paused_until"`
+	WelcomeMessageID string     `gorm:"column:welcome_message_id;not null;default:''"`
+}
+
+// TableName returns the database table name.
+func (Conversation) TableName() string { return "conversations" }
+
+// Turn is one inbound message and what Overdo did with it. MessageID is the
+// notification id, so a redelivered message finds its turn instead of making another.
+type Turn struct {
+	data.BaseModel `gorm:"embedded"`
+
+	MessageID      string    `gorm:"column:message_id;not null;uniqueIndex"`
+	UserID         string    `gorm:"column:user_id;not null;index:conversation_turns_user_created_idx,priority:1"`
+	Channel        string    `gorm:"column:channel;not null;default:''"`
+	Status         string    `gorm:"column:status;not null;default:received"`
+	LeasedUntil    time.Time `gorm:"column:leased_until;not null"`
+	Intent         string    `gorm:"column:intent;not null;default:''"`
+	ReplyMessageID string    `gorm:"column:reply_message_id;not null;default:''"`
+	ReplyText      string    `gorm:"column:reply_text;not null;default:''"`
+}
+
+// TableName returns the database table name.
+func (Turn) TableName() string { return "conversation_turns" }
+
+// ConversationState is the coach's working memory for a conversation. The
+// embedded BaseModel.Version is its optimistic-concurrency version: a save
+// succeeds only against the version it read.
+type ConversationState struct {
+	data.BaseModel `gorm:"embedded"`
+
+	UserID      string         `gorm:"column:user_id;not null;uniqueIndex"`
+	FocusGoalID string         `gorm:"column:focus_goal_id;not null;default:''"`
+	Awaiting    string         `gorm:"column:awaiting;not null;default:''"`
+	Turns       datatypes.JSON `gorm:"column:turns;type:jsonb;not null;default:'[]'"`
+}
+
+// TableName returns the database table name.
+func (ConversationState) TableName() string { return "conversation_states" }
+
+// LLMUsage counts a user's LLM calls on one UTC day.
+type LLMUsage struct {
+	data.BaseModel `gorm:"embedded"`
+
+	UserID string    `gorm:"column:user_id;not null;uniqueIndex:llm_usage_user_day_uq,priority:1"`
+	Day    time.Time `gorm:"column:day;type:date;not null;uniqueIndex:llm_usage_user_day_uq,priority:2"`
+	Calls  int       `gorm:"column:calls;not null;default:0"`
+}
+
+// TableName returns the database table name.
+func (LLMUsage) TableName() string { return "llm_usage" }

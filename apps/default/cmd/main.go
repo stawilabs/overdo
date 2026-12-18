@@ -77,8 +77,10 @@ func main() {
 	}
 
 	goalSvc := business.NewGoalService(repos.Goal, repos.Event)
-	coachSvc := business.NewCoachService(repos.Event, repos.Goal, coach, scheduler, cfg.LLMDailyCallsPerUser)
-	reviewSvc := business.NewReviewService(repos.Event, repos.Goal, coach, cfg.LLMDailyCallsPerUser)
+	coachSvc := business.NewCoachService(
+		repos.Event, repos.Goal, repos.LLMUsage, coach, scheduler, cfg.LLMDailyCallsPerUser,
+	)
+	reviewSvc := business.NewReviewService(repos.Event, repos.Goal, repos.LLMUsage, coach, cfg.LLMDailyCallsPerUser)
 	prefsSvc := business.NewPreferencesService(repos.UserPreferences)
 
 	mux := http.NewServeMux()

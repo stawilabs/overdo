@@ -117,23 +117,13 @@ const (
 	mediumEffortMinutes = 30
 	risingMomentumDays  = 3
 	steadyMomentumDays  = 7
-	quotaWindow         = 24 * time.Hour
 )
-
-// llmMeteredEvents are the events written exactly once per LLM call: one per
-// success (a review's call ends in a task.proposed) and coach.llm_failed per
-// failure, so calls that fail still count. Counting them enforces the per-user
-// daily quota without extra state.
-var llmMeteredEvents = []string{
-	models.EventTaskProposed,
-	models.EventEncouragementGenerated,
-	models.EventLLMFailed,
-}
 
 // CoachService coordinates between projections, events, and the LLM.
 type CoachService struct {
 	eventRepo  repository.EventRepository
 	goalRepo   repository.GoalRepository
+	usage      repository.LLMUsageRepository
 	coach      CoachProvider
 	scheduler  WorkScheduler
 	dailyQuota int
@@ -144,6 +134,7 @@ type CoachService struct {
 func NewCoachService(
 	eventRepo repository.EventRepository,
 	goalRepo repository.GoalRepository,
+	usage repository.LLMUsageRepository,
 	coach CoachProvider,
 	scheduler WorkScheduler,
 	dailyQuota int,
@@ -151,6 +142,7 @@ func NewCoachService(
 	return &CoachService{
 		eventRepo:  eventRepo,
 		goalRepo:   goalRepo,
+		usage:      usage,
 		coach:      coach,
 		scheduler:  scheduler,
 		dailyQuota: dailyQuota,
@@ -178,7 +170,7 @@ func (s *CoachService) ProposeNextAction(
 	if activeErr := requireActive(goal); activeErr != nil {
 		return nil, activeErr
 	}
-	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := reserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return nil, quotaErr
 	}
 
@@ -446,7 +438,7 @@ func (s *CoachService) GetEncouragement(ctx context.Context, userID, goalID stri
 	if err != nil {
 		return "", err
 	}
-	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := reserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return "", quotaErr
 	}
 
@@ -528,27 +520,29 @@ func assembleCoachInput(
 	}, nil
 }
 
-// checkQuota enforces the per-user rolling-24h LLM call limit.
-// llmFailed meters a failed LLM call against the user's quota and returns
-// ErrUnavailable. Metering is best effort: the caller gets the LLM error either way.
+// llmFailed records a failed LLM call and returns ErrUnavailable. The call
+// already counted against the quota when it was reserved. Recording is best
+// effort: the caller gets the LLM error either way.
 func llmFailed(ctx context.Context, eventRepo repository.EventRepository, userID, goalID, op string, err error) error {
 	util.Log(ctx).WithError(err).Error("LLM call failed", "operation", op, "goal_id", goalID)
 	if _, appendErr := appendGoalEvent(ctx, eventRepo, userID, goalID, models.EventLLMFailed,
 		map[string]string{"operation": op}); appendErr != nil {
-		util.Log(ctx).WithError(appendErr).Warn("could not meter failed LLM call")
+		util.Log(ctx).WithError(appendErr).Warn("could not record failed LLM call")
 	}
 	return fmt.Errorf("%w: %s: %w", ErrUnavailable, op, err)
 }
 
-func checkQuota(ctx context.Context, eventRepo repository.EventRepository, userID string, quota int) error {
+// reserveLLMCall takes one of the user's LLM calls for today (UTC) before the
+// call is made, so failed calls count too. Every LLM call goes through it.
+func reserveLLMCall(ctx context.Context, usage repository.LLMUsageRepository, userID string, quota int) error {
 	if quota <= 0 {
 		return nil
 	}
-	used, err := eventRepo.CountByUserTypesSince(ctx, userID, llmMeteredEvents, time.Now().Add(-quotaWindow))
+	ok, err := usage.Reserve(ctx, userID, time.Now().UTC(), quota)
 	if err != nil {
 		return fmt.Errorf("check llm quota: %w", err)
 	}
-	if used >= int64(quota) {
+	if !ok {
 		return fmt.Errorf("%w: daily coaching limit of %d reached", ErrRateLimited, quota)
 	}
 	return nil

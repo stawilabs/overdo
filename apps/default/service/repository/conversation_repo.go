@@ -1,0 +1,320 @@
+package repository
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
+	"github.com/pitabwire/frame/v3/workerpool"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+
+	"stawi.org/overdo/apps/default/service/models"
+)
+
+const (
+	columnMessageID  = "message_id"
+	columnStatus     = "status"
+	columnModifiedAt = "modified_at"
+)
+
+// ConversationRepository stores each user's conversation.
+type ConversationRepository interface {
+	// Get returns the user's conversation or a not-found error.
+	Get(ctx context.Context, userID string) (*models.Conversation, error)
+	// Upsert creates the conversation, or on an existing one records the
+	// channel the user last wrote from. Status, pause and welcome are left
+	// alone. c is filled with the stored row.
+	Upsert(ctx context.Context, c *models.Conversation) error
+	SetChannel(ctx context.Context, userID, channel string) error
+	// SetStatus sets the status and, with it, when a pause ends (nil clears it).
+	SetStatus(ctx context.Context, userID, status string, pausedUntil *time.Time) error
+}
+
+type conversationRepository struct {
+	datastore.BaseRepository[*models.Conversation]
+}
+
+// NewConversationRepository creates a conversation repository.
+func NewConversationRepository(
+	ctx context.Context,
+	dbPool pool.Pool,
+	workMan workerpool.Manager,
+) ConversationRepository {
+	return &conversationRepository{
+		BaseRepository: datastore.NewBaseRepository[*models.Conversation](
+			ctx, dbPool, workMan, func() *models.Conversation { return &models.Conversation{} },
+		),
+	}
+}
+
+func (r *conversationRepository) Get(ctx context.Context, userID string) (*models.Conversation, error) {
+	c := &models.Conversation{}
+	if err := r.Pool().DB(ctx, false).Where("user_id = ? AND deleted_at IS NULL", userID).First(c).Error; err != nil {
+		return nil, fmt.Errorf("get conversation: %w", err)
+	}
+	return c, nil
+}
+
+func (r *conversationRepository) Upsert(ctx context.Context, c *models.Conversation) error {
+	db := r.Pool().DB(ctx, false)
+	err := db.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: columnUserID}},
+		DoUpdates: clause.Assignments(map[string]any{"channel": c.Channel, columnModifiedAt: time.Now()}),
+	}).Create(c).Error
+	if err != nil {
+		return fmt.Errorf("upsert conversation: %w", err)
+	}
+	stored, err := r.Get(ctx, c.UserID)
+	if err != nil {
+		return err
+	}
+	*c = *stored
+	return nil
+}
+
+func (r *conversationRepository) SetChannel(ctx context.Context, userID, channel string) error {
+	return r.update(ctx, userID, map[string]any{"channel": channel})
+}
+
+func (r *conversationRepository) SetStatus(
+	ctx context.Context,
+	userID, status string,
+	pausedUntil *time.Time,
+) error {
+	return r.update(ctx, userID, map[string]any{columnStatus: status, "paused_until": pausedUntil})
+}
+
+func (r *conversationRepository) update(ctx context.Context, userID string, set map[string]any) error {
+	set[columnModifiedAt] = time.Now()
+	res := r.Pool().DB(ctx, false).Table(models.Conversation{}.TableName()).
+		Where("user_id = ? AND deleted_at IS NULL", userID).Updates(set)
+	if res.Error != nil {
+		return fmt.Errorf("update conversation: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("update conversation: %w", gorm.ErrRecordNotFound)
+	}
+	return nil
+}
+
+// TurnRepository stores inbound turns and arbitrates who may process one.
+type TurnRepository interface {
+	// Insert stores a new turn. When the message already has one, it returns
+	// that turn with created false and stores nothing.
+	Insert(ctx context.Context, t *models.Turn) (existing *models.Turn, created bool, err error)
+	// TakeLease claims a received turn for lease from now. It reports false
+	// when the turn is not received or another worker's lease is still running.
+	TakeLease(ctx context.Context, messageID string, now time.Time, lease time.Duration) (bool, error)
+	// MarkApplied records the outcome of a received turn. It returns
+	// ErrConflict when the turn is no longer received.
+	MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error
+	MarkStatus(ctx context.Context, messageID, status string) error
+	// CountSince counts a user's turns created at or after since.
+	CountSince(ctx context.Context, userID string, since time.Time) (int64, error)
+}
+
+type turnRepository struct {
+	datastore.BaseRepository[*models.Turn]
+}
+
+// NewTurnRepository creates a turn repository.
+func NewTurnRepository(ctx context.Context, dbPool pool.Pool, workMan workerpool.Manager) TurnRepository {
+	return &turnRepository{
+		BaseRepository: datastore.NewBaseRepository[*models.Turn](
+			ctx, dbPool, workMan, func() *models.Turn { return &models.Turn{} },
+		),
+	}
+}
+
+func (r *turnRepository) Insert(ctx context.Context, t *models.Turn) (*models.Turn, bool, error) {
+	if t.Status == "" {
+		t.Status = models.TurnReceived
+	}
+	err := r.Pool().DB(ctx, false).Create(t).Error
+	if err == nil {
+		return t, true, nil
+	}
+	if !IsUniqueViolation(err) {
+		return nil, false, fmt.Errorf("insert turn: %w", err)
+	}
+	existing := &models.Turn{}
+	if getErr := r.Pool().DB(ctx, false).
+		Where("message_id = ? AND deleted_at IS NULL", t.MessageID).First(existing).Error; getErr != nil {
+		return nil, false, fmt.Errorf("load existing turn: %w", getErr)
+	}
+	return existing, false, nil
+}
+
+func (r *turnRepository) TakeLease(
+	ctx context.Context,
+	messageID string,
+	now time.Time,
+	lease time.Duration,
+) (bool, error) {
+	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("message_id = ? AND status = ? AND leased_until < ? AND deleted_at IS NULL",
+			messageID, models.TurnReceived, now).
+		Updates(map[string]any{"leased_until": now.Add(lease), columnModifiedAt: now})
+	if res.Error != nil {
+		return false, fmt.Errorf("take turn lease: %w", res.Error)
+	}
+	return res.RowsAffected == 1, nil
+}
+
+func (r *turnRepository) MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error {
+	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("message_id = ? AND status = ? AND deleted_at IS NULL", messageID, models.TurnReceived).
+		Updates(map[string]any{
+			columnStatus:       models.TurnApplied,
+			"intent":           intent,
+			"reply_message_id": replyID,
+			"reply_text":       replyText,
+			columnModifiedAt:   time.Now(),
+		})
+	if res.Error != nil {
+		return fmt.Errorf("mark turn applied: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("mark turn applied: %w", ErrConflict)
+	}
+	return nil
+}
+
+func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status string) error {
+	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("message_id = ? AND deleted_at IS NULL", messageID).
+		Updates(map[string]any{columnStatus: status, columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return fmt.Errorf("mark turn %s: %w", status, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("mark turn %s: %w", status, gorm.ErrRecordNotFound)
+	}
+	return nil
+}
+
+func (r *turnRepository) CountSince(ctx context.Context, userID string, since time.Time) (int64, error) {
+	var n int64
+	err := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("user_id = ? AND created_at >= ? AND deleted_at IS NULL", userID, since).Count(&n).Error
+	if err != nil {
+		return 0, fmt.Errorf("count turns: %w", err)
+	}
+	return n, nil
+}
+
+// StateRepository stores each conversation's working state.
+type StateRepository interface {
+	// Get returns the user's state or a not-found error.
+	Get(ctx context.Context, userID string) (*models.ConversationState, error)
+	// Save inserts a state that does not exist yet, or updates the existing
+	// one provided s still carries the version it was read at. It returns
+	// ErrConflict when another writer got there first, and advances s.Version on success.
+	Save(ctx context.Context, s *models.ConversationState) error
+}
+
+type stateRepository struct {
+	datastore.BaseRepository[*models.ConversationState]
+}
+
+// NewStateRepository creates a conversation state repository.
+func NewStateRepository(ctx context.Context, dbPool pool.Pool, workMan workerpool.Manager) StateRepository {
+	return &stateRepository{
+		BaseRepository: datastore.NewBaseRepository[*models.ConversationState](
+			ctx, dbPool, workMan, func() *models.ConversationState { return &models.ConversationState{} },
+		),
+	}
+}
+
+func (r *stateRepository) Get(ctx context.Context, userID string) (*models.ConversationState, error) {
+	s := &models.ConversationState{}
+	if err := r.Pool().DB(ctx, false).Where("user_id = ? AND deleted_at IS NULL", userID).First(s).Error; err != nil {
+		return nil, fmt.Errorf("get conversation state: %w", err)
+	}
+	return s, nil
+}
+
+func (r *stateRepository) Save(ctx context.Context, s *models.ConversationState) error {
+	db := r.Pool().DB(ctx, false)
+	if s.ID == "" {
+		if len(s.Turns) == 0 {
+			s.Turns = []byte("[]")
+		}
+		if err := db.Create(s).Error; err != nil {
+			if IsUniqueViolation(err) {
+				return fmt.Errorf("save conversation state: %w", ErrConflict)
+			}
+			return fmt.Errorf("save conversation state: %w", err)
+		}
+		return nil
+	}
+
+	next := s.Version + 1
+	res := db.Table(models.ConversationState{}.TableName()).
+		Where("user_id = ? AND version = ? AND deleted_at IS NULL", s.UserID, s.Version).
+		Updates(map[string]any{
+			"focus_goal_id":  s.FocusGoalID,
+			"awaiting":       s.Awaiting,
+			"turns":          s.Turns,
+			"version":        next,
+			columnModifiedAt: time.Now(),
+		})
+	if res.Error != nil {
+		return fmt.Errorf("save conversation state: %w", res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("save conversation state: %w", ErrConflict)
+	}
+	s.Version = next
+	return nil
+}
+
+// LLMUsageRepository counts LLM calls per user per day.
+type LLMUsageRepository interface {
+	// Reserve takes one call of the user's quota for day (a UTC date) and
+	// reports whether there was one left. Concurrent reservations never
+	// exceed quota.
+	Reserve(ctx context.Context, userID string, day time.Time, quota int) (bool, error)
+}
+
+type llmUsageRepository struct {
+	datastore.BaseRepository[*models.LLMUsage]
+}
+
+// NewLLMUsageRepository creates an LLM usage repository.
+func NewLLMUsageRepository(ctx context.Context, dbPool pool.Pool, workMan workerpool.Manager) LLMUsageRepository {
+	return &llmUsageRepository{
+		BaseRepository: datastore.NewBaseRepository[*models.LLMUsage](
+			ctx, dbPool, workMan, func() *models.LLMUsage { return &models.LLMUsage{} },
+		),
+	}
+}
+
+func (r *llmUsageRepository) Reserve(ctx context.Context, userID string, day time.Time, quota int) (bool, error) {
+	if quota < 1 {
+		return false, nil
+	}
+	day = time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	db := r.Pool().DB(ctx, false)
+
+	// First call of the day: the unique (user_id, day) row admits one inserter.
+	err := db.Create(&models.LLMUsage{UserID: userID, Day: day, Calls: 1}).Error
+	if err == nil {
+		return true, nil
+	}
+	if !IsUniqueViolation(err) {
+		return false, fmt.Errorf("reserve llm call: %w", err)
+	}
+
+	// The row exists: count one more call only while under quota.
+	res := db.Table(models.LLMUsage{}.TableName()).
+		Where("user_id = ? AND day = ? AND calls < ? AND deleted_at IS NULL", userID, day, quota).
+		Updates(map[string]any{"calls": gorm.Expr("calls + 1"), columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return false, fmt.Errorf("reserve llm call: %w", res.Error)
+	}
+	return res.RowsAffected == 1, nil
+}

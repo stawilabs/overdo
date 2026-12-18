@@ -39,3 +39,6 @@ func IsUniqueViolationOn(err error, constraint string) bool {
 	}
 	return IsUniqueViolation(err) && strings.Contains(err.Error(), constraint)
 }
+
+// ErrConflict means a conditional write lost to a concurrent writer.
+var ErrConflict = errors.New("repository: concurrent modification")

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,8 +18,11 @@ import (
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
 	"github.com/pitabwire/util"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
+	"gorm.io/datatypes"
+	"gorm.io/gorm"
 
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/business"
@@ -122,8 +126,8 @@ func (s *Suite) run(quota int, fn func(t *testing.T, ctx context.Context, e *env
 		fn(t, ctx, &env{
 			repos:  repos,
 			goals:  business.NewGoalService(repos.Goal, repos.Event),
-			coach:  business.NewCoachService(repos.Event, repos.Goal, llm, nil, quota),
-			review: business.NewReviewService(repos.Event, repos.Goal, llm, quota),
+			coach:  business.NewCoachService(repos.Event, repos.Goal, repos.LLMUsage, llm, nil, quota),
+			review: business.NewReviewService(repos.Event, repos.Goal, repos.LLMUsage, llm, quota),
 			prefs:  business.NewPreferencesService(repos.UserPreferences),
 			llm:    llm,
 		})
@@ -397,7 +401,7 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 				models.CalendarProviderGoogle: fake,
 			},
 			bytes.Repeat([]byte{7}, 32), business.NewOAuthStateSigner(bytes.Repeat([]byte{9}, 32), time.Minute), 14)
-		coach := business.NewCoachService(e.repos.Event, e.repos.Goal, e.llm, cal, 0)
+		coach := business.NewCoachService(e.repos.Event, e.repos.Goal, e.repos.LLMUsage, e.llm, cal, 0)
 
 		authURL, err := cal.GetAuthURL("mallory", models.CalendarProviderGoogle)
 		require.NoError(t, err)
@@ -583,5 +587,169 @@ func (s *Suite) TestAcceptStoresScheduledAt() {
 		require.NoError(t, json.Unmarshal(accepted.Payload, &payload))
 		require.NotNil(t, payload.ScheduledAt)
 		require.True(t, at.Equal(*payload.ScheduledAt))
+	})
+}
+
+func (s *Suite) TestTurnInsertIsIdempotent() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		first, created, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice", Channel: "chat"})
+		require.NoError(t, err)
+		require.True(t, created)
+		require.Equal(t, models.TurnReceived, first.Status)
+
+		again, created, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice", Channel: "chat"})
+		require.NoError(t, err)
+		require.False(t, created)
+		require.Equal(t, first.GetID(), again.GetID(), "a redelivered message finds its turn")
+
+		require.NoError(t, e.repos.Turn.MarkApplied(ctx, "m1", "propose", "r1", "Try this"))
+		stored, created, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice"})
+		require.NoError(t, err)
+		require.False(t, created)
+		require.Equal(t, models.TurnApplied, stored.Status)
+		require.Equal(t, "Try this", stored.ReplyText)
+		require.Equal(t, "r1", stored.ReplyMessageID)
+		require.ErrorIs(t, e.repos.Turn.MarkApplied(ctx, "m1", "x", "r2", "other"), repository.ErrConflict,
+			"an applied turn is not applied again")
+
+		n, err := e.repos.Turn.CountSince(ctx, "alice", time.Now().Add(-time.Hour))
+		require.NoError(t, err)
+		require.EqualValues(t, 1, n)
+		n, err = e.repos.Turn.CountSince(ctx, "alice", time.Now().Add(time.Hour))
+		require.NoError(t, err)
+		require.Zero(t, n)
+	})
+}
+
+func (s *Suite) TestLeaseIsExclusiveUntilExpiry() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		_, _, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice"})
+		require.NoError(t, err)
+
+		now := time.Now()
+		lease := 3 * time.Minute
+
+		const workers = 8
+		var won int32
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, takeErr := e.repos.Turn.TakeLease(ctx, "m1", now, lease)
+				assert.NoError(t, takeErr)
+				if ok {
+					atomic.AddInt32(&won, 1)
+				}
+			}()
+		}
+		wg.Wait()
+		require.EqualValues(t, 1, won, "exactly one worker holds the lease")
+
+		ok, err := e.repos.Turn.TakeLease(ctx, "m1", now.Add(lease-time.Second), lease)
+		require.NoError(t, err)
+		require.False(t, ok, "still leased")
+
+		ok, err = e.repos.Turn.TakeLease(ctx, "m1", now.Add(lease+time.Second), lease)
+		require.NoError(t, err)
+		require.True(t, ok, "an expired lease can be taken over")
+
+		require.NoError(t, e.repos.Turn.MarkStatus(ctx, "m1", models.TurnReplied))
+		ok, err = e.repos.Turn.TakeLease(ctx, "m1", now.Add(time.Hour), lease)
+		require.NoError(t, err)
+		require.False(t, ok, "a replied turn is never leased again")
+		require.ErrorIs(t, e.repos.Turn.MarkStatus(ctx, "missing", models.TurnDropped), gorm.ErrRecordNotFound)
+	})
+}
+
+func (s *Suite) TestStateSaveDetectsConcurrentWrite() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		_, err := e.repos.State.Get(ctx, "alice")
+		require.True(t, repository.IsNotFound(err))
+
+		created := &models.ConversationState{UserID: "alice", FocusGoalID: "g1"}
+		require.NoError(t, e.repos.State.Save(ctx, created))
+		require.ErrorIs(t, e.repos.State.Save(ctx, &models.ConversationState{UserID: "alice"}),
+			repository.ErrConflict, "a second creator loses")
+
+		a, err := e.repos.State.Get(ctx, "alice")
+		require.NoError(t, err)
+		b, err := e.repos.State.Get(ctx, "alice")
+		require.NoError(t, err)
+
+		a.Awaiting = "confirm"
+		a.Turns = datatypes.JSON(`[{"role":"user","text":"hi"}]`)
+		require.NoError(t, e.repos.State.Save(ctx, a))
+		require.Greater(t, a.Version, b.Version)
+
+		b.Awaiting = "other"
+		require.ErrorIs(t, e.repos.State.Save(ctx, b), repository.ErrConflict, "b read a stale version")
+
+		got, err := e.repos.State.Get(ctx, "alice")
+		require.NoError(t, err)
+		require.Equal(t, "confirm", got.Awaiting)
+		require.Equal(t, "g1", got.FocusGoalID)
+		require.JSONEq(t, `[{"role":"user","text":"hi"}]`, string(got.Turns))
+
+		require.NoError(t, e.repos.State.Save(ctx, a), "saving again from the new version works")
+	})
+}
+
+func (s *Suite) TestLLMUsageReserveStopsAtQuota() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		day := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
+		const quota, workers = 5, 25
+
+		var granted int32
+		var wg sync.WaitGroup
+		for range workers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				ok, err := e.repos.LLMUsage.Reserve(ctx, "alice", day, quota)
+				assert.NoError(t, err)
+				if ok {
+					atomic.AddInt32(&granted, 1)
+				}
+			}()
+		}
+		wg.Wait()
+		require.EqualValues(t, quota, granted, "concurrent reserves never exceed the quota")
+
+		ok, err := e.repos.LLMUsage.Reserve(ctx, "alice", day, quota)
+		require.NoError(t, err)
+		require.False(t, ok)
+
+		ok, err = e.repos.LLMUsage.Reserve(ctx, "alice", day.AddDate(0, 0, 1), quota)
+		require.NoError(t, err)
+		require.True(t, ok, "a new day starts afresh")
+		ok, err = e.repos.LLMUsage.Reserve(ctx, "bob", day, quota)
+		require.NoError(t, err)
+		require.True(t, ok, "quotas are per user")
+		ok, err = e.repos.LLMUsage.Reserve(ctx, "carol", day, 0)
+		require.NoError(t, err)
+		require.False(t, ok, "no quota, no calls")
+	})
+}
+
+func (s *Suite) TestConversationUpsert() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		c := &models.Conversation{UserID: "alice", Channel: "chat", Status: models.ConversationActive}
+		require.NoError(t, e.repos.Conversation.Upsert(ctx, c))
+		require.NotEmpty(t, c.GetID())
+
+		until := time.Now().Add(24 * time.Hour).UTC().Truncate(time.Second)
+		require.NoError(t, e.repos.Conversation.SetStatus(ctx, "alice", models.ConversationStopped, &until))
+		require.NoError(t, e.repos.Conversation.SetChannel(ctx, "alice", "sms"))
+
+		again := &models.Conversation{UserID: "alice", Channel: "whatsapp", Status: models.ConversationActive}
+		require.NoError(t, e.repos.Conversation.Upsert(ctx, again))
+		require.Equal(t, c.GetID(), again.GetID(), "one conversation per user")
+		require.Equal(t, "whatsapp", again.Channel, "upsert records the latest channel")
+		require.Equal(t, models.ConversationStopped, again.Status, "upsert does not reactivate")
+		require.NotNil(t, again.PausedUntil)
+		require.WithinDuration(t, until, *again.PausedUntil, time.Second)
+
+		require.ErrorIs(t, e.repos.Conversation.SetChannel(ctx, "nobody", "chat"), gorm.ErrRecordNotFound)
 	})
 }

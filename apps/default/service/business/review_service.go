@@ -15,6 +15,7 @@ import (
 type ReviewService struct {
 	eventRepo  repository.EventRepository
 	goalRepo   repository.GoalRepository
+	usage      repository.LLMUsageRepository
 	coach      CoachProvider
 	dailyQuota int
 }
@@ -23,12 +24,14 @@ type ReviewService struct {
 func NewReviewService(
 	eventRepo repository.EventRepository,
 	goalRepo repository.GoalRepository,
+	usage repository.LLMUsageRepository,
 	coach CoachProvider,
 	dailyQuota int,
 ) *ReviewService {
 	return &ReviewService{
 		eventRepo:  eventRepo,
 		goalRepo:   goalRepo,
+		usage:      usage,
 		coach:      coach,
 		dailyQuota: dailyQuota,
 	}
@@ -62,7 +65,7 @@ func (s *ReviewService) SubmitReview(
 	if activeErr := requireActive(goal); activeErr != nil {
 		return nil, activeErr
 	}
-	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := reserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return nil, quotaErr
 	}
 

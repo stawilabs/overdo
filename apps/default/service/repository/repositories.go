@@ -32,6 +32,10 @@ type Repositories struct {
 	CalendarEntry   CalendarEntryRepository
 	OAuthToken      OAuthTokenRepository
 	UserPreferences UserPreferencesRepository
+	Conversation    ConversationRepository
+	Turn            TurnRepository
+	State           StateRepository
+	LLMUsage        LLMUsageRepository
 }
 
 // NewRepositories creates all repositories from a database pool.
@@ -42,5 +46,9 @@ func NewRepositories(ctx context.Context, dbPool pool.Pool, workMan workerpool.M
 		CalendarEntry:   NewCalendarEntryRepository(ctx, dbPool, workMan),
 		OAuthToken:      NewOAuthTokenRepository(ctx, dbPool, workMan),
 		UserPreferences: NewUserPreferencesRepository(ctx, dbPool, workMan),
+		Conversation:    NewConversationRepository(ctx, dbPool, workMan),
+		Turn:            NewTurnRepository(ctx, dbPool, workMan),
+		State:           NewStateRepository(ctx, dbPool, workMan),
+		LLMUsage:        NewLLMUsageRepository(ctx, dbPool, workMan),
 	}
 }

@@ -1,0 +1,84 @@
+-- Conversations: one per user, the turns they exchange, the coach's working
+-- state for the conversation, and per-user daily LLM usage.
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id                 VARCHAR(50)  PRIMARY KEY,
+    tenant_id          VARCHAR(50)  NOT NULL,
+    partition_id       VARCHAR(50)  NOT NULL DEFAULT '',
+    access_id          VARCHAR(50)  NOT NULL DEFAULT '',
+    user_id            VARCHAR(50)  NOT NULL,
+    channel            VARCHAR(50)  NOT NULL DEFAULT '',
+    status             VARCHAR(20)  NOT NULL DEFAULT 'active',
+    paused_until       TIMESTAMPTZ,
+    welcome_message_id VARCHAR(100) NOT NULL DEFAULT '',
+    created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    modified_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by         VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by        VARCHAR(50)  NOT NULL DEFAULT '',
+    deleted_at         TIMESTAMPTZ,
+    version            BIGINT       NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS conversations_user_uq ON conversations (user_id);
+
+CREATE TABLE IF NOT EXISTS conversation_turns (
+    id               VARCHAR(50)  PRIMARY KEY,
+    tenant_id        VARCHAR(50)  NOT NULL,
+    partition_id     VARCHAR(50)  NOT NULL DEFAULT '',
+    access_id        VARCHAR(50)  NOT NULL DEFAULT '',
+    message_id       VARCHAR(100) NOT NULL,
+    user_id          VARCHAR(50)  NOT NULL,
+    channel          VARCHAR(50)  NOT NULL DEFAULT '',
+    status           VARCHAR(20)  NOT NULL DEFAULT 'received',
+    leased_until     TIMESTAMPTZ  NOT NULL DEFAULT '-infinity',
+    intent           VARCHAR(50)  NOT NULL DEFAULT '',
+    reply_message_id VARCHAR(100) NOT NULL DEFAULT '',
+    reply_text       TEXT         NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    modified_at      TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by       VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by      VARCHAR(50)  NOT NULL DEFAULT '',
+    deleted_at       TIMESTAMPTZ,
+    version          BIGINT       NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS conversation_turns_message_uq ON conversation_turns (message_id);
+CREATE INDEX IF NOT EXISTS conversation_turns_user_created_idx ON conversation_turns (user_id, created_at);
+
+CREATE TABLE IF NOT EXISTS conversation_states (
+    id            VARCHAR(50)  PRIMARY KEY,
+    tenant_id     VARCHAR(50)  NOT NULL,
+    partition_id  VARCHAR(50)  NOT NULL DEFAULT '',
+    access_id     VARCHAR(50)  NOT NULL DEFAULT '',
+    user_id       VARCHAR(50)  NOT NULL,
+    focus_goal_id VARCHAR(50)  NOT NULL DEFAULT '',
+    awaiting      VARCHAR(50)  NOT NULL DEFAULT '',
+    turns         JSONB        NOT NULL DEFAULT '[]',
+    created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    modified_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+    created_by    VARCHAR(50)  NOT NULL DEFAULT '',
+    modified_by   VARCHAR(50)  NOT NULL DEFAULT '',
+    deleted_at    TIMESTAMPTZ,
+    -- version is the optimistic-concurrency counter: a save names the version it read.
+    version       BIGINT       NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS conversation_states_user_uq ON conversation_states (user_id);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id           VARCHAR(50) PRIMARY KEY,
+    tenant_id    VARCHAR(50) NOT NULL,
+    partition_id VARCHAR(50) NOT NULL DEFAULT '',
+    access_id    VARCHAR(50) NOT NULL DEFAULT '',
+    user_id      VARCHAR(50) NOT NULL,
+    day          DATE        NOT NULL,
+    calls        INTEGER     NOT NULL DEFAULT 0,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    modified_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    created_by   VARCHAR(50) NOT NULL DEFAULT '',
+    modified_by  VARCHAR(50) NOT NULL DEFAULT '',
+    deleted_at   TIMESTAMPTZ,
+    version      BIGINT      NOT NULL DEFAULT 0
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS llm_usage_user_day_uq ON llm_usage (user_id, day);
