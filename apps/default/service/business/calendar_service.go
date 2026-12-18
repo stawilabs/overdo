@@ -152,12 +152,13 @@ func (s *CalendarService) HandleOAuthCallback(
 }
 
 // ScheduleWorkSession books the first free slot inside the user's working
-// hours. It returns ErrCalendarNotConnected when the user has no calendar
+// hours, or the agreed scheduledAt when one is given. It returns ErrCalendarNotConnected when the user has no calendar
 // connected, and the existing entry when the task was already scheduled.
 func (s *CalendarService) ScheduleWorkSession(
 	ctx context.Context,
 	userID, goalID, goalTitle, taskEventID, taskTitle string,
 	durationMinutes int,
+	scheduledAt *time.Time,
 ) (*models.CalendarEntry, error) {
 	if existing, err := s.calEntryRepo.GetByTaskEventID(ctx, userID, taskEventID); err == nil {
 		if existing.Status == models.CalendarStatusScheduled {
@@ -188,28 +189,21 @@ func (s *CalendarService) ScheduleWorkSession(
 		return nil, err
 	}
 
-	windows, err := WorkingWindows(prefs, s.now(), s.searchDays)
-	if err != nil {
-		return nil, err
-	}
-	if len(windows) == 0 {
-		return nil, errors.New("no working hours configured")
-	}
-
 	calendarID := prefs.CalendarID
 	if calendarID == "" {
 		calendarID = "primary"
 	}
 
-	busy, err := calProvider.BusyPeriods(ctx, tokens, calendarID, windows[0].Start, windows[len(windows)-1].End)
-	if err != nil {
-		return nil, fmt.Errorf("read busy periods: %w", err)
-	}
-
 	duration := time.Duration(durationMinutes) * time.Minute
-	slot, found := calendar.FirstFreeSlot(windows, busy, duration)
-	if !found {
-		return nil, fmt.Errorf("no free %d-minute slot in the next %d days", durationMinutes, s.searchDays)
+	var slot calendar.TimeSlot
+	if scheduledAt != nil {
+		slot = calendar.TimeSlot{Start: *scheduledAt, End: scheduledAt.Add(duration)}
+	} else {
+		var slotErr error
+		slot, slotErr = s.firstFreeSlot(ctx, prefs, calProvider, tokens, calendarID, duration)
+		if slotErr != nil {
+			return nil, slotErr
+		}
 	}
 
 	title := taskTitle
@@ -468,4 +462,34 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string(r[:n])
+}
+
+// firstFreeSlot finds the first slot of the given duration inside the user's
+// working hours that does not collide with a busy period.
+func (s *CalendarService) firstFreeSlot(
+	ctx context.Context,
+	prefs *models.UserPreferences,
+	calProvider calendar.Provider,
+	tokens *calendar.OAuthTokens,
+	calendarID string,
+	duration time.Duration,
+) (calendar.TimeSlot, error) {
+	windows, err := WorkingWindows(prefs, s.now(), s.searchDays)
+	if err != nil {
+		return calendar.TimeSlot{}, err
+	}
+	if len(windows) == 0 {
+		return calendar.TimeSlot{}, errors.New("no working hours configured")
+	}
+
+	busy, err := calProvider.BusyPeriods(ctx, tokens, calendarID, windows[0].Start, windows[len(windows)-1].End)
+	if err != nil {
+		return calendar.TimeSlot{}, fmt.Errorf("read busy periods: %w", err)
+	}
+
+	slot, found := calendar.FirstFreeSlot(windows, busy, duration)
+	if !found {
+		return calendar.TimeSlot{}, fmt.Errorf("no free %s slot in the next %d days", duration, s.searchDays)
+	}
+	return slot, nil
 }

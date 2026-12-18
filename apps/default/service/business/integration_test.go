@@ -3,6 +3,7 @@ package business_test
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"strconv"
@@ -140,11 +141,11 @@ func (s *Suite) TestCoachingLoop() {
 		require.Equal(t, 120, proposal.EstimatedMinutes, "estimate is clamped")
 		require.NotEmpty(t, proposal.TaskEventID)
 
-		accepted, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0)
+		accepted, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, nil)
 		require.NoError(t, err)
 		require.Equal(t, proposal.TaskEventID, accepted.TaskEventID)
 
-		again, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0)
+		again, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, nil)
 		require.NoError(t, err, "accepting twice is idempotent")
 		require.Equal(t, accepted.TaskEventID, again.TaskEventID)
 
@@ -163,7 +164,7 @@ func (s *Suite) TestCoachingLoop() {
 		require.Equal(t, "rising", dash.Signals.Momentum)
 		require.Nil(t, dash.CurrentTask)
 
-		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0)
+		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, nil)
 		require.ErrorIs(t, err, business.ErrConflict, "nothing left to accept")
 
 		improvement, err := e.review.SubmitReview(ctx, "alice", goal.GetID(), &business.ReviewAnswers{
@@ -424,7 +425,7 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 		require.NoError(t, err)
 		_, err = coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
 		require.NoError(t, err)
-		accepted, err := coach.AcceptProposal(ctx, "alice", goal.GetID(), 30)
+		accepted, err := coach.AcceptProposal(ctx, "alice", goal.GetID(), 30, nil)
 		require.NoError(t, err)
 		require.Empty(t, accepted.ScheduleError)
 		require.NotNil(t, accepted.Scheduled)
@@ -557,4 +558,30 @@ func countType(events []*models.Event, eventType string) int {
 		}
 	}
 	return n
+}
+
+func (s *Suite) TestAcceptStoresScheduledAt() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		goal, err := e.goals.CreateGoal(ctx, "alice", "Write", "")
+		require.NoError(t, err)
+		_, err = e.coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
+		require.NoError(t, err)
+
+		past := time.Now().Add(-time.Hour)
+		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, &past)
+		require.ErrorIs(t, err, business.ErrInvalidArgument)
+
+		at := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
+		result, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, &at)
+		require.NoError(t, err)
+		require.NotNil(t, result.ScheduledAt)
+		require.True(t, at.Equal(*result.ScheduledAt))
+
+		accepted, err := e.repos.Event.LatestByGoalAndType(ctx, goal.GetID(), models.EventTaskAccepted)
+		require.NoError(t, err)
+		var payload models.TaskAcceptedPayload
+		require.NoError(t, json.Unmarshal(accepted.Payload, &payload))
+		require.NotNil(t, payload.ScheduledAt)
+		require.True(t, at.Equal(*payload.ScheduledAt))
+	})
 }

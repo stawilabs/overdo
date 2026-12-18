@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"net/http"
+	"time"
 
 	"stawi.org/overdo/apps/default/service/business"
 )
@@ -53,12 +54,18 @@ func (h *CoachHandler) AcceptProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		DurationMinutes int `json:"duration_minutes"`
+		DurationMinutes int        `json:"duration_minutes"`
+		ScheduledAt     *time.Time `json:"scheduled_at"` // RFC 3339, optional
 	}
 	if !decodeBody(w, r, &req, true) {
 		return
 	}
-	result, err := h.coachSvc.AcceptProposal(r.Context(), uid, r.PathValue("id"), req.DurationMinutes)
+	if req.ScheduledAt != nil && !req.ScheduledAt.After(time.Now()) {
+		writeError(w, http.StatusBadRequest, "scheduled_at must be in the future")
+		return
+	}
+	result, err := h.coachSvc.AcceptProposal(
+		r.Context(), uid, r.PathValue("id"), req.DurationMinutes, req.ScheduledAt)
 	if err != nil {
 		writeServiceError(w, r, err)
 		return

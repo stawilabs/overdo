@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"time"
 
 	"github.com/pitabwire/frame/v3/data"
 )
@@ -76,6 +77,8 @@ type TaskProposedPayload struct {
 type TaskAcceptedPayload struct {
 	DurationMinutes int    `json:"duration_minutes"`
 	TaskEventID     string `json:"task_event_id,omitempty"`
+	// ScheduledAt is the time the user agreed to do the task, when they gave one.
+	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
 }
 
 // SessionCompletedPayload is the payload for session.completed events.

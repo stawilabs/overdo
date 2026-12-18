@@ -26,8 +26,9 @@ type CoachProvider interface {
 // WorkScheduler places an accepted task on the user's calendar.
 type WorkScheduler interface {
 	// ScheduleWorkSession returns ErrCalendarNotConnected when the user has no calendar connected.
+	// A non-nil scheduledAt is the time the user agreed to; otherwise the first free slot is used.
 	ScheduleWorkSession(ctx context.Context, userID, goalID, goalTitle, taskEventID, taskTitle string,
-		durationMinutes int) (*models.CalendarEntry, error)
+		durationMinutes int, scheduledAt *time.Time) (*models.CalendarEntry, error)
 	CancelForTask(ctx context.Context, userID, taskEventID string) error
 }
 
@@ -71,6 +72,8 @@ type AcceptResult struct {
 	Scheduled   *models.CalendarEntry `json:"scheduled,omitempty"`
 	// ScheduleError explains why a connected calendar could not be updated.
 	ScheduleError string `json:"schedule_error,omitempty"`
+	// ScheduledAt is the time the user agreed to, when they gave one.
+	ScheduledAt *time.Time `json:"scheduled_at,omitempty"`
 }
 
 // GoalDashboard aggregates all goal data for display.
@@ -241,7 +244,11 @@ func (s *CoachService) AcceptProposal(
 	ctx context.Context,
 	userID, goalID string,
 	durationMinutes int,
+	scheduledAt *time.Time,
 ) (*AcceptResult, error) {
+	if scheduledAt != nil && !scheduledAt.After(time.Now()) {
+		return nil, invalidf("scheduled_at must be in the future")
+	}
 	if durationMinutes != 0 && (durationMinutes < MinTaskMinutes || durationMinutes > MaxTaskMinutes) {
 		return nil, invalidf("duration_minutes must be between %d and %d", MinTaskMinutes, MaxTaskMinutes)
 	}
@@ -277,16 +284,20 @@ func (s *CoachService) AcceptProposal(
 	}
 
 	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskAccepted,
-		&models.TaskAcceptedPayload{DurationMinutes: durationMinutes, TaskEventID: taskEventID}); appendErr != nil {
+		&models.TaskAcceptedPayload{
+			DurationMinutes: durationMinutes, TaskEventID: taskEventID, ScheduledAt: scheduledAt,
+		}); appendErr != nil {
 		return nil, appendErr
 	}
+
+	result.ScheduledAt = scheduledAt
 
 	if s.scheduler == nil {
 		return result, nil
 	}
 
 	entry, schedErr := s.scheduler.ScheduleWorkSession(ctx, userID, goalID, goal.Title, taskEventID,
-		proposed.Description, durationMinutes)
+		proposed.Description, durationMinutes, scheduledAt)
 	switch {
 	case errors.Is(schedErr, ErrCalendarNotConnected):
 		// Nothing to schedule into; the task is still accepted.

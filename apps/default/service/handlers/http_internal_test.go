@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/stretchr/testify/require"
 
 	"stawi.org/overdo/apps/default/service/business"
@@ -57,4 +58,23 @@ func TestBodyLimit(t *testing.T) {
 	var v map[string]any
 	require.False(t, decodeBody(rec, req, &v, false))
 	require.Equal(t, http.StatusRequestEntityTooLarge, rec.Code)
+}
+
+func TestAcceptScheduledAtInThePastIs400(t *testing.T) {
+	mux := http.NewServeMux()
+	NewCoachHandler(nil).RegisterRoutes(mux)
+
+	claims := &security.AuthenticationClaims{}
+	claims.Subject = "alice"
+	ctx := claims.ClaimsToContext(t.Context())
+
+	for name, body := range map[string]string{
+		"scheduled_at in the past": `{"scheduled_at":"2000-01-01T09:00:00Z"}`,
+		"scheduled_at malformed":   `{"scheduled_at":"tomorrow"}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/goals/x/accept", strings.NewReader(body)).WithContext(ctx)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code, name)
+	}
 }
