@@ -22,8 +22,6 @@ type CheckinRepository interface {
 	// it was read. When someone else scheduled, sent or cancelled it meanwhile
 	// nothing is written and the error is ErrConflict.
 	Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error)
-	// Cancel cancels the goal's scheduled check-ins of the given kinds, or all.
-	Cancel(ctx context.Context, userID, goalID string, kinds ...string) error
 	// CancelVersion cancels a check-in that is still scheduled at version.
 	CancelVersion(ctx context.Context, id string, version uint) error
 	// Get returns the check-in or a not-found error.
@@ -97,22 +95,11 @@ func (r *checkinRepository) scheduled(ctx context.Context) *gorm.DB {
 		Where("status = ? AND deleted_at IS NULL", models.CheckinScheduled)
 }
 
-func (r *checkinRepository) Cancel(ctx context.Context, userID, goalID string, kinds ...string) error {
-	db := r.scheduled(ctx).Where("user_id = ? AND goal_id = ?", userID, goalID)
-	if len(kinds) > 0 {
-		db = db.Where("kind IN ?", kinds)
-	}
-	return cancel(db)
-}
-
 func (r *checkinRepository) CancelVersion(ctx context.Context, id string, version uint) error {
-	return cancel(r.scheduled(ctx).Where("id = ? AND version = ?", id, version))
-}
-
-func cancel(db *gorm.DB) error {
-	err := db.Updates(map[string]any{columnStatus: models.CheckinCancelled, columnModifiedAt: time.Now()}).Error
+	err := r.scheduled(ctx).Where("id = ? AND version = ?", id, version).
+		Updates(map[string]any{columnStatus: models.CheckinCancelled, columnModifiedAt: time.Now()}).Error
 	if err != nil {
-		return fmt.Errorf("cancel check-ins: %w", err)
+		return fmt.Errorf("cancel check-in: %w", err)
 	}
 	return nil
 }

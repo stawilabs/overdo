@@ -144,6 +144,8 @@ type failOnce struct {
 	ops map[string]int
 	// busy, when set, makes the person look claimed to the messages it names.
 	busy func(messageID string) bool
+	// before, when set, runs once, just before the next write it is asked about.
+	before func()
 }
 
 var errDatabase = errors.New("database connection lost")
@@ -265,10 +267,21 @@ type flakyCheckins struct {
 }
 
 func (r flakyCheckins) Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error) {
+	if meanwhile := r.fail.before; meanwhile != nil {
+		r.fail.before = nil
+		meanwhile()
+	}
 	if err := r.fail.check("schedule"); err != nil {
 		return nil, err
 	}
 	return r.CheckinRepository.Schedule(ctx, c)
+}
+
+func (r flakyCheckins) CancelVersion(ctx context.Context, id string, version uint) error {
+	if err := r.fail.check("cancel"); err != nil {
+		return err
+	}
+	return r.CheckinRepository.CancelVersion(ctx, id, version)
 }
 
 // recordingQueue records what is published instead of queueing it.

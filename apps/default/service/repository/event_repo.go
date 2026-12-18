@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
@@ -26,6 +27,15 @@ type EventRepository interface {
 	ListRecentByGoal(ctx context.Context, goalID string, limit int) ([]*models.Event, error)
 	// ListAllByGoal returns the full event log of a goal in ascending seq order.
 	ListAllByGoal(ctx context.Context, goalID string) ([]*models.Event, error)
+	// ListFromTasks returns the goal's events, in ascending seq order, from its
+	// latest proposal on, or from the first of the proposals taskIDs when that is
+	// earlier. It is empty when nothing was ever proposed.
+	ListFromTasks(ctx context.Context, goalID string, taskIDs ...string) ([]*models.Event, error)
+	// ListSessions returns the goal's first limit sessions stored after seq
+	// afterSeq and not before since, in ascending seq order.
+	ListSessions(
+		ctx context.Context, goalID string, afterSeq int64, since time.Time, limit int,
+	) ([]*models.Event, error)
 	// LatestByGoalAndType returns the newest event of the given type, or a not-found error.
 	LatestByGoalAndType(ctx context.Context, goalID, eventType string) (*models.Event, error)
 	NextSeq(ctx context.Context, goalID string) (int64, error)
@@ -77,6 +87,57 @@ func (r *eventRepository) ListAllByGoal(ctx context.Context, goalID string) ([]*
 		return nil, fmt.Errorf("list all events by goal: %w", result.Error)
 	}
 
+	return events, nil
+}
+
+func (r *eventRepository) ListFromTasks(
+	ctx context.Context,
+	goalID string,
+	taskIDs ...string,
+) ([]*models.Event, error) {
+	latest, err := r.LatestByGoalAndType(ctx, goalID, models.EventTaskProposed)
+	if IsNotFound(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	db := r.Pool().DB(ctx, false)
+	from := latest.Seq
+	if len(taskIDs) > 0 {
+		err = db.Table(models.Event{}.TableName()).
+			Select("COALESCE(MIN(seq), ?)", from).
+			Where("goal_id = ? AND id IN ? AND deleted_at IS NULL", goalID, taskIDs).
+			Scan(&from).Error
+		if err != nil {
+			return nil, fmt.Errorf("find proposals: %w", err)
+		}
+	}
+
+	var events []*models.Event
+	err = db.Where("goal_id = ? AND seq >= ? AND deleted_at IS NULL", goalID, min(from, latest.Seq)).
+		Order("seq ASC").Find(&events).Error
+	if err != nil {
+		return nil, fmt.Errorf("list events from proposal: %w", err)
+	}
+	return events, nil
+}
+
+func (r *eventRepository) ListSessions(
+	ctx context.Context,
+	goalID string,
+	afterSeq int64,
+	since time.Time,
+	limit int,
+) ([]*models.Event, error) {
+	var events []*models.Event
+	err := r.Pool().DB(ctx, false).
+		Where("goal_id = ? AND type = ? AND seq > ?", goalID, models.EventSessionCompleted, afterSeq).
+		Where("created_at >= ? AND deleted_at IS NULL", since).
+		Order("seq ASC").Limit(limit).Find(&events).Error
+	if err != nil {
+		return nil, fmt.Errorf("list sessions: %w", err)
+	}
 	return events, nil
 }
 

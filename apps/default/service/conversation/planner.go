@@ -46,6 +46,10 @@ type PlannerDeps struct {
 const (
 	stalledAfter   = 3 * 24 * time.Hour
 	reviewInterval = 7 * 24 * time.Hour
+	// overdueReviewWait is how far off a review is that was due already.
+	overdueReviewWait = 24 * time.Hour
+	// justWorked is how long the session that made a review due counts as new.
+	justWorked = time.Hour
 	// maxJitterSeconds spreads the check-ins that have no agreed time.
 	maxJitterSeconds = 240
 
@@ -76,13 +80,11 @@ func NewPlanner(deps PlannerDeps) *Planner {
 func (p *Planner) OnAppended(ctx context.Context, event *models.Event) {
 	var err error
 	switch event.Type {
-	case models.EventGoalCompleted, models.EventGoalAbandoned:
-		err = p.Checkins.Cancel(ctx, event.UserID, event.GoalID)
-	case models.EventSessionCompleted:
-		err = errors.Join(
-			p.Checkins.Cancel(ctx, event.UserID, event.GoalID, models.CheckinBlockFollowup),
-			p.PlanGoal(ctx, event.GoalID))
-	case models.EventGoalCreated, models.EventGoalResumed, models.EventTaskAccepted, models.EventReviewCompleted:
+	case models.EventTaskProposed:
+		err = p.onProposed(ctx, event)
+	case models.EventGoalCreated, models.EventGoalResumed, models.EventGoalCompleted, models.EventGoalAbandoned,
+		models.EventTaskAccepted, models.EventTaskRejected, models.EventTaskSkipped, models.EventTaskCompleted,
+		models.EventSessionCompleted, models.EventReviewCompleted:
 		err = p.PlanGoal(ctx, event.GoalID)
 	}
 	if err != nil {
@@ -91,37 +93,61 @@ func (p *Planner) OnAppended(ctx context.Context, event *models.Event) {
 	}
 }
 
-// PlanGoal schedules the check-ins an active goal should have and does not. It
-// moves a live one only for an agreed time that is earlier.
+// onProposed plans again when the new step takes the place of one whose start
+// is planned. Any other proposal changes nothing until it is accepted.
+func (p *Planner) onProposed(ctx context.Context, event *models.Event) error {
+	rows, err := p.Checkins.ListByGoal(ctx, event.UserID, event.GoalID)
+	if err != nil {
+		return err
+	}
+	if !slices.ContainsFunc(rows, func(c *models.Checkin) bool {
+		return live(c) && c.Kind == models.CheckinBlockStart
+	}) {
+		return nil
+	}
+	return p.PlanGoal(ctx, event.GoalID)
+}
+
+// PlanGoal brings the goal's check-ins in line with its stored state: it
+// cancels the live ones that state has no place for, and schedules those an
+// active goal should have and does not. It moves a live one only for an agreed
+// time that is earlier.
 func (p *Planner) PlanGoal(ctx context.Context, goalID string) error {
-	return untilSettled(func() error { return p.planGoal(ctx, goalID) })
+	return untilSettled(func() (bool, error) { return p.planGoal(ctx, goalID) })
 }
 
 // PlanResume schedules the end of a goal's pause at the time the person gave,
 // moving an earlier plan either way. A zero time means the pause has no end. It
-// does nothing for a goal that is not paused any more.
+// plans nothing for a goal that is not paused any more.
 func (p *Planner) PlanResume(ctx context.Context, userID, goalID string, at time.Time) error {
-	return untilSettled(func() error {
+	return untilSettled(func() (bool, error) {
 		goal, rows, err := p.load(ctx, goalID)
-		if err != nil || goal == nil || goal.UserID != userID || goal.Status != models.GoalStatusPaused {
-			return err
-		}
-		if at.IsZero() {
-			return p.Checkins.Cancel(ctx, userID, goalID, models.CheckinResumeGoal)
+		if err != nil || goal == nil || goal.UserID != userID {
+			return false, err
 		}
 		planned := find(rows, models.CheckinResumeGoal, slotResume)
-		if live(planned) && planned.DueAt.Equal(wholeSecond(at)) {
-			return nil
+		switch {
+		case goal.Status != models.GoalStatusPaused:
+			return false, p.dropResume(ctx, planned)
+		case at.IsZero():
+			return false, p.cancel(ctx, planned)
+		case live(planned) && planned.DueAt.Equal(wholeSecond(at)):
+			return false, nil
 		}
-		return p.schedule(ctx, goal, planned, models.CheckinResumeGoal, slotResume, at)
+		return true, p.schedule(ctx, goal, planned, models.CheckinResumeGoal, slotResume, at)
 	})
 }
 
-// untilSettled repeats plan while others change the same check-ins.
-func untilSettled(plan func() error) error {
+// untilSettled repeats plan, which reports whether it scheduled anything, until
+// there is nothing left to schedule. What was planned from a state that changed
+// meanwhile is thereby seen and dropped, as is a conflict with someone else who
+// changed the same check-ins.
+func untilSettled(plan func() (bool, error)) error {
 	var err error
 	for range planTries {
-		if err = plan(); !errors.Is(err, repository.ErrConflict) {
+		var scheduled bool
+		scheduled, err = plan()
+		if !errors.Is(err, repository.ErrConflict) && (err != nil || !scheduled) {
 			return err
 		}
 	}
@@ -141,54 +167,128 @@ func (p *Planner) load(ctx context.Context, goalID string) (*models.Goal, []*mod
 	return goal, rows, err
 }
 
-func (p *Planner) planGoal(ctx context.Context, goalID string) error {
+// planGoal makes one pass and reports whether it scheduled anything. It reads
+// the check-ins before the events, so a step that has one is a step it knows.
+func (p *Planner) planGoal(ctx context.Context, goalID string) (bool, error) {
 	goal, rows, err := p.load(ctx, goalID)
-	if err != nil || goal == nil || goal.Status != models.GoalStatusActive {
-		return err
+	if err != nil || goal == nil {
+		return false, err
 	}
-	events, err := p.Events.ListAllByGoal(ctx, goalID)
-	if err != nil {
-		return err
-	}
-	now := p.Now()
-	var errs []error
-
-	if resume := find(rows, models.CheckinResumeGoal, slotResume); live(resume) {
-		errs = append(errs, p.dropResume(ctx, resume))
+	if goal.Status == models.GoalStatusCompleted || goal.Status == models.GoalStatusAbandoned {
+		return false, p.cancel(ctx, rows...)
 	}
 
-	if stalled := find(rows, models.CheckinStalled, slotStalled); !live(stalled) {
-		errs = append(errs, p.schedule(ctx, goal, stalled, models.CheckinStalled, slotStalled,
-			now.Add(stalledAfter+jitter(goal.UserID))))
-	}
-
-	if review := find(rows, models.CheckinReviewDue, slotReview); !live(review) {
-		due, ok, dueErr := p.nextReview(ctx, goal, events, review, now)
-		errs = append(errs, dueErr)
-		if ok {
-			errs = append(errs, p.schedule(ctx, goal, review, models.CheckinReviewDue, slotReview,
-				due.Add(jitter(goal.UserID))))
+	var followUps []string
+	for _, c := range rows {
+		if live(c) && c.Kind == models.CheckinBlockFollowup {
+			followUps = append(followUps, c.SlotKey)
 		}
 	}
+	events, err := p.Events.ListFromTasks(ctx, goalID, followUps...)
+	if err != nil {
+		return false, err
+	}
+	errs := []error{p.cancel(ctx, obsolete(rows, events)...)}
+	if goal.Status != models.GoalStatusActive {
+		return false, errors.Join(errs...)
+	}
+	errs = append(errs, p.dropResume(ctx, find(rows, models.CheckinResumeGoal, slotResume)))
 
+	now, scheduled := p.Now(), false
+	plan := func(c *models.Checkin, kind, slot string, due time.Time) {
+		scheduled = true
+		errs = append(errs, p.schedule(ctx, goal, c, kind, slot, due))
+	}
+	if stalled := find(rows, models.CheckinStalled, slotStalled); !live(stalled) {
+		plan(stalled, models.CheckinStalled, slotStalled, now.Add(stalledAfter+jitter(goal.UserID)))
+	}
+	if review := find(rows, models.CheckinReviewDue, slotReview); !live(review) {
+		due, ok, dueErr := p.nextReview(ctx, goal, review, now)
+		errs = append(errs, dueErr)
+		if ok {
+			plan(review, models.CheckinReviewDue, slotReview, due.Add(jitter(goal.UserID)))
+		}
+	}
 	if task, start, end := agreedBlock(events); now.Before(end) {
 		block := find(rows, models.CheckinBlockStart, task)
 		if block == nil || (live(block) && wholeSecond(start).Before(block.DueAt)) {
-			errs = append(errs, p.schedule(ctx, goal, block, models.CheckinBlockStart, task, start))
+			plan(block, models.CheckinBlockStart, task, start)
+		}
+	}
+	return scheduled, errors.Join(errs...)
+}
+
+// obsolete returns the check-ins about a step or a block that is behind the
+// person: the start of a block whose step is not the accepted one, and the
+// question how a block went that needs no asking.
+func obsolete(rows []*models.Checkin, events []*models.Event) []*models.Checkin {
+	var accepted string
+	if task := business.CurrentTask(events); task.Accepted {
+		accepted = task.Proposal.GetID()
+	}
+	var out []*models.Checkin
+	for _, c := range rows {
+		if (c.Kind == models.CheckinBlockStart && c.SlotKey != accepted) ||
+			(c.Kind == models.CheckinBlockFollowup && !worthAsking(events, c.SlotKey)) {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// worthAsking reports whether the latest agreed block is the one of task, with
+// no session logged since it began and the step not completed, skipped or
+// turned down. A session that names no step is one of the step accepted last.
+func worthAsking(events []*models.Event, task string) bool {
+	var latest, accepted string
+	var start, worked time.Time
+	for _, e := range events {
+		var about models.TaskAcceptedPayload // the fields read here are the same in all of them
+		if len(e.Payload) > 0 && json.Unmarshal(e.Payload, &about) != nil {
+			continue
+		}
+		switch e.Type {
+		case models.EventTaskAccepted:
+			accepted = about.TaskEventID
+			if about.ScheduledAt != nil {
+				latest, start = about.TaskEventID, *about.ScheduledAt
+			}
+		case models.EventSessionCompleted:
+			if about.TaskEventID == task || (about.TaskEventID == "" && accepted == task) {
+				worked = e.CreatedAt
+			}
+		case models.EventTaskCompleted, models.EventTaskSkipped, models.EventTaskRejected:
+			if about.TaskEventID == task {
+				return false
+			}
+		}
+	}
+	return latest == task && worked.Before(wholeSecond(start))
+}
+
+// cancel cancels those of the check-ins that are live, at the version read.
+func (p *Planner) cancel(ctx context.Context, rows ...*models.Checkin) error {
+	var errs []error
+	for _, c := range rows {
+		if live(c) {
+			errs = append(errs, p.Checkins.CancelVersion(ctx, c.GetID(), c.Version))
 		}
 	}
 	return errors.Join(errs...)
 }
 
 // dropResume cancels the end of a pause that is over. The goal is read again
-// after resume was: if it is active now, the pause that version belongs to has
-// ended. One planned meanwhile for a new pause has another version and stays.
+// after resume was: if it is not paused now, the pause that version belongs to
+// has ended. One planned meanwhile for a new pause has another version and stays.
 func (p *Planner) dropResume(ctx context.Context, resume *models.Checkin) error {
+	if !live(resume) {
+		return nil
+	}
 	goal, err := p.Goals.GetByID(ctx, resume.GoalID)
-	if err != nil || goal.Status != models.GoalStatusActive {
+	if err != nil || goal.Status == models.GoalStatusPaused {
 		return err
 	}
-	return p.Checkins.CancelVersion(ctx, resume.GetID(), resume.Version)
+	return p.cancel(ctx, resume)
 }
 
 // schedule gives c, or a new check-in when it is nil, the due time and hands it
@@ -219,12 +319,12 @@ func (p *Planner) schedule(
 }
 
 // nextReview returns when the goal is next due for a review, counting from the
-// last one or the last time one was asked for. It reports false when the
-// person's cadence does not call for one yet.
+// last one or the last time one was asked for. One that was due already waits
+// another day. It reports false when the person's cadence does not call for one
+// yet.
 func (p *Planner) nextReview(
 	ctx context.Context,
 	goal *models.Goal,
-	events []*models.Event,
 	last *models.Checkin,
 	now time.Time,
 ) (time.Time, bool, error) {
@@ -240,26 +340,34 @@ func (p *Planner) nextReview(
 	if last != nil && last.SentAt != nil {
 		since = *last.SentAt
 	}
-	sessions := 0
-	for _, e := range events {
-		switch {
-		case e.CreatedAt.Before(since):
-		case e.Type == models.EventReviewCompleted:
-			since, sessions = e.CreatedAt, 0
-		case e.Type == models.EventSessionCompleted:
-			sessions++
-		}
+	var afterSeq int64
+	review, err := p.Events.LatestByGoalAndType(ctx, goal.GetID(), models.EventReviewCompleted)
+	switch {
+	case repository.IsNotFound(err):
+	case err != nil:
+		return time.Time{}, false, err
+	case !review.CreatedAt.Before(since):
+		since, afterSeq = review.CreatedAt, review.Seq
 	}
 
 	switch prefs.ReviewFrequency {
 	case models.ReviewFrequencyWeekly:
 		due := since.Add(reviewInterval)
 		if due.Before(now) {
-			due = now
+			due = now.Add(overdueReviewWait)
 		}
 		return due, true, nil
 	case models.ReviewFrequencyAfterNSessions:
-		return now, sessions >= prefs.ReviewSessionCount, nil
+		n := max(prefs.ReviewSessionCount, 1)
+		sessions, listErr := p.Events.ListSessions(ctx, goal.GetID(), afterSeq, since, n)
+		if listErr != nil || len(sessions) < n {
+			return time.Time{}, false, listErr
+		}
+		dropped := last != nil && last.Status == models.CheckinCancelled
+		if dropped || now.Sub(sessions[n-1].CreatedAt) > justWorked {
+			return now.Add(overdueReviewWait), true, nil
+		}
+		return now, true, nil
 	case models.ReviewFrequencyManual:
 	}
 	return time.Time{}, false, nil

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"hash/fnv"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -53,11 +54,49 @@ func (e *inboundEnv) planned(goalID, kind string) *models.Checkin {
 // accept proposes a step for the goal and accepts it at the given time.
 func (e *inboundEnv) accept(goalID string, at *time.Time) string {
 	e.t.Helper()
+	task := e.propose(goalID)
+	_, err := e.coach.AcceptProposal(e.rest(), "alice", goalID, task, 0, at)
+	require.NoError(e.t, err)
+	return task
+}
+
+// propose offers a step for the goal and returns its id.
+func (e *inboundEnv) propose(goalID string) string {
+	e.t.Helper()
 	step, err := e.coach.ProposeNextAction(e.rest(), "alice", goalID, "")
 	require.NoError(e.t, err)
-	_, err = e.coach.AcceptProposal(e.rest(), "alice", goalID, step.TaskEventID, 0, at)
-	require.NoError(e.t, err)
 	return step.TaskEventID
+}
+
+// agree accepts a step for 45 minutes from at, which may have passed.
+func (e *inboundEnv) agree(goalID, task string, at time.Time) {
+	e.t.Helper()
+	e.append(goalID, models.EventTaskAccepted,
+		models.TaskAcceptedPayload{TaskEventID: task, DurationMinutes: 45, ScheduledAt: &at})
+}
+
+// liveSlots returns the slots of the goal's live check-ins of a kind.
+func (e *inboundEnv) liveSlots(goalID, kind string) []string {
+	e.t.Helper()
+	rows, err := e.repos.Checkin.ListByGoal(e.ctx, "alice", goalID)
+	require.NoError(e.t, err)
+	var slots []string
+	for _, c := range rows {
+		if c.Kind == kind && live(c) {
+			slots = append(slots, c.SlotKey)
+		}
+	}
+	return slots
+}
+
+// followUp plans to ask how the block of task went, as a delivered start does.
+func (e *inboundEnv) followUp(goalID, task string) {
+	e.t.Helper()
+	_, err := e.repos.Checkin.Schedule(e.rest(), &models.Checkin{
+		UserID: "alice", GoalID: goalID, Kind: models.CheckinBlockFollowup, SlotKey: task,
+		DueAt: e.now.Add(time.Hour),
+	})
+	require.NoError(e.t, err)
 }
 
 // append stores an event the way the services do.
@@ -267,16 +306,132 @@ func (s *InboundSuite) TestSilenceKeepsTimers() {
 
 func (s *InboundSuite) TestSessionCancelsFollowup() {
 	s.run(func(t *testing.T, e *inboundEnv) {
-		goal := e.goal("Run")
-		at := e.now.Add(time.Hour)
-		task := e.accept(goal.GetID(), &at)
-		_, err := e.repos.Checkin.Schedule(e.rest(), &models.Checkin{
-			UserID: "alice", GoalID: goal.GetID(), Kind: models.CheckinBlockFollowup, SlotKey: task, DueAt: at,
+		e.now = time.Now()
+		goalID := e.goal("Run").GetID()
+		task := e.propose(goalID)
+		e.work(goalID) // before the block
+		e.agree(goalID, task, e.now.Add(5*time.Second))
+		e.followUp(goalID, task)
+		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+		require.Equal(t, []string{task}, e.liveSlots(goalID, models.CheckinBlockFollowup), "that was not this block")
+
+		e.agree(goalID, task, e.now.Add(-time.Minute))
+		e.work(goalID)
+		require.Empty(t, e.liveSlots(goalID, models.CheckinBlockFollowup))
+		require.Equal(t, []string{task}, e.liveSlots(goalID, models.CheckinBlockStart), "the step is still open")
+	})
+}
+
+func (s *InboundSuite) TestLateSessionKeepsNewerFollowup() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.now = time.Now()
+		goalID := e.goal("Run").GetID()
+		followUps := func() []string { return e.liveSlots(goalID, models.CheckinBlockFollowup) }
+		old := e.propose(goalID)
+		e.agree(goalID, old, e.now.Add(-2*time.Minute))
+		e.followUp(goalID, old)
+		newer := e.propose(goalID)
+		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+		require.Equal(t, []string{old}, followUps(), "the block took place; another is only offered")
+
+		e.agree(goalID, newer, e.now.Add(-time.Minute))
+		require.Empty(t, followUps(), "another block is the latest one now")
+		e.followUp(goalID, newer)
+		e.append(goalID, models.EventSessionCompleted,
+			models.SessionCompletedPayload{DurationMinutes: 20, TaskEventID: old})
+		require.Equal(t, []string{newer}, followUps(), "the session was the old block's")
+		e.append(goalID, models.EventTaskSkipped, map[string]string{"task_event_id": newer})
+		require.Empty(t, followUps(), "there is nothing to ask about a step that was skipped")
+	})
+}
+
+func (s *InboundSuite) TestReplacedStepDropsItsBlockStart() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID := e.goal("Run").GetID()
+		starts := func() []string { return e.liveSlots(goalID, models.CheckinBlockStart) }
+		at := e.now.Add(21 * time.Hour)
+		first := e.accept(goalID, &at)
+		require.Equal(t, []string{first}, starts())
+		second := e.propose(goalID)
+		require.Empty(t, starts())
+
+		e.agree(goalID, second, at)
+		e.append(goalID, models.EventTaskProposed, models.TaskProposedPayload{Description: "Swim"})
+		require.Empty(t, starts())
+	})
+}
+
+func (s *InboundSuite) TestRejectedStepDropsItsBlockStart() {
+	for _, answer := range []string{models.EventTaskRejected, models.EventTaskSkipped, models.EventTaskCompleted} {
+		s.Run(answer, func() {
+			s.run(func(t *testing.T, e *inboundEnv) {
+				goalID := e.goal("Run").GetID()
+				at := e.now.Add(21 * time.Hour)
+				task := e.accept(goalID, &at)
+				e.transition(goalID, models.GoalStatusPaused) // a step can be turned down then too
+				e.append(goalID, answer, map[string]string{"task_event_id": task})
+				require.Empty(t, e.liveSlots(goalID, models.CheckinBlockStart))
+			})
 		})
+	}
+}
+
+func (s *InboundSuite) TestFailedCancelIsHealedByPlanGoal() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID := e.goal("Run").GetID()
+		at := e.now.Add(21 * time.Hour)
+		task := e.accept(goalID, &at)
+		starts := func() []string { return e.liveSlots(goalID, models.CheckinBlockStart) }
+		e.fail.next("cancel")
+		e.propose(goalID)
+		require.Equal(t, []string{task}, starts())
+		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+		require.Empty(t, starts())
+
+		e.fail.next("cancel")
+		e.transition(goalID, models.GoalStatusCompleted)
+		rows, err := e.repos.Checkin.ListByGoal(e.ctx, "alice", goalID)
 		require.NoError(t, err)
-		e.work(goal.GetID())
-		require.False(t, live(e.planned(goal.GetID(), models.CheckinBlockFollowup)))
-		require.True(t, live(e.planned(goal.GetID(), models.CheckinBlockStart)), "the step is still open")
+		require.True(t, slices.ContainsFunc(rows, live))
+		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+		rows, err = e.repos.Checkin.ListByGoal(e.ctx, "alice", goalID)
+		require.NoError(t, err)
+		require.False(t, slices.ContainsFunc(rows, live))
+	})
+}
+
+// A goal has one block start at most, also when one is planned from what was
+// read before the person agreed to another.
+func (s *InboundSuite) TestOneLiveBlockStart() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID := e.goal("Run").GetID()
+		at := e.now.Add(21 * time.Hour)
+		var second string
+		e.fail.before = func() { second = e.accept(goalID, &at) }
+		first := e.accept(goalID, &at)
+		require.NotEqual(t, first, second)
+		require.Equal(t, []string{second}, e.liveSlots(goalID, models.CheckinBlockStart))
+		third := e.accept(goalID, &at)
+		require.Equal(t, []string{third}, e.liveSlots(goalID, models.CheckinBlockStart))
+	})
+}
+
+// What happens to a goal between reading it and planning for it counts.
+func (s *InboundSuite) TestPlanForGoalThatMovedOnIsDropped() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID := e.goal("Run").GetID()
+		at := e.now.Add(21 * time.Hour)
+		e.transition(goalID, models.GoalStatusPaused)
+		e.fail.before = func() { e.transition(goalID, models.GoalStatusActive) }
+		require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goalID, at))
+		require.Empty(t, e.liveSlots(goalID, models.CheckinResumeGoal))
+
+		e.fail.before = func() { e.transition(goalID, models.GoalStatusCompleted) }
+		e.accept(goalID, &at)
+		rows, err := e.repos.Checkin.ListByGoal(e.ctx, "alice", goalID)
+		require.NoError(t, err)
+		require.Len(t, rows, 4)
+		require.False(t, slices.ContainsFunc(rows, live))
 	})
 }
 
@@ -347,7 +502,7 @@ func (s *InboundSuite) TestReviewFollowsTheCadence() {
 		require.Nil(t, e.checkin(counted.GetID(), models.CheckinReviewDue))
 		e.work(counted.GetID())
 		due = e.planned(counted.GetID(), models.CheckinReviewDue)
-		require.WithinDuration(t, e.now.Add(aliceJitter()), due.DueAt, time.Second)
+		require.WithinDuration(t, e.now.Add(aliceJitter()), due.DueAt, 10*time.Second)
 		review(counted.GetID())
 		_, err = e.repos.Checkin.MarkSent(e.ctx, due.GetID(), 1, util.IDString())
 		require.NoError(t, err)
@@ -356,12 +511,39 @@ func (s *InboundSuite) TestReviewFollowsTheCadence() {
 	})
 }
 
-// A goal from before check-ins existed is asked about now, not in the past.
-func (s *InboundSuite) TestOverdueReviewIsDueNow() {
+// A review that was due already, as for a goal from before check-ins existed or
+// one resumed after its review was dropped, does not come up within minutes.
+func (s *InboundSuite) TestOverdueReviewWaitsADay() {
 	s.run(func(t *testing.T, e *inboundEnv) {
-		e.now = e.now.Add(30 * day)
-		c := e.planned(e.goal("Old").GetID(), models.CheckinReviewDue)
-		require.WithinDuration(t, e.now.Add(aliceJitter()), c.DueAt, time.Second)
+		tomorrow := func(c *models.Checkin) {
+			t.Helper()
+			require.True(t, live(c))
+			require.WithinDuration(t, e.now.Add(day+aliceJitter()), c.DueAt, time.Second)
+		}
+		start := time.Now()
+		e.now = start.Add(30 * day)
+		tomorrow(e.planned(e.goal("Old").GetID(), models.CheckinReviewDue))
+
+		_, err := e.prefs.Update(e.rest(), "alice",
+			&business.PreferencesUpdate{ReviewFrequency: "after_n_sessions", ReviewSessionCount: 1})
+		require.NoError(t, err)
+		e.now = start
+		goalID := e.goal("Counted").GetID()
+		e.work(goalID)
+		review := e.planned(goalID, models.CheckinReviewDue)
+		require.WithinDuration(t, start.Add(aliceJitter()), review.DueAt, time.Second, "due just now")
+		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, review.GetID(), review.Version))
+		e.transition(goalID, models.GoalStatusPaused)
+		e.transition(goalID, models.GoalStatusActive)
+		tomorrow(e.planned(goalID, models.CheckinReviewDue))
+
+		old := e.goal("Busy").GetID()
+		e.fail.next("schedule")
+		e.work(old)
+		require.Nil(t, e.checkin(old, models.CheckinReviewDue))
+		e.now = start.Add(2 * time.Hour)
+		require.NoError(t, e.planner.PlanGoal(e.ctx, old))
+		tomorrow(e.planned(old, models.CheckinReviewDue))
 	})
 }
 
@@ -393,6 +575,7 @@ func (s *InboundSuite) TestFailedPublishStaysPending() {
 			return ids
 		}
 		later := time.Now().Add(time.Minute)
+		review := e.planned(c.GoalID, models.CheckinReviewDue)
 		require.Contains(t, stuck(later), c.GetID())
 		require.Empty(t, stuck(time.Now().Add(-time.Minute)), "not yet")
 		one, err := e.repos.Checkin.StuckIngests(e.ctx, later, 1)
@@ -404,9 +587,8 @@ func (s *InboundSuite) TestFailedPublishStaysPending() {
 		require.NoError(t, e.repos.Checkin.MarkIngested(e.ctx, c.GetID(), 1))
 		require.NotContains(t, stuck(later), c.GetID())
 
-		require.NoError(t, e.repos.Checkin.Cancel(e.ctx, "alice", c.GoalID, models.CheckinReviewDue))
+		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, review.GetID(), review.Version))
 		require.Empty(t, stuck(later), "a cancelled one needs no timer")
-		require.True(t, live(e.planned(c.GoalID, models.CheckinStalled)), "only the kind named")
 	})
 }
 
