@@ -19,7 +19,8 @@ type turnState struct {
 // WithTurnKey binds a conversation turn key to ctx. Every event appended
 // under the returned context gets the idempotency key
 // <turn>:<eventType>:<n>, so a redelivered turn (which starts a fresh context)
-// regenerates the same keys and its events take effect once.
+// regenerates the same keys and its events take effect once. A turn context
+// must be used sequentially: counters are ordered by call order.
 func WithTurnKey(ctx context.Context, key string) context.Context {
 	return context.WithValue(ctx, turnKeyCtx{}, &turnState{key: key, counts: map[string]int{}})
 }

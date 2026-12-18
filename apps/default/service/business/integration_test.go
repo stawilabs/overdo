@@ -459,6 +459,7 @@ func (s *Suite) TestTurnKeyMakesAppendsIdempotent() {
 		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
 		require.NoError(t, err)
 		require.Equal(t, 1, countType(events, models.EventSessionCompleted))
+		require.Equal(t, 1, countType(events, models.EventTaskCompleted))
 
 		// A different turn is new work; no key at all is never deduplicated.
 		turn2 := business.WithTurnKey(ctx, "turn-2")
@@ -530,6 +531,21 @@ func (s *Suite) TestProposeReplaysWithoutLLM() {
 		require.Equal(t, 1, e.llm.calls, "the redelivery must not call the LLM")
 		require.Equal(t, first, again)
 		require.NotEmpty(t, again.TaskEventID)
+	})
+}
+
+func (s *Suite) TestProposeReplayForAnotherGoalConflicts() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		a, err := e.goals.CreateGoal(ctx, "alice", "Write", "")
+		require.NoError(t, err)
+		b, err := e.goals.CreateGoal(ctx, "alice", "Run", "")
+		require.NoError(t, err)
+
+		_, err = e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", a.GetID(), "")
+		require.NoError(t, err)
+		_, err = e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", b.GetID(), "")
+		require.ErrorIs(t, err, business.ErrConflict)
+		require.Equal(t, 1, e.llm.calls)
 	})
 }
 

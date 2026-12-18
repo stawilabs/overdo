@@ -164,7 +164,7 @@ func (s *CoachService) ProposeNextAction(
 		return nil, invalidf("message must be at most %d characters", MaxMessageChars)
 	}
 
-	if replayed, replayErr := s.replayedProposal(ctx, userID); replayErr != nil || replayed != nil {
+	if replayed, replayErr := s.replayedProposal(ctx, userID, goalID); replayErr != nil || replayed != nil {
 		return replayed, replayErr
 	}
 
@@ -207,7 +207,7 @@ func (s *CoachService) ProposeNextAction(
 
 // replayedProposal returns the proposal a redelivered turn already stored, or
 // nil when this turn has not proposed yet. It never calls the LLM.
-func (s *CoachService) replayedProposal(ctx context.Context, userID string) (*TaskProposal, error) {
+func (s *CoachService) replayedProposal(ctx context.Context, userID, goalID string) (*TaskProposal, error) {
 	key, ok := NextTurnKey(ctx, models.EventTaskProposed)
 	if !ok {
 		return nil, nil //nolint:nilnil // nil means "no replay"
@@ -218,6 +218,9 @@ func (s *CoachService) replayedProposal(ctx context.Context, userID string) (*Ta
 			return nil, nil //nolint:nilnil // nil means "no replay"
 		}
 		return nil, fmt.Errorf("check replayed proposal: %w", err)
+	}
+	if stored.GoalID != goalID {
+		return nil, fmt.Errorf("%w: this turn already proposed for a different goal", ErrConflict)
 	}
 	var payload models.TaskProposedPayload
 	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
