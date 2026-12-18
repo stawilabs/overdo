@@ -239,14 +239,30 @@ func (s *StartSuite) TestRepeatStartDoesNotReaskOrReawait() {
 		state, err = e.repos.State.Get(ctx, "hana")
 		require.NoError(t, err)
 		require.Equal(t, "accept", state.Awaiting)
+	})
+}
 
-		// Awaiting cleared by the person's later reply must not come back.
-		state.Awaiting = ""
-		require.NoError(t, e.repos.State.Save(ctx, state))
-		require.NoError(t, e.starter.Start(ctx, "hana", "", "chat"))
-		state, err = e.repos.State.Get(ctx, "hana")
-		require.NoError(t, err)
-		require.Empty(t, state.Awaiting)
+func (s *StartSuite) TestRepeatStartKeepsPendingTimezoneQuestion() {
+	s.run(func(t *testing.T, ctx context.Context, e *startEnv) {
+		awaiting := func() string {
+			state, err := e.repos.State.Get(ctx, "kim")
+			require.NoError(t, err)
+			return state.Awaiting
+		}
+
+		require.NoError(t, e.starter.Start(ctx, "kim", "", "chat"))
+		require.Equal(t, "timezone", awaiting())
+
+		require.NoError(t, e.starter.Start(ctx, "kim", "", "chat"))
+		require.Equal(t, "timezone", awaiting(), "the question is still open")
+		require.Len(t, e.messenger.Sent(), 1, "nothing more is sent")
+
+		require.NoError(t, e.starter.Start(ctx, "kim", "Africa/Nairobi", "chat"))
+		require.Empty(t, awaiting(), "a known timezone answers the question")
+		require.Len(t, e.messenger.Sent(), 1)
+
+		require.NoError(t, e.starter.Start(ctx, "kim", "", "chat"))
+		require.Empty(t, awaiting(), "an answered question does not come back")
 	})
 }
 

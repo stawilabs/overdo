@@ -76,7 +76,11 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 		return err
 	}
 	if conv.WelcomeSentAt != nil {
-		// Delivered already: send nothing, and neither ask nor await again.
+		// Delivered already: send nothing. The question the welcome asked stays
+		// open until the timezone is known, so a late answer is still understood.
+		if !timezoneKnown {
+			return nil
+		}
 		return s.setAwaitingTimezone(ctx, userID, false)
 	}
 	if err = s.setAwaitingTimezone(ctx, userID, !timezoneKnown); err != nil {
