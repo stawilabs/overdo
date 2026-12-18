@@ -658,7 +658,7 @@ func (s *Suite) TestLeaseIsExclusiveUntilExpiry() {
 		ok, err = e.repos.Turn.TakeLease(ctx, "m1", now.Add(time.Hour), lease)
 		require.NoError(t, err)
 		require.False(t, ok, "a replied turn is never leased again")
-		require.ErrorIs(t, e.repos.Turn.MarkStatus(ctx, "missing", models.TurnDropped), gorm.ErrRecordNotFound)
+		require.ErrorIs(t, e.repos.Turn.MarkStatus(ctx, "missing", models.TurnDropped), repository.ErrConflict)
 	})
 }
 
@@ -751,5 +751,51 @@ func (s *Suite) TestConversationUpsert() {
 		require.WithinDuration(t, until, *again.PausedUntil, time.Second)
 
 		require.ErrorIs(t, e.repos.Conversation.SetChannel(ctx, "nobody", "chat"), gorm.ErrRecordNotFound)
+	})
+}
+
+func (s *Suite) TestMarkStatusIsConditional() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		turns := e.repos.Turn
+		status := func(id string) string {
+			got, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice"})
+			require.NoError(t, err)
+			return got.Status
+		}
+		for _, id := range []string{"recv", "appl", "repl", "drop"} {
+			_, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice"})
+			require.NoError(t, err)
+		}
+		require.NoError(t, turns.MarkApplied(ctx, "appl", "i", "r", "t"))
+		require.NoError(t, turns.MarkStatus(ctx, "repl", models.TurnReplied))
+		require.NoError(t, turns.MarkStatus(ctx, "drop", models.TurnDropped))
+
+		require.ErrorIs(t, turns.MarkStatus(ctx, "repl", models.TurnDropped), repository.ErrConflict)
+		require.ErrorIs(t, turns.MarkStatus(ctx, "repl", models.TurnReceived), repository.ErrConflict)
+		require.ErrorIs(t, turns.MarkStatus(ctx, "drop", models.TurnReplied), repository.ErrConflict)
+		require.ErrorIs(t, turns.MarkStatus(ctx, "appl", models.TurnDropped), repository.ErrConflict,
+			"applied only moves to replied")
+		require.ErrorIs(t, turns.MarkStatus(ctx, "appl", models.TurnReceived), repository.ErrConflict)
+		require.ErrorIs(t, turns.MarkStatus(ctx, "missing", models.TurnDropped), repository.ErrConflict)
+
+		require.Equal(t, models.TurnReplied, status("repl"))
+		require.Equal(t, models.TurnDropped, status("drop"))
+		require.Equal(t, models.TurnApplied, status("appl"))
+
+		require.NoError(t, turns.MarkStatus(ctx, "appl", models.TurnReplied))
+		require.NoError(t, turns.MarkStatus(ctx, "recv", models.TurnDeferred))
+		require.Equal(t, models.TurnDeferred, status("recv"))
+		require.NoError(t, turns.MarkStatus(ctx, "recv", models.TurnDropped), "deferred can still be dropped")
+	})
+}
+
+func (s *Suite) TestUpsertKeepsChannelWhenEmpty() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		require.NoError(t, e.repos.Conversation.Upsert(ctx,
+			&models.Conversation{UserID: "alice", Channel: "sms", Status: models.ConversationActive}))
+
+		again := &models.Conversation{UserID: "alice", Status: models.ConversationActive}
+		require.NoError(t, e.repos.Conversation.Upsert(ctx, again))
+		require.Equal(t, "sms", again.Channel, "an empty channel keeps the stored one")
 	})
 }

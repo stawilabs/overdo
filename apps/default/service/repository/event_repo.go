@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"time"
 
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
@@ -32,8 +31,6 @@ type EventRepository interface {
 	NextSeq(ctx context.Context, goalID string) (int64, error)
 	// GetByIdempotencyKey returns the user's event stored under key, or a not-found error.
 	GetByIdempotencyKey(ctx context.Context, userID, key string) (*models.Event, error)
-	// CountByUserTypesSince counts a user's events of the given types created at or after since.
-	CountByUserTypesSince(ctx context.Context, userID string, types []string, since time.Time) (int64, error)
 }
 
 type eventRepository struct {
@@ -123,25 +120,6 @@ func (r *eventRepository) NextSeq(ctx context.Context, goalID string) (int64, er
 	}
 
 	return maxSeq + 1, nil
-}
-
-func (r *eventRepository) CountByUserTypesSince(
-	ctx context.Context,
-	userID string,
-	types []string,
-	since time.Time,
-) (int64, error) {
-	db := r.Pool().DB(ctx, false)
-
-	var count int64
-	result := db.Table(models.Event{}.TableName()).
-		Where("user_id = ? AND type IN ? AND created_at >= ? AND deleted_at IS NULL", userID, types, since).
-		Count(&count)
-	if result.Error != nil {
-		return 0, fmt.Errorf("count user events: %w", result.Error)
-	}
-
-	return count, nil
 }
 
 // MarshalPayload encodes a payload struct to JSON for event storage.

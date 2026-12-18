@@ -16,13 +16,20 @@ import (
 	"github.com/antinvestor/common/v3/connection"
 	"github.com/antinvestor/common/v3/servicecatalog"
 	"github.com/pitabwire/frame/v3/client"
+	"github.com/rs/xid"
 )
 
 // Messenger delivers a reply to a user over one of their channels.
 type Messenger interface {
-	// Send queues text for userID on channel; messageID makes the send idempotent.
+	// Send queues text for userID on channel. messageID must be a valid xid
+	// (ErrInvalidMessageID otherwise); the notification service dedupes on it.
 	Send(ctx context.Context, userID, channel, messageID, text string) error
 }
+
+// ErrInvalidMessageID means a message id is not a valid xid. The notification
+// service dedupes only xids and silently replaces any other id, so a retry
+// with one would be delivered twice.
+var ErrInvalidMessageID = errors.New("message id must be a valid xid")
 
 type messenger struct {
 	client         notificationv1connect.NotificationServiceClient
@@ -42,6 +49,9 @@ func NewMessenger(
 }
 
 func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text string) error {
+	if _, err := xid.FromString(messageID); err != nil {
+		return fmt.Errorf("%w: %q", ErrInvalidMessageID, messageID)
+	}
 	if _, ok := m.routes[channel]; !ok {
 		channel = m.defaultChannel
 	}

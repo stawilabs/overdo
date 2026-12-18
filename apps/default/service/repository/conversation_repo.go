@@ -60,9 +60,14 @@ func (r *conversationRepository) Get(ctx context.Context, userID string) (*model
 
 func (r *conversationRepository) Upsert(ctx context.Context, c *models.Conversation) error {
 	db := r.Pool().DB(ctx, false)
+	// An empty channel (a send with no known channel) keeps the stored one.
+	assign := map[string]any{columnModifiedAt: time.Now()}
+	if c.Channel != "" {
+		assign["channel"] = c.Channel
+	}
 	err := db.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: columnUserID}},
-		DoUpdates: clause.Assignments(map[string]any{"channel": c.Channel, columnModifiedAt: time.Now()}),
+		DoUpdates: clause.Assignments(assign),
 	}).Create(c).Error
 	if err != nil {
 		return fmt.Errorf("upsert conversation: %w", err)
@@ -111,6 +116,8 @@ type TurnRepository interface {
 	// MarkApplied records the outcome of a received turn. It returns
 	// ErrConflict when the turn is no longer received.
 	MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error
+	// MarkStatus moves a turn to status. Replied and dropped turns never change and
+	// an applied one only becomes replied; otherwise it returns ErrConflict.
 	MarkStatus(ctx context.Context, messageID, status string) error
 	// CountSince counts a user's turns created at or after since.
 	CountSince(ctx context.Context, userID string, since time.Time) (int64, error)
@@ -184,14 +191,17 @@ func (r *turnRepository) MarkApplied(ctx context.Context, messageID, intent, rep
 }
 
 func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status string) error {
+	// A replied or dropped turn is final; an applied one only moves on to replied.
 	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
-		Where("message_id = ? AND deleted_at IS NULL", messageID).
+		Where("message_id = ? AND deleted_at IS NULL AND (status IN ? OR (status = ? AND ? = ?))",
+			messageID, []string{models.TurnReceived, models.TurnDeferred}, models.TurnApplied,
+			status, models.TurnReplied).
 		Updates(map[string]any{columnStatus: status, columnModifiedAt: time.Now()})
 	if res.Error != nil {
 		return fmt.Errorf("mark turn %s: %w", status, res.Error)
 	}
 	if res.RowsAffected == 0 {
-		return fmt.Errorf("mark turn %s: %w", status, gorm.ErrRecordNotFound)
+		return fmt.Errorf("mark turn %s: %w", status, ErrConflict)
 	}
 	return nil
 }

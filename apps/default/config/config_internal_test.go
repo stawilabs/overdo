@@ -1,9 +1,11 @@
 package config
 
 import (
+	"os"
 	"strings"
 	"testing"
 
+	frameconfig "github.com/pitabwire/frame/v3/config"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,4 +60,39 @@ func TestValidateConversations(t *testing.T) {
 
 	cfg.ConversationsEnabled = false
 	require.NoError(t, cfg.ValidateRuntime(), "disabled conversations need no settings")
+}
+
+func TestDailyLLMCalls(t *testing.T) {
+	five, zero := 5, 0
+	tests := []struct {
+		name          string
+		set           *int
+		conversations bool
+		want          int
+	}{
+		{"unset, conversations off", nil, false, 60},
+		{"unset, conversations on", nil, true, 30},
+		{"explicit value wins", &five, true, 5},
+		{"explicit zero disables", &zero, true, 0},
+		{"explicit zero, conversations off", &zero, false, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{LLMDailyCallsPerUser: tt.set, ConversationsEnabled: tt.conversations}
+			require.Equal(t, tt.want, cfg.DailyLLMCalls())
+		})
+	}
+}
+
+func TestDailyLLMCallsFromEnv(t *testing.T) {
+	t.Setenv("LLM_DAILY_CALLS_PER_USER", "0")
+	cfg, err := frameconfig.FromEnv[Config]()
+	require.NoError(t, err)
+	require.Equal(t, 0, cfg.DailyLLMCalls(), "an explicit 0 is kept, not replaced by a default")
+
+	t.Setenv("LLM_DAILY_CALLS_PER_USER", "")
+	_ = os.Unsetenv("LLM_DAILY_CALLS_PER_USER")
+	cfg, err = frameconfig.FromEnv[Config]()
+	require.NoError(t, err)
+	require.Equal(t, 60, cfg.DailyLLMCalls())
 }

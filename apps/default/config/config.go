@@ -52,8 +52,8 @@ type Config struct {
 	LLMJSONMode bool `env:"LLM_JSON_MODE" envDefault:"true"`
 
 	// LLMDailyCallsPerUser caps LLM calls per user per UTC day, however they
-	// arrive (0 disables). Conversations and the REST API share it.
-	LLMDailyCallsPerUser int `env:"LLM_DAILY_CALLS_PER_USER" envDefault:"30"`
+	// arrive. Nil means unset; read it through DailyLLMCalls.
+	LLMDailyCallsPerUser *int `env:"LLM_DAILY_CALLS_PER_USER"`
 
 	// Conversations: Overdo talks to people only through the notification service.
 	ConversationsEnabled bool `env:"CONVERSATIONS_ENABLED" envDefault:"false"`
@@ -85,6 +85,25 @@ type Config struct {
 
 	// SchedulerSearchWindowDays is how many days ahead to look for a free working slot.
 	SchedulerSearchWindowDays int `env:"SCHEDULER_SEARCH_WINDOW_DAYS" envDefault:"7"`
+}
+
+const (
+	defaultDailyLLMCalls              = 60
+	defaultDailyLLMCallsConversations = 30
+)
+
+// DailyLLMCalls is the per-user daily LLM quota (0 disables). An explicit
+// LLM_DAILY_CALLS_PER_USER always wins; unset it is 30 when conversations
+// are enabled and 60 otherwise.
+func (c *Config) DailyLLMCalls() int {
+	switch {
+	case c.LLMDailyCallsPerUser != nil:
+		return *c.LLMDailyCallsPerUser
+	case c.ConversationsEnabled:
+		return defaultDailyLLMCallsConversations
+	default:
+		return defaultDailyLLMCalls
+	}
 }
 
 // FastModel returns the model for low-stakes generations.
@@ -166,7 +185,7 @@ func (c *Config) ValidateRuntime() error {
 	if c.LLMRequestTimeout <= 0 {
 		errs = append(errs, errors.New("LLM_REQUEST_TIMEOUT must be positive"))
 	}
-	if c.LLMDailyCallsPerUser < 0 {
+	if c.DailyLLMCalls() < 0 {
 		errs = append(errs, errors.New("LLM_DAILY_CALLS_PER_USER must not be negative"))
 	}
 	if c.SchedulerSearchWindowDays <= 0 {
