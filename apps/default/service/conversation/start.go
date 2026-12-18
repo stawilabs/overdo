@@ -61,40 +61,56 @@ func NewStarter(
 // and reused by every later call, so a send that failed is retried under the
 // same id, and the notification service, which dedupes on the id, shows the
 // person one welcome however many times Start runs.
+//
+// What takes time, planning check-ins, comes after the welcome.
 func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) error {
-	conv, err := openConversation(ctx, s.convs, s.planner, s.defaultChannel, userID, knownChannel(s.routes, channel))
+	conv, err := openConversation(ctx, s.convs, s.defaultChannel, userID, knownChannel(s.routes, channel))
 	if err != nil {
 		return err
 	}
-
-	known, err := s.saveTimezone(ctx, conv, timezone)
+	prefs, err := s.prefs.GetOrCreate(ctx, userID)
 	if err != nil {
-		return err
+		return fmt.Errorf("start conversation: %w", err)
 	}
-	if conv.WelcomeSentAt != nil {
-		// Delivered already: send nothing. The question the welcome asked stays
-		// open until the timezone is known, so a late answer is still understood.
-		if !known {
-			return nil
+	known := timezoneKnown(conv, prefs)
+	save := !known && validTimezone(timezone)
+	if conv.WelcomeSentAt == nil {
+		if err = s.welcome(ctx, conv, !known && !save); err != nil {
+			return err
 		}
-		return s.setAwaitingTimezone(ctx, userID, false)
 	}
-	if err = s.setAwaitingTimezone(ctx, userID, !known); err != nil {
+	if save {
+		if err = s.saveTimezone(ctx, userID, timezone); err != nil {
+			return err
+		}
+	}
+	if known || save {
+		// The question an earlier welcome asked is open until now.
+		if err = s.setAwaitingTimezone(ctx, userID, false); err != nil {
+			return err
+		}
+	}
+	planExisting(ctx, s.convs, s.planner, conv)
+	return nil
+}
+
+// welcome sends the welcome, with the question where the person is when ask is set.
+func (s *Starter) welcome(ctx context.Context, conv *models.Conversation, ask bool) error {
+	if err := s.setAwaitingTimezone(ctx, conv.UserID, ask); err != nil {
 		return err
 	}
-
-	welcomeID, err := s.convs.ClaimWelcomeMessageID(ctx, userID, util.IDString())
+	welcomeID, err := s.convs.ClaimWelcomeMessageID(ctx, conv.UserID, util.IDString())
 	if err != nil {
 		return fmt.Errorf("start conversation: %w", err)
 	}
 	text := welcomeText
-	if !known {
+	if ask {
 		text += askTimezoneText
 	}
-	if err = s.messenger.Send(ctx, userID, conv.Channel, welcomeID, "", text); err != nil {
+	if err = s.messenger.Send(ctx, conv.UserID, conv.Channel, welcomeID, "", text); err != nil {
 		return fmt.Errorf("send welcome: %w", err)
 	}
-	if err = s.convs.MarkWelcomeSent(ctx, userID); err != nil {
+	if err = s.convs.MarkWelcomeSent(ctx, conv.UserID); err != nil {
 		return fmt.Errorf("start conversation: %w", err)
 	}
 	return nil
@@ -102,12 +118,9 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 
 // openConversation creates userID's conversation or records the channel they
 // now write on. An empty channel keeps the stored one, or else defaultChannel.
-// The first time it plans check-ins for the goals the person has already: while
-// there was no conversation, their timers ended.
 func openConversation(
 	ctx context.Context,
 	convs repository.ConversationRepository,
-	planner *Planner,
 	defaultChannel, userID, channel string,
 ) (*models.Conversation, error) {
 	conv := &models.Conversation{UserID: userID, Channel: channel}
@@ -120,17 +133,33 @@ func openConversation(
 		}
 		conv.Channel = defaultChannel
 	}
-	if conv.CheckinsPlannedAt == nil {
-		err := planner.PlanPerson(ctx, userID)
-		if err == nil {
-			err = convs.MarkCheckinsPlanned(ctx, userID)
-		}
-		if err != nil {
-			// No reason to keep them from talking; the next opening or message tries again.
-			util.Log(ctx).WithError(err).Error("could not plan check-ins for a new conversation")
-		}
-	}
 	return conv, nil
+}
+
+// planExisting plans check-ins for the goals the person had before conv was first
+// opened: while there was no conversation, their timers ended. It may take a few
+// seconds, so whoever calls it answers the person first.
+func planExisting(
+	ctx context.Context,
+	convs repository.ConversationRepository,
+	planner *Planner,
+	conv *models.Conversation,
+) {
+	if conv.CheckinsPlannedAt != nil {
+		return
+	}
+	// Going over all goals again at each message would not help one that fails.
+	failed, err := planner.planPerson(ctx, conv.UserID)
+	if len(failed) > 0 {
+		util.Log(ctx).WithError(errors.Join(failed...)).Error("could not plan check-ins of a goal; maintenance will")
+	}
+	if err == nil {
+		err = convs.MarkCheckinsPlanned(ctx, conv.UserID)
+	}
+	if err != nil {
+		// No reason to keep them from talking; the next opening or message tries again.
+		util.Log(ctx).WithError(err).Error("could not plan check-ins for a new conversation")
+	}
 }
 
 // knownChannel returns channel when Overdo can send on it, "" otherwise.
@@ -148,26 +177,15 @@ func timezoneKnown(conv *models.Conversation, prefs *models.UserPreferences) boo
 	return conv.TimezoneSet || (prefs.Timezone != "" && prefs.Timezone != defaultTimezone)
 }
 
-// saveTimezone saves timezone when it is valid and the person has not chosen
-// one, and reports whether the person's timezone is known.
-func (s *Starter) saveTimezone(ctx context.Context, conv *models.Conversation, timezone string) (bool, error) {
-	prefs, err := s.prefs.GetOrCreate(ctx, conv.UserID)
-	if err != nil {
-		return false, fmt.Errorf("start conversation: %w", err)
+// saveTimezone saves the timezone the app gave as the person's own.
+func (s *Starter) saveTimezone(ctx context.Context, userID, timezone string) error {
+	if _, err := s.prefs.Update(ctx, userID, &business.PreferencesUpdate{Timezone: timezone}); err != nil {
+		return fmt.Errorf("start conversation: %w", err)
 	}
-	if timezoneKnown(conv, prefs) {
-		return true, nil
+	if err := s.convs.MarkTimezoneSet(ctx, userID); err != nil {
+		return fmt.Errorf("start conversation: %w", err)
 	}
-	if !validTimezone(timezone) {
-		return false, nil
-	}
-	if _, err = s.prefs.Update(ctx, conv.UserID, &business.PreferencesUpdate{Timezone: timezone}); err != nil {
-		return false, fmt.Errorf("start conversation: %w", err)
-	}
-	if err = s.convs.MarkTimezoneSet(ctx, conv.UserID); err != nil {
-		return false, fmt.Errorf("start conversation: %w", err)
-	}
-	return true, nil
+	return nil
 }
 
 // setAwaitingTimezone makes the coach wait for a timezone (ask) or stops

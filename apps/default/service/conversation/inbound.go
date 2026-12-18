@@ -177,7 +177,13 @@ func (h *inboundHandler) handleTurn(ctx context.Context, hd *hold, m *inbound) e
 	if turn.Status != models.TurnApplied {
 		return nil // answered before, or dropped
 	}
-	return h.reply(ctx, turn)
+	if err = h.reply(ctx, turn); err != nil {
+		return err
+	}
+	if hd.conv != nil {
+		planExisting(ctx, h.Conversations, h.Planner, hd.conv)
+	}
+	return nil
 }
 
 // takeTurn finds or creates m's turn and, when it still has to be applied,
@@ -289,10 +295,11 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 		return h.markApplied(ctx, hd, turn, models.TurnDeferred, skippedText(text))
 	}
 
-	conv, err := openConversation(ctx, h.Conversations, h.Planner, h.DefaultChannel, turn.UserID, turn.Channel)
+	conv, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel)
 	if err != nil {
 		return err
 	}
+	hd.conv = conv
 	r, err := h.newRequest(ctx, conv, text)
 	if err != nil {
 		return err

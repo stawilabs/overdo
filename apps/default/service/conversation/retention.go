@@ -112,10 +112,12 @@ func (m *Maintainer) Run(ctx context.Context) (Report, error) {
 	report := Report{Done: map[string]int64{}, Left: map[string]int64{}}
 	var errs []error
 	var all int64
+	var last string
 	for _, s := range m.steps(m.Planner.Now()) {
 		if pass.Err() != nil {
 			break
 		}
+		last = s.name
 		done, more, err := m.step(pass, s, &report)
 		all += done
 		report.More = report.More || (err == nil && more && done > 0)
@@ -126,7 +128,7 @@ func (m *Maintainer) Run(ctx context.Context) (Report, error) {
 	if pass.Err() != nil && ctx.Err() == nil {
 		// What was cut short is for the next pass, unless this one got nowhere.
 		report.More = all > 0
-		util.Log(ctx).Warn("maintenance ran out of time")
+		util.Log(ctx).Warn("maintenance ran out of time", "step", last)
 	}
 	util.Log(ctx).Info("maintenance ran", "done", report.Done, "left", report.Left)
 	return report, errors.Join(errs...)

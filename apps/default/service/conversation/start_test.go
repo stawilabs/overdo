@@ -3,8 +3,10 @@ package conversation_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/datastore"
@@ -18,6 +20,7 @@ import (
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/conversation"
+	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
@@ -325,5 +328,94 @@ func (s *StartSuite) TestClaimWelcomeForMissingConversationIsNotFound() {
 	s.run(func(t *testing.T, ctx context.Context, e *startEnv) {
 		_, err := e.repos.Conversation.ClaimWelcomeMessageID(ctx, "nobody", util.IDString())
 		require.True(t, repository.IsNotFound(err), "got %v", err)
+	})
+}
+
+// blockedQueue is a broker that cannot be reached: publishing waits a second. It notes how many messages had gone out when planning began.
+type blockedQueue struct {
+	messenger *recordingMessenger
+	once      sync.Once
+	sent      int
+}
+
+func (q *blockedQueue) Publish(ctx context.Context, _ string, _ any, _ ...map[string]string) error {
+	q.once.Do(func() { q.sent = len(q.messenger.Sent()) })
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(time.Second):
+		return errors.New("broker down")
+	}
+}
+
+// With the broker down, someone who has many goals still gets an answer at once,
+// and planning gives up after a few seconds. Maintenance does the rest.
+func (s *InboundSuite) TestAnswerComesBeforePlanning() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		const goals = 20
+		e.now = time.Now()
+		unobserved := business.NewGoalService(e.repos.Goal, e.repos.Event)
+		for _, user := range []string{"alice", "bob"} {
+			for i := range goals {
+				_, err := unobserved.CreateGoal(e.as(user, tenantID, partitionID), user, fmt.Sprintf("Goal %d", i), "")
+				require.NoError(t, err)
+			}
+		}
+		open := func(user string, do func(*conversation.Planner) error) {
+			t.Helper()
+			broker := &blockedQueue{messenger: e.messenger}
+			planner := conversation.NewPlanner(conversation.PlannerDeps{
+				Goals: e.repos.Goal, Events: e.repos.Event, Preferences: e.repos.UserPreferences,
+				Checkins: e.repos.Checkin, Pending: e.repos.PendingPlan, Queue: broker,
+			})
+			before, began := len(e.messenger.Sent()), time.Now()
+			require.NoError(t, do(planner))
+			require.Less(t, time.Since(began), 10*time.Second)
+			require.Equal(t, before+1, broker.sent, "the answer went out first")
+
+			conv, err := e.repos.Conversation.Get(e.ctx, user)
+			require.NoError(t, err)
+			require.NotNil(t, conv.CheckinsPlannedAt, "the rest is maintenance's, not the next message's")
+		}
+		open("alice", func(planner *conversation.Planner) error {
+			prefs := business.NewPreferencesService(
+				repository.NewObservedPreferencesRepository(e.repos.UserPreferences, planner))
+			return conversation.NewStarter(e.repos.Conversation, planner, e.repos.State, prefs, e.messenger,
+				testRoutes, "chat").Start(e.rest(), "alice", "Africa/Nairobi", "chat")
+		})
+		open("bob", func(planner *conversation.Planner) error {
+			deps := e.deps
+			deps.Planner = planner
+			return conversation.NewInboundHandler(deps).Handle(e.ctx, headers(), body(t, message("m1", "bob", "help")))
+		})
+
+		left, err := e.repos.PendingPlan.Oldest(e.ctx, time.Now().Add(time.Minute), 100)
+		require.NoError(t, err)
+		require.GreaterOrEqual(t, len(left), 2*goals-4, "what was not planned is marked")
+		e.age(&models.PendingPlan{}, "pending_at", time.Now().Add(-11*time.Minute))
+		e.maintain()
+		var planned int64
+		require.NoError(t, e.db.DB(e.ctx, true).Model(&models.Checkin{}).Distinct("goal_id").Count(&planned).Error)
+		require.EqualValues(t, 2*goals, planned)
+	})
+}
+
+// A goal that cannot be planned does not make every message go over all goals.
+func (s *InboundSuite) TestFailingGoalIsLeftToMaintenance() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		unobserved := business.NewGoalService(e.repos.Goal, e.repos.Event)
+		for _, title := range []string{"Run", "Swim"} {
+			_, err := unobserved.CreateGoal(e.rest(), "alice", title, "")
+			require.NoError(t, err)
+		}
+		e.fail.next("schedule")
+		require.NoError(t, e.starter.Start(e.rest(), "alice", "", "chat"))
+
+		conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+		require.NoError(t, err)
+		require.NotNil(t, conv.CheckinsPlannedAt)
+		left, err := e.repos.PendingPlan.Oldest(e.ctx, time.Now().Add(time.Minute), 10)
+		require.NoError(t, err)
+		require.Len(t, left, 1)
 	})
 }

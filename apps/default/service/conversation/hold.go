@@ -43,6 +43,7 @@ type hold struct {
 	messageID    string
 	claimedUntil time.Time            // zero until the person is claimed
 	leases       map[string]time.Time // message id -> end of its lease
+	conv         *models.Conversation // as opened by this delivery, nil before
 }
 
 // clock returns the time as the database keeps it, since leases are matched exactly.

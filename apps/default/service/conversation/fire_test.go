@@ -981,7 +981,8 @@ func (s *InboundSuite) TestQuietUntilAfterStopPlansAgain() {
 }
 
 // Someone who set goals without a conversation had their timers end. Opening one,
-// in the app or with a first message, starts them.
+// in the app or with a first message, starts them. Maintenance starts those of a goal
+// that could not be planned then.
 func (s *InboundSuite) TestFirstOpeningPlansTheGoalsThereAre() {
 	open := map[string]func(e *inboundEnv) error{
 		"app":     func(e *inboundEnv) error { return e.starter.Start(e.rest(), "alice", "", "chat") },
@@ -1001,7 +1002,9 @@ func (s *InboundSuite) TestFirstOpeningPlansTheGoalsThereAre() {
 				}
 				e.fail.next("schedule")
 				require.NoError(t, opened(e), "they can talk all the same")
-				require.NoError(t, opened(e))
+				e.now = time.Now()
+				e.age(&models.PendingPlan{}, "pending_at", e.now.Add(-11*time.Minute))
+				e.maintain()
 				versions := map[string]uint{}
 				for _, goalID := range goals {
 					for _, kind := range kinds {

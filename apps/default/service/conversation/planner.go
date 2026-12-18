@@ -62,6 +62,8 @@ const (
 	slotResume  = "resume"
 
 	planTries = 5
+	// planPersonFor is how long planning for all goals of a person may take.
+	planPersonFor = 3 * time.Second
 	// clockGrace is how far our clock may be behind that of a timer.
 	clockGrace = time.Minute
 )
@@ -111,17 +113,41 @@ func (p *Planner) OnTimezone(ctx context.Context, userID string) error {
 	return p.PlanPerson(ctx, userID)
 }
 
-// PlanPerson does what PlanGoal does for each active goal of the person.
+// PlanPerson does what PlanGoal does for each active goal of the person, for a
+// few seconds at most. Goals it does not get to are left to maintenance; it fails
+// when one could not be planned.
 func (p *Planner) PlanPerson(ctx context.Context, userID string) error {
+	failed, err := p.planPerson(ctx, userID)
+	return errors.Join(append(failed, err)...)
+}
+
+// planPerson is PlanPerson, but returns apart from its own error what went wrong
+// with single goals. Every goal that is not planned is marked for maintenance.
+func (p *Planner) planPerson(ctx context.Context, userID string) ([]error, error) {
 	goals, err := p.Goals.ListByUser(ctx, userID, string(models.GoalStatusActive))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	var errs []error
+	bounded, cancel := context.WithTimeout(ctx, planPersonFor)
+	defer cancel()
+	var failed []error
+	var left []*models.Goal
 	for _, g := range goals {
-		errs = append(errs, p.PlanGoal(ctx, g.GetID()))
+		if bounded.Err() == nil {
+			if err = p.PlanGoal(bounded, g.GetID()); err == nil {
+				continue
+			}
+		}
+		left = append(left, g)
+		if bounded.Err() == nil {
+			failed = append(failed, err)
+		}
 	}
-	return errors.Join(errs...)
+	if len(left) == 0 {
+		return nil, nil
+	}
+	util.Log(ctx).Warn("check-ins of some goals were not planned; maintenance will", "goals", len(left))
+	return failed, p.Pending.Mark(ctx, left)
 }
 
 // PlanGoal brings the goal's check-ins in line with its stored state: it

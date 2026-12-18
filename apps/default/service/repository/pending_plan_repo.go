@@ -15,11 +15,16 @@ import (
 const (
 	columnEventID   = "event_id"
 	columnPendingAt = "pending_at"
+
+	markBatch = 500
 )
 
 // PendingPlanRepository keeps which goals have yet to have their check-ins
 // planned. EventRepository.AppendPending sets the marks.
 type PendingPlanRepository interface {
+	// Mark notes that goals have yet to be planned though nothing happened to them.
+	// A goal that is marked already keeps its mark.
+	Mark(ctx context.Context, goals []*models.Goal) error
 	// Latest returns the event the goal's check-ins have yet to be planned for, or
 	// "" when there is none.
 	Latest(ctx context.Context, goalID string) (string, error)
@@ -55,6 +60,24 @@ func markPending(tx *gorm.DB, event *models.Event) error {
 	}).Create(mark).Error
 	if err != nil {
 		return fmt.Errorf("mark goal for planning: %w", err)
+	}
+	return nil
+}
+
+func (r *pendingPlanRepository) Mark(ctx context.Context, goals []*models.Goal) error {
+	now := time.Now()
+	marks := make([]*models.PendingPlan, 0, len(goals))
+	for _, g := range goals {
+		// No event is named like a goal, so the next one replaces this mark.
+		mark := &models.PendingPlan{GoalID: g.GetID(), EventID: g.GetID(), PendingAt: now}
+		mark.CopyPartitionInfo(&g.BaseModel)
+		marks = append(marks, mark)
+	}
+	err := r.pool.DB(ctx, false).Clauses(clause.OnConflict{
+		Columns: []clause.Column{{Name: "goal_id"}}, DoNothing: true,
+	}).CreateInBatches(marks, markBatch).Error
+	if err != nil {
+		return fmt.Errorf("mark goals for planning: %w", err)
 	}
 	return nil
 }
