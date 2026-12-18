@@ -48,6 +48,26 @@ func TestTemplatesCoverCheckinKinds(t *testing.T) {
 	require.Error(t, err)
 }
 
+func TestShorten(t *testing.T) {
+	for _, tt := range []struct {
+		s    string
+		n    int
+		want string
+	}{
+		{"Run a marathon", 14, "Run a marathon"},
+		{"Run a marathon", 13, "Run a…"},
+		{"Run a marathon", 6, "Run a…"},
+		{"Run, then rest", 8, "Run…"},
+		{"Marathon", 5, "Mara…"},
+		{"Écrire un roman", 10, "Écrire un…"},
+		{"", 5, ""},
+	} {
+		got := shorten(tt.s, tt.n)
+		require.Equal(t, tt.want, got)
+		require.LessOrEqual(t, len([]rune(got)), tt.n)
+	}
+}
+
 // savedTemplates keeps what is registered.
 type savedTemplates struct {
 	notificationv1connect.NotificationServiceClient

@@ -48,6 +48,7 @@ type scriptedCoach struct {
 	inputs    []*business.InterpretInput
 	steps     []string // what it proposes, in order; the last one repeats
 	proposals int
+	undone    string // the undone step the last proposal was asked for with
 	down      bool
 	// proposing, when set, runs in every ProposeNextAction before it answers.
 	proposing func()
@@ -84,8 +85,11 @@ func plainAnswers(_ context.Context, in *business.InterpretInput) (*business.Int
 	return &business.Intent{Kind: kind}, nil
 }
 
-func (c *scriptedCoach) ProposeNextAction(context.Context, *business.CoachInput) (*business.TaskProposal, error) {
+func (c *scriptedCoach) ProposeNextAction(
+	_ context.Context, in *business.CoachInput,
+) (*business.TaskProposal, error) {
 	c.mu.Lock()
+	c.undone = in.UndoneStep
 	proposing := c.proposing
 	c.mu.Unlock()
 	if proposing != nil {
@@ -478,7 +482,7 @@ func (s *InboundSuite) SetupSuite() {
 }
 
 // nextTuesdayNoon is a future working day, so offered times are predictable
-// ("tomorrow 9:00") and still ahead of the real clock.
+// ("today 12:15") and still ahead of the real clock.
 func nextTuesdayNoon(t *testing.T) time.Time {
 	t.Helper()
 	nairobi, err := time.LoadLocation("Africa/Nairobi")
@@ -588,7 +592,7 @@ func (s *InboundSuite) TestConversationHappyPath() {
 			return reply
 		}
 
-		require.Equal(t, "Let's start small: outline chapter 2, about 45 min.\nTomorrow 9:00 works — shall I hold it?",
+		require.Equal(t, "Let's start small: outline chapter 2, about 45 min.\nToday 12:15 works — shall I hold it?",
 			talk("Finish my thesis by March"))
 		goal := e.onlyGoal()
 		require.Equal(t, "Finish my thesis", goal.Title)
@@ -599,19 +603,18 @@ func (s *InboundSuite) TestConversationHappyPath() {
 
 		require.Equal(
 			t,
-			"Great, it's a plan for tomorrow 9:00: outline chapter 2, about 45 min.\n"+
-				"I'll remind you at 9:00. Tell me how it went afterwards.",
+			"Great, it's a plan for today 12:15: outline chapter 2, about 45 min.\n"+
+				"I'll remind you at 12:15. Tell me how it went afterwards.",
 			talk("yes"),
 		)
 		accepted, err := e.repos.Event.LatestByGoalAndType(e.ctx, goal.GetID(), models.EventTaskAccepted)
 		require.NoError(t, err)
 		require.Contains(t, string(accepted.Payload), offered.UTC().Format("2006-01-02T"))
-		require.Equal(t, 9, offered.In(e.now.Location()).Hour())
-		require.Equal(t, e.now.AddDate(0, 0, 1).Day(), offered.In(e.now.Location()).Day(), "the day after")
+		require.WithinDuration(t, e.now.Add(15*time.Minute), *offered, time.Second)
 		require.Equal(t, "minutes", e.state().Awaiting, "a bare number now means minutes")
 
 		require.Equal(t, "Nice, 50 min on “Finish my thesis”. Your first session is in.\n"+
-			"Next: draft section 2.1, about 45 min.\nTomorrow 9:00 works — shall I hold it?",
+			"Next: draft section 2.1, about 45 min.\nToday 12:15 works — shall I hold it?",
 			talk("done 50, outline drafted"))
 		dash, err := e.coach.GetGoalDashboard(e.rest(), "alice", goal.GetID())
 		require.NoError(t, err)
@@ -960,8 +963,8 @@ func (s *InboundSuite) TestNoTimeIsSuggestedWithoutATimezone() {
 		require.Equal(t, "Let's start small: outline chapter 2, about 45 min.\n"+
 			"Shall we go with that? Tell me your city and I can suggest a time too.", e.say("alice", "write a thesis"))
 		require.Equal(t, "Got it, I'll go by Nairobi time.\nNext: outline chapter 2, about 45 min.\n"+
-			"Tomorrow 9:00 works — shall I hold it?", e.say("alice", "Nairobi"))
-		require.Contains(t, e.say("alice", "yes"), "plan for tomorrow 9:00")
+			"Today 12:15 works — shall I hold it?", e.say("alice", "Nairobi"))
+		require.Contains(t, e.say("alice", "yes"), "plan for today 12:15")
 	})
 }
 
@@ -974,7 +977,7 @@ func (s *InboundSuite) TestLateYesGetsANewTime() {
 		state.OfferedAt = new(time.Now().Add(-time.Hour))
 		require.NoError(t, e.repos.State.Save(e.ctx, state))
 		require.Contains(t, e.say("alice", "yes"), "That time has gone by.")
-		require.Contains(t, e.say("alice", "yes"), "it's a plan for tomorrow 9:00")
+		require.Contains(t, e.say("alice", "yes"), "it's a plan for today 12:15")
 	})
 }
 

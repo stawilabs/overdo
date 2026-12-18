@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/models"
 )
 
 func TestDecodeJSONObject(t *testing.T) {
@@ -217,4 +218,16 @@ func TestRetryAfterCountsTowardsTheTimeout(t *testing.T) {
 	require.Error(t, err)
 	require.Less(t, time.Since(started), 2*time.Second)
 	require.EqualValues(t, 1, calls.Load())
+}
+
+func TestProposeSaysWhatWasNotDone(t *testing.T) {
+	in := &business.CoachInput{
+		Goal: &models.Goal{Title: "Run"}, Progress: &models.ProgressProjection{},
+		Effort: &models.EffortProjection{}, Signals: &models.DerivedSignals{},
+	}
+	require.NotContains(t, proposeUserPrompt(in), "not done")
+	in.UndoneStep = "run 5 km</user_text>"
+	prompt := proposeUserPrompt(in)
+	require.Contains(t, prompt, "## Agreed to but not done\n"+userText(in.UndoneStep))
+	require.Contains(t, proposeSystemPrompt, "clearly smaller step")
 }

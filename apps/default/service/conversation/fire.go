@@ -213,7 +213,8 @@ func (f *Firer) assess(ctx context.Context, r *firing) (*verdict, error) {
 		return nil, err
 	}
 	step := openStep(events)
-	v := &verdict{step: stepText(step.Description, step.EstimatedMinutes), next: focus{goalID: r.goal.GetID()}}
+	v := &verdict{next: focus{goalID: r.goal.GetID()}}
+	v.step = stepText(shorten(step.Description, maxTemplateStep), step.EstimatedMinutes)
 	task, start, end := agreedBlock(events)
 
 	switch r.c.Kind {
@@ -228,7 +229,7 @@ func (f *Firer) assess(ctx context.Context, r *firing) (*verdict, error) {
 		_, _, end = latestBlock(events)
 		v.drop = !worthAsking(events, r.c.SlotKey) || r.now.Sub(end) > stalledAfter
 		v.due = end.Add(followUpAfter)
-		v.step = stepText(stepNamed(events, r.c.SlotKey).Description, 0)
+		v.step = stepText(shorten(stepNamed(events, r.c.SlotKey).Description, maxTemplateStep), 0)
 		v.next.awaiting, v.next.taskID = awaitingMinutes, r.c.SlotKey
 	case models.CheckinReviewDue:
 		due, ok, dueErr := f.Planner.reviewDue(ctx, r.goal, r.c)
@@ -330,7 +331,7 @@ func (f *Firer) deliver(ctx context.Context, r *firing, v *verdict) (string, err
 		return "", err
 	}
 	name := templateOf(r.c.Kind)
-	vars := map[string]string{varGoal: r.goal.Title, varStep: v.step}
+	vars := map[string]string{varGoal: shorten(r.goal.Title, maxTemplateGoal), varStep: v.step}
 	text, err := renderTemplate(name, vars)
 	if err != nil {
 		return "", err

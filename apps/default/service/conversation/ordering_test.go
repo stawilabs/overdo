@@ -70,7 +70,7 @@ func (s *InboundSuite) TestSecondMessageWaitsForTheFirst() {
 		sent := e.messenger.Sent()
 		require.Len(t, sent, 2)
 		require.Contains(t, sent[0].text, "shall I hold it?")
-		require.Contains(t, sent[1].text, "Great, it's a plan for tomorrow 9:00", "the yes is to what was just offered")
+		require.Contains(t, sent[1].text, "Great, it's a plan for today 12:15", "the yes is to what was just offered")
 		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventTaskAccepted])
 	})
 }
@@ -156,7 +156,7 @@ func (s *InboundSuite) TestYesIsOnlyToTheStepThatWasOffered() {
 				require.Contains(
 					t,
 					reply,
-					"email the supervisor, about 45 min.\nTomorrow 9:00 works — shall I hold it?",
+					"email the supervisor, about 45 min.\nToday 12:15 works — shall I hold it?",
 				)
 				require.Equal(t, before, e.countEvents(goal.GetID()), "nothing changed")
 
@@ -177,7 +177,7 @@ func (s *InboundSuite) TestYesWithoutAnOfferShowsTheStep() {
 		require.NoError(t, err)
 		require.Contains(t, e.say("alice", "yes"), "do the next thing, about 45 min.")
 		require.Zero(t, e.countEvents(goal.GetID())[models.EventTaskAccepted])
-		require.Contains(t, e.say("alice", "yes"), "it's a plan for tomorrow 9:00")
+		require.Contains(t, e.say("alice", "yes"), "it's a plan for today 12:15")
 	})
 }
 

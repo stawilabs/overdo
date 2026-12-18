@@ -573,14 +573,14 @@ func smalltalk(r *request) *outcome {
 	return say(smalltalkText(r.title(r.plan.GoalID)))
 }
 
-// suggestTime is the time offered with a proposal: when the person's next
-// working window opens. It is nil when their timezone is unknown, since any
+// suggestTime is the time offered with a proposal of that many minutes: the
+// next at which it fits the person's working hours. It is nil when their timezone is unknown, since any
 // time would then be a guess.
-func (r *request) suggestTime() *time.Time {
+func (r *request) suggestTime(minutes int) *time.Time {
 	if !timezoneKnown(r.conv, r.prefs) {
 		return nil
 	}
-	at, ok := business.NextWindowStart(r.prefs, r.now)
+	at, ok := business.NextWindowStart(r.prefs, r.now, time.Duration(minutes)*time.Minute)
 	if !ok {
 		return nil
 	}
@@ -589,7 +589,7 @@ func (r *request) suggestTime() *time.Time {
 
 // offer proposes a step with a time and waits for a yes to exactly that.
 func (r *request) offer(goalID, taskID, lead, action string, minutes int) *outcome {
-	at := r.suggestTime()
+	at := r.suggestTime(minutes)
 	return &outcome{
 		text: lead + stepText(action, minutes) + ".\n" + r.askText(at),
 		next: &focus{goalID: goalID, awaiting: awaitingAccept, taskID: taskID, offeredAt: at},

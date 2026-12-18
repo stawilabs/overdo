@@ -316,6 +316,25 @@ func (r *request) location() *time.Location {
 	return loc
 }
 
+// shorten cuts s to at most n characters, at the end of a word when there is one.
+func shorten(s string, n int) string {
+	runes := []rune(strings.TrimSpace(s))
+	if len(runes) <= n {
+		return string(runes)
+	}
+	cut := n - 1
+	for i := cut; i > 0; i-- {
+		if unicode.IsSpace(runes[i]) {
+			cut = i
+			break
+		}
+	}
+	short := strings.TrimRightFunc(string(runes[:cut]), func(r rune) bool {
+		return unicode.IsSpace(r) || unicode.IsPunct(r)
+	})
+	return short + "…"
+}
+
 func capitalize(s string) string {
 	runes := []rune(s)
 	if len(runes) > 0 {

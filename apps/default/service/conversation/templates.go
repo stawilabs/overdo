@@ -24,6 +24,13 @@ const (
 	varStep = "step"
 )
 
+// How much of a title or a step fits a message, in characters. They may be far
+// longer.
+const (
+	maxTemplateGoal = 80
+	maxTemplateStep = 160
+)
+
 // checkinTemplate is a message Overdo starts, as the notification service keeps
 // it: the text for each channel, "text" being that of any channel without its own.
 type checkinTemplate struct {

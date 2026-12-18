@@ -321,6 +321,9 @@ Rules:
 5. If momentum is fading, suggest a quick-win task to rebuild confidence. If it is new, the user has not logged any
    work yet: suggest a small, easy first step.
 6. Base the suggestion on the actual data, not assumptions.
+7. If there is a step the user agreed to but has not done, suggest a clearly smaller step: an easy first piece of that
+   one or a simpler way into it. Do not repeat it or mention that it was missed. If their message asks for something
+   else, do that instead.
 
 ` + untrustedNote + `
 
@@ -357,6 +360,9 @@ func proposeUserPrompt(in *business.CoachInput) string {
 	var b strings.Builder
 	writeGoalContext(&b, in)
 	writeRecentEvents(&b, in.RecentEvents)
+	if in.UndoneStep != "" {
+		fmt.Fprintf(&b, "\n## Agreed to but not done\n%s\n", userText(in.UndoneStep))
+	}
 	if in.UserMessage != "" {
 		fmt.Fprintf(&b, "\n## User's message\n%s\n", userText(in.UserMessage))
 	}

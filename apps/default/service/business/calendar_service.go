@@ -435,7 +435,7 @@ func WorkingWindows(prefs *models.UserPreferences, now time.Time, days int) ([]c
 		start := time.Date(day.Year(), day.Month(), day.Day(), startH, startM, 0, 0, loc)
 		end := time.Date(day.Year(), day.Month(), day.Day(), endH, endM, 0, 0, loc)
 		if start.Before(earliest) {
-			start = earliest
+			start = earliest.In(loc)
 		}
 		if end.After(start) {
 			windows = append(windows, calendar.TimeSlot{Start: start, End: end})
@@ -444,10 +444,11 @@ func WorkingWindows(prefs *models.UserPreferences, now time.Time, days int) ([]c
 	return windows, nil
 }
 
-// NextWindowStart returns when the user's next working window opens after now,
-// in their timezone. It reports false when their preferences leave no working
-// window in the coming week.
-func NextWindowStart(prefs *models.UserPreferences, now time.Time) (time.Time, bool) {
+// NextWindowStart returns when a block of the given length can next start in the
+// user's working windows: today, after the lead time that WorkingWindows leaves,
+// when it still ends in the window, or else when the next one opens. It reports
+// false when their preferences leave no working window in the coming week.
+func NextWindowStart(prefs *models.UserPreferences, now time.Time, length time.Duration) (time.Time, bool) {
 	windows, err := WorkingWindows(prefs, now, daysPerWeek)
 	if err != nil {
 		return time.Time{}, false
@@ -457,8 +458,9 @@ func NextWindowStart(prefs *models.UserPreferences, now time.Time) (time.Time, b
 		return time.Time{}, false
 	}
 	for _, w := range windows {
-		// The window already running is clipped to now; only a full one opens later.
-		if w.Start.Hour() == hour && w.Start.Minute() == minute {
+		// No window is longer than one from its opening, so that will do for any block.
+		opening := w.Start.Hour() == hour && w.Start.Minute() == minute
+		if opening || !w.Start.Add(length).After(w.End) {
 			return w.Start, true
 		}
 	}

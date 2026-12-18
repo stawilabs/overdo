@@ -44,6 +44,9 @@ type CoachInput struct {
 	Signals      *models.DerivedSignals
 	RecentEvents []*models.Event
 	UserMessage  string
+	// UndoneStep is the step the user last agreed to, if its time has passed and
+	// they have not done it.
+	UndoneStep string
 }
 
 // TaskProposal is the LLM's suggested next action.
@@ -548,15 +551,54 @@ func assembleCoachInput(
 		return nil, fmt.Errorf("load goal events: %w", err)
 	}
 	progress, effort := BuildProjections(goal.GetID(), allEvents)
+	now := time.Now()
 
 	return &CoachInput{
 		Goal:         goal,
 		Progress:     progress,
 		Effort:       effort,
-		Signals:      computeSignals(progress, effort, time.Now()),
+		Signals:      computeSignals(progress, effort, now),
 		RecentEvents: tail(allEvents, recentEventsLimit),
 		UserMessage:  userMessage,
+		UndoneStep:   undoneStep(allEvents, now),
 	}, nil
+}
+
+// undoneStep returns the step that was last agreed to, unless a step was
+// completed since, the user set it aside, or its block is yet to end.
+func undoneStep(events []*models.Event, now time.Time) string {
+	proposals := map[string]*models.Event{}
+	var open, agreed *models.Event
+	for _, e := range events {
+		switch e.Type {
+		case models.EventTaskProposed:
+			open = e
+			proposals[e.GetID()] = e
+		case models.EventTaskAccepted:
+			var accepted models.TaskAcceptedPayload
+			if json.Unmarshal(e.Payload, &accepted) != nil {
+				continue
+			}
+			agreed = open
+			if accepted.TaskEventID != "" {
+				agreed = proposals[accepted.TaskEventID]
+			}
+			length := time.Duration(accepted.DurationMinutes) * time.Minute
+			if at := accepted.ScheduledAt; at != nil && now.Before(at.Add(length)) {
+				agreed = nil
+			}
+		case models.EventTaskCompleted:
+			agreed = nil
+		case models.EventTaskRejected, models.EventTaskSkipped:
+			if agreed != nil && answers(e, agreed) {
+				agreed = nil
+			}
+		}
+	}
+	if agreed == nil {
+		return ""
+	}
+	return decodeProposal(agreed).Description
 }
 
 // llmFailed records a failed LLM call and returns ErrUnavailable. The call

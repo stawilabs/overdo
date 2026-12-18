@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/pitabwire/util"
 	"github.com/stretchr/testify/require"
@@ -883,7 +885,7 @@ func (s *InboundSuite) TestPromisesOnlyPlannedReminders() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()
 		goalID := e.goal("Run").GetID()
-		const promise = "I'll remind you at 9:00. Tell me how it went afterwards."
+		const promise = "I'll remind you at 12:15. Tell me how it went afterwards."
 		agree := func() string {
 			e.say("alice", "next")
 			return e.say("alice", "yes")
@@ -895,7 +897,7 @@ func (s *InboundSuite) TestPromisesOnlyPlannedReminders() {
 		e.fail.next("schedule")
 		text := e.say("alice", "yes")
 		require.NotContains(t, text, "remind", "it was not planned")
-		require.Contains(t, text, "Great, it's a plan for tomorrow 9:00")
+		require.Contains(t, text, "Great, it's a plan for today 12:15")
 
 		e.say("alice", "stop")
 		require.NotContains(t, agree(), "remind")
@@ -904,5 +906,41 @@ func (s *InboundSuite) TestPromisesOnlyPlannedReminders() {
 		}})
 		require.Equal(t, "Paused “Run”. It starts again on Monday. Say “resume” to start sooner.",
 			e.say("alice", "pause running"))
+	})
+}
+
+// "Say next and we'll find something smaller" is kept.
+func (s *InboundSuite) TestNextAsksForSomethingSmaller() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.llm.steps = []string{"Outline chapter 2"}
+		e.llm.answers(map[string]business.Intent{"next": {Kind: "propose_next"}})
+		goalID := e.goal("Finish my thesis").GetID()
+		e.say("alice", "next")
+		require.Empty(t, e.llm.undone)
+		e.agree(goalID, e.propose(goalID), time.Now().Add(-2*time.Hour))
+		e.say("alice", "next")
+		require.Equal(t, "Outline chapter 2", e.llm.undone)
+	})
+}
+
+// Titles and steps may be far longer than a message should be.
+func (s *InboundSuite) TestLongTextsAreShortened() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.llm.steps = []string{strings.Repeat("write a page ", 20)}
+		goalID := e.goal(strings.TrimSpace(strings.Repeat("finish the thesis ", 10))).GetID()
+		at := e.now.Add(time.Hour)
+		e.accept(goalID, &at)
+		e.fires(e.planned(goalID, models.CheckinBlockStart), resultSent)
+		e.fires(e.planned(goalID, models.CheckinBlockFollowup), resultSent)
+		for _, sent := range e.checkins() {
+			require.True(t, strings.HasSuffix(sent.vars["goal"], "thesis finish…"), sent.vars["goal"])
+			require.LessOrEqual(t, utf8.RuneCountInString(sent.vars["goal"]), 80)
+			step, _, _ := strings.Cut(sent.vars["step"], ", about")
+			require.True(t, strings.HasSuffix(step, "…"), step)
+			require.LessOrEqual(t, utf8.RuneCountInString(step), 160)
+		}
+		require.Contains(t, e.checkins()[0].vars["step"], "…, about 45 min")
 	})
 }
