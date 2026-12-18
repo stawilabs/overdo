@@ -446,6 +446,13 @@ func (h *inboundHandler) pause(ctx context.Context, r *request) (*outcome, error
 	if err != nil {
 		return nil, err
 	}
+	var until time.Time
+	if p.Until != nil {
+		until = *p.Until
+	}
+	if err = h.Planner.PlanResume(ctx, r.userID, p.GoalID, until); err != nil {
+		return nil, err
+	}
 	text := r.goalPausedText(goal.Title, p.Until)
 	if !p.InFocus {
 		return say(text), nil

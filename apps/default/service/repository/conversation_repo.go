@@ -22,6 +22,7 @@ const (
 	columnModifiedAt   = "modified_at"
 	columnLeasedUntil  = "leased_until"
 	columnClaimedUntil = "claimed_until"
+	columnVersion      = "version"
 )
 
 // ConversationRepository stores each user's conversation.
@@ -501,7 +502,7 @@ func update(db *gorm.DB, s *models.ConversationState) (*gorm.DB, uint) {
 			"offered_task_id": s.OfferedTaskID,
 			"offered_at":      s.OfferedAt,
 			"turns":           s.Turns,
-			"version":         next,
+			columnVersion:     next,
 			columnModifiedAt:  time.Now(),
 		}), next
 }

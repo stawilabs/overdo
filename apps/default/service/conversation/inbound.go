@@ -64,6 +64,7 @@ type InboundDeps struct {
 	Preferences *business.PreferencesService
 	Interpreter Interpreter
 	Messenger   Messenger
+	Planner     *Planner
 
 	// Routes lists the channels Overdo can send on.
 	Routes map[string]string

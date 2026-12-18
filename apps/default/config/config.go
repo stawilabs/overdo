@@ -75,6 +75,10 @@ type Config struct {
 	// ConversationPartitions lists the "<tenant>/<partition>" pairs conversations run in.
 	ConversationPartitions []string `env:"CONVERSATION_PARTITIONS" envDefault:"9bsv0s0hijjg02z5lbjg/9bsv0s0hijjg02qk7l1g" envSeparator:","`
 
+	// QueueCheckinIngestURI is the queue that hands planned check-ins to Trustage.
+	// Overdo both publishes to it and consumes it.
+	QueueCheckinIngestURI string `env:"QUEUE_CHECKIN_INGEST_URI" envDefault:"mem://overdo.checkins.ingest"`
+
 	// CalendarHTTPTimeout bounds every call to Google/Microsoft.
 	CalendarHTTPTimeout time.Duration `env:"CALENDAR_HTTP_TIMEOUT" envDefault:"15s"`
 

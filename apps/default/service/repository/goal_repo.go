@@ -51,7 +51,7 @@ func (r *goalRepository) GetByID(ctx context.Context, id string) (*models.Goal, 
 func (r *goalRepository) Update(ctx context.Context, goal *models.Goal, fields ...string) (int64, error) {
 	if len(fields) > 0 {
 		// A partial update writes only what it names, the version included.
-		fields = append([]string{"version", columnModifiedAt, "modified_by"}, fields...)
+		fields = append([]string{columnVersion, columnModifiedAt, "modified_by"}, fields...)
 	}
 	return r.BaseRepository.Update(ctx, goal, fields...)
 }

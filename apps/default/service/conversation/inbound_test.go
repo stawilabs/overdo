@@ -259,6 +259,51 @@ func (r flakyConversations) SetStatus(ctx context.Context, userID, status string
 	return r.ConversationRepository.SetStatus(ctx, userID, status, until)
 }
 
+type flakyCheckins struct {
+	repository.CheckinRepository
+	fail *failOnce
+}
+
+func (r flakyCheckins) Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error) {
+	if err := r.fail.check("schedule"); err != nil {
+		return nil, err
+	}
+	return r.CheckinRepository.Schedule(ctx, c)
+}
+
+// recordingQueue records what is published instead of queueing it.
+type recordingQueue struct {
+	mu   sync.Mutex
+	sent []conversation.CheckinTimer
+	down bool
+}
+
+func (q *recordingQueue) Publish(_ context.Context, ref string, payload any, _ ...map[string]string) error {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if ref != "overdo.checkins.ingest" {
+		return fmt.Errorf("unexpected queue %q", ref)
+	}
+	if q.down {
+		return errors.New("broker down")
+	}
+	q.sent = append(q.sent, payload.(conversation.CheckinTimer))
+	return nil
+}
+
+// of returns what was published for one check-in.
+func (q *recordingQueue) of(id string) []conversation.CheckinTimer {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []conversation.CheckinTimer
+	for _, m := range q.sent {
+		if m.CheckinID == id {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
 type inboundEnv struct {
 	db        pool.Pool
 	t         *testing.T
@@ -271,6 +316,9 @@ type inboundEnv struct {
 	messenger *recordingMessenger
 	starter   *conversation.Starter
 	fail      *failOnce
+	queue     *recordingQueue
+	planner   *conversation.Planner
+	events    repository.EventRepository // as the services see it
 	deps      conversation.InboundDeps
 	handler   queue.SubscribeWorker
 	now       time.Time
@@ -414,9 +462,15 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 		e := &inboundEnv{
 			db: dbPool,
 			t:  t, ctx: ctx, repos: repos, llm: &scriptedCoach{}, messenger: &recordingMessenger{},
-			fail: &failOnce{}, now: nextTuesdayNoon(t),
+			fail: &failOnce{}, now: nextTuesdayNoon(t), queue: &recordingQueue{},
 		}
-		events := flakyEvents{repos.Event, e.fail}
+		e.planner = conversation.NewPlanner(conversation.PlannerDeps{
+			Goals: repos.Goal, Events: repos.Event, Preferences: repos.UserPreferences,
+			Checkins: flakyCheckins{repos.Checkin, e.fail}, Queue: e.queue,
+			Now: func() time.Time { return e.now },
+		})
+		events := repository.NewObservedEventRepository(flakyEvents{repos.Event, e.fail}, e.planner)
+		e.events = events
 		e.goals = business.NewGoalService(repos.Goal, events)
 		e.coach = business.NewCoachService(events, repos.Goal, repos.LLMUsage, e.llm, nil, 0)
 		e.prefs = business.NewPreferencesService(repos.UserPreferences)
@@ -429,7 +483,7 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 			Usage:         repos.LLMUsage,
 			Goals:         e.goals, Coach: e.coach, Preferences: e.prefs,
 			Reviews:     business.NewReviewService(events, repos.Goal, repos.LLMUsage, e.llm, 0),
-			Interpreter: e.llm, Messenger: e.messenger,
+			Interpreter: e.llm, Messenger: e.messenger, Planner: e.planner,
 			Routes: testRoutes, DefaultChannel: "chat", Partitions: []string{tenantID + "/" + partitionID},
 			InboundLimit: 100, InboundWindow: 10 * time.Minute,
 			RetryFor: time.Nanosecond, // a failure is final for its delivery, like a crash

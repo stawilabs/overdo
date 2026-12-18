@@ -63,6 +63,7 @@ func main() {
 
 	dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
 	repos := repository.NewRepositories(ctx, dbPool, svc.WorkManager())
+	planner := planCheckins(&cfg, repos, svc.QueueManager())
 
 	coach := llm.NewCoach(llm.Config{
 		APIKey:     cfg.LLMAPIKey,
@@ -107,10 +108,13 @@ func main() {
 	if cfg.ConversationsEnabled {
 		starter, inbound := buildConversations(ctx, &cfg, repos, conversation.InboundDeps{
 			Goals: goalSvc, Coach: coachSvc, Reviews: reviewSvc, Preferences: prefsSvc, Interpreter: coach,
+			Planner: planner,
 		})
 		handlers.NewConversationHandler(starter).RegisterRoutes(mux)
 		runtimeOpts = append(runtimeOpts,
 			conversation.SubscriberOptions(cfg.QueueConversationInboundURI, inbound)...)
+		runtimeOpts = append(runtimeOpts,
+			frame.WithRegisterPublisher(conversation.CheckinQueue, cfg.QueueCheckinIngestURI))
 	}
 	svc.Init(ctx, runtimeOpts...)
 
@@ -119,6 +123,24 @@ func main() {
 	if runErr := svc.Run(ctx, ""); runErr != nil {
 		util.Log(ctx).WithError(runErr).Fatal("service stopped with error")
 	}
+}
+
+// planCheckins has check-ins planned from every event that repos stores from now
+// on. Without conversations there are none, and the planner is nil.
+func planCheckins(
+	cfg *appconfig.Config,
+	repos *repository.Repositories,
+	publisher conversation.Publisher,
+) *conversation.Planner {
+	if !cfg.ConversationsEnabled {
+		return nil
+	}
+	planner := conversation.NewPlanner(conversation.PlannerDeps{
+		Goals: repos.Goal, Events: repos.Event, Preferences: repos.UserPreferences,
+		Checkins: repos.Checkin, Queue: publisher,
+	})
+	repos.Event = repository.NewObservedEventRepository(repos.Event, planner)
+	return planner
 }
 
 // requireAuthentication verifies the bearer JWT on every application route.
