@@ -115,7 +115,7 @@ func (e *inboundEnv) append(goalID, kind string, payload any) {
 // work logs a session that leaves the open step open.
 func (e *inboundEnv) work(goalID string) {
 	e.t.Helper()
-	require.NoError(e.t, e.coach.CompleteSession(e.rest(), "alice", goalID, 20, "", false))
+	require.NoError(e.t, e.coach.CompleteSession(e.rest(), "alice", goalID, "", 20, "", false))
 }
 
 func (e *inboundEnv) transition(goalID string, to models.GoalStatus) {

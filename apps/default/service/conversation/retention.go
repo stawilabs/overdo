@@ -140,7 +140,7 @@ func (m *Maintainer) rearm(ctx context.Context, now time.Time, report *Report) e
 			if outOfTime() {
 				return true, nil
 			}
-			err = m.Planner.place(ctx, c, now)
+			err = m.Planner.place(ctx, c, c.AgreedAt, now)
 			if errors.Is(err, repository.ErrConflict) {
 				continue // someone dealt with it meanwhile
 			}

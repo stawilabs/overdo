@@ -384,10 +384,11 @@ func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, taskE
 	return nil
 }
 
-// CompleteSession records a completed work session, optionally completing the open task.
+// CompleteSession records a completed work session, optionally completing the
+// task worked on: taskEventID, or the open one when that is empty.
 func (s *CoachService) CompleteSession(
 	ctx context.Context,
-	userID, goalID string,
+	userID, goalID, taskEventID string,
 	durationMinutes int,
 	notes string,
 	taskCompleted bool,
@@ -408,8 +409,10 @@ func (s *CoachService) CompleteSession(
 		return activeErr
 	}
 
-	var taskEventID string
-	if taskCompleted {
+	if !taskCompleted {
+		taskEventID = ""
+	}
+	if taskCompleted && taskEventID == "" {
 		allEvents, listErr := s.eventRepo.ListAllByGoal(ctx, goalID)
 		if listErr != nil {
 			return fmt.Errorf("load goal events: %w", listErr)

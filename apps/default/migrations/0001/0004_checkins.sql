@@ -11,10 +11,13 @@ CREATE TABLE IF NOT EXISTS checkins (
     kind          VARCHAR(30)  NOT NULL,
     -- slot_key tells check-ins of one kind apart: the task of a work block.
     slot_key      VARCHAR(50)  NOT NULL DEFAULT '',
+    -- agreed_at is the time it is for; due_at is later when it has to wait.
+    agreed_at     TIMESTAMPTZ  NOT NULL,
     due_at        TIMESTAMPTZ  NOT NULL,
     status        VARCHAR(20)  NOT NULL DEFAULT 'scheduled',
     -- ingest_status is done once Trustage has the timer of this version.
     ingest_status VARCHAR(20)  NOT NULL DEFAULT 'pending',
+    -- message_id belongs to agreed_at, however often it is scheduled for that.
     message_id    VARCHAR(100) NOT NULL DEFAULT '',
     -- sent_at is when this check-in was last sent; scheduling it again keeps it.
     sent_at       TIMESTAMPTZ,

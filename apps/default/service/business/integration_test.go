@@ -173,7 +173,7 @@ func (s *Suite) TestCoachingLoop() {
 		require.NoError(t, err, "accepting twice is idempotent")
 		require.Equal(t, accepted.TaskEventID, again.TaskEventID)
 
-		require.NoError(t, e.coach.CompleteSession(ctx, "alice", goal.GetID(), 45, "drafted outline", true))
+		require.NoError(t, e.coach.CompleteSession(ctx, "alice", goal.GetID(), "", 45, "drafted outline", true))
 		require.NoError(t, e.coach.ReportBlocked(ctx, "alice", goal.GetID(), "no time", "time"))
 
 		dash, err := e.coach.GetGoalDashboard(ctx, "alice", goal.GetID())
@@ -224,7 +224,7 @@ func (s *Suite) TestOwnershipIsolation() {
 		require.ErrorIs(t, err, business.ErrNotFound)
 		_, err = e.coach.GetGoalDashboard(ctx, "mallory", id)
 		require.ErrorIs(t, err, business.ErrNotFound)
-		require.ErrorIs(t, e.coach.CompleteSession(ctx, "mallory", id, 10, "", false), business.ErrNotFound)
+		require.ErrorIs(t, e.coach.CompleteSession(ctx, "mallory", id, "", 10, "", false), business.ErrNotFound)
 		require.ErrorIs(t, e.review.StartReview(ctx, "mallory", id), business.ErrNotFound)
 		_, err = e.goals.GetGoal(ctx, "", id)
 		require.ErrorIs(t, err, business.ErrNotFound, "an empty subject owns nothing")
@@ -248,7 +248,7 @@ func (s *Suite) TestConcurrentAppendsGetDistinctSequences() {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				errs <- e.coach.CompleteSession(ctx, "alice", goal.GetID(), 10, "", false)
+				errs <- e.coach.CompleteSession(ctx, "alice", goal.GetID(), "", 10, "", false)
 			}()
 		}
 		wg.Wait()
@@ -479,7 +479,7 @@ func (s *Suite) TestTurnKeyMakesAppendsIdempotent() {
 
 		for range 2 {
 			turn := business.WithTurnKey(ctx, "turn-1", turnStart)
-			require.NoError(t, e.coach.CompleteSession(turn, "alice", goal.GetID(), 30, "x", true))
+			require.NoError(t, e.coach.CompleteSession(turn, "alice", goal.GetID(), "", 30, "x", true))
 		}
 		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
 		require.NoError(t, err)
@@ -488,9 +488,9 @@ func (s *Suite) TestTurnKeyMakesAppendsIdempotent() {
 
 		// A different turn is new work; no key at all is never deduplicated.
 		turn2 := business.WithTurnKey(ctx, "turn-2", turnStart)
-		require.NoError(t, e.coach.CompleteSession(turn2, "alice", goal.GetID(), 30, "x", true))
+		require.NoError(t, e.coach.CompleteSession(turn2, "alice", goal.GetID(), "", 30, "x", true))
 		for range 2 {
-			require.NoError(t, e.coach.CompleteSession(ctx, "alice", goal.GetID(), 30, "x", true))
+			require.NoError(t, e.coach.CompleteSession(ctx, "alice", goal.GetID(), "", 30, "x", true))
 		}
 		events, err = e.repos.Event.ListAllByGoal(ctx, goal.GetID())
 		require.NoError(t, err)
@@ -510,15 +510,15 @@ func (s *Suite) TestTurnKeyCountsRepeatedTypesWithinATurn() {
 		again, _ := business.NextTurnKey(first, models.EventSessionCompleted)
 		require.Equal(t, next, again, "peeking does not consume")
 
-		require.NoError(t, e.coach.CompleteSession(first, "alice", goal.GetID(), 10, "", false))
-		require.NoError(t, e.coach.CompleteSession(first, "alice", goal.GetID(), 10, "", false))
+		require.NoError(t, e.coach.CompleteSession(first, "alice", goal.GetID(), "", 10, "", false))
+		require.NoError(t, e.coach.CompleteSession(first, "alice", goal.GetID(), "", 10, "", false))
 		next, _ = business.NextTurnKey(first, models.EventSessionCompleted)
 		require.Equal(t, "turn-1:session.completed:3", next)
 
 		// A redelivery starts a fresh context and replays both appends.
 		redelivered := business.WithTurnKey(ctx, "turn-1", turnStart)
-		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), 10, "", false))
-		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), 10, "", false))
+		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), "", 10, "", false))
+		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), "", 10, "", false))
 		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
 		require.NoError(t, err)
 		require.Equal(t, 2, countType(events, models.EventSessionCompleted))

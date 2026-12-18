@@ -516,7 +516,8 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 		e.events = events
 		e.goals = business.NewGoalService(repos.Goal, events)
 		e.coach = business.NewCoachService(events, repos.Goal, repos.LLMUsage, e.llm, nil, 0)
-		e.prefs = business.NewPreferencesService(repos.UserPreferences)
+		e.prefs = business.NewPreferencesService(
+			repository.NewObservedPreferencesRepository(repos.UserPreferences, e.planner))
 		e.starter = conversation.NewStarter(
 			repos.Conversation, repos.State, e.prefs, e.messenger, testRoutes, "chat")
 		e.deps = conversation.InboundDeps{

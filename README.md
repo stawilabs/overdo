@@ -112,10 +112,19 @@ nats://nats:4222?jetstream=true&subject=overdo.jobs&stream_name=OVERDO_JOBS&stre
 This queue follows the rules of the inbound queue, but its `consumer_backoff` steps may be as short as a minute: one
 delivery goes on for at most 50 seconds, which is also why `NOTIFICATION_HTTP_TIMEOUT` may not exceed 15 seconds.
 
-From there Overdo sends the message, sets a later timer, or drops it. Overdo writes first only between 8:00 and 20:00 where the person is and at most three times a day; the start
-of an agreed block and the end of a pause come at the time the person chose. Once an hour Trustage calls
-`POST /internal/jobs/maintenance`, which hands on check-ins that got lost, plans missing ones, and deletes messages,
-finished check-ins and usage counts older than 30 days. The metric `overdo_retention_backlog` is what a pass left over.
+From there Overdo sends the message, sets a later timer, or drops it:
+
+- It writes first only between 8:00 and 20:00 where the person is, and at most three times a day. What comes outside those
+  hours waits for the morning.
+- The start of an agreed block comes at the time the person chose, whatever the hour, and is skipped when it could only be
+  said more than 15 minutes late. How the block went is asked either way.
+- A paused goal is active again at the time the person gave. They are told then or, outside the hours above, in the morning.
+- Someone who said "stop", or whose timezone is unknown, gets nothing, and their timers end. "resume" or setting the
+  timezone plans new ones.
+
+Once an hour Trustage calls `POST /internal/jobs/maintenance`, which hands on check-ins that got lost, plans missing ones,
+and deletes messages, finished check-ins and usage counts older than 30 days. The metric `overdo_retention_backlog` is what
+a pass left over.
 
 The setup process (argument `setup`, not `migrate`) registers the message templates
 (`apps/default/service/conversation/templates`) with the notification service, then the workflows

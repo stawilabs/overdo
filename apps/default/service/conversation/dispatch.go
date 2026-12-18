@@ -344,7 +344,12 @@ func (h *inboundHandler) logSession(ctx context.Context, r *request) (*outcome, 
 	if notes == "" {
 		notes = r.text
 	}
-	if err := h.Coach.CompleteSession(ctx, r.userID, goalID, in.Minutes, notes, in.Completed); err != nil {
+	worked := ""
+	if r.plan.Awaiting == awaitingMinutes {
+		worked = r.plan.TaskID // what the question was about; another step may be open by now
+	}
+	err := h.Coach.CompleteSession(ctx, r.userID, goalID, worked, in.Minutes, notes, in.Completed)
+	if err != nil {
 		return nil, err
 	}
 	dashboard, err := h.Coach.GetGoalDashboard(ctx, r.userID, goalID)
@@ -467,7 +472,10 @@ func (h *inboundHandler) pause(ctx context.Context, r *request) (*outcome, error
 // again. Picking up a goal does not end a silence the person asked for.
 func (h *inboundHandler) resume(ctx context.Context, r *request) (*outcome, error) {
 	if r.plan.GoalID == "" {
-		return say(resumedText), h.Conversations.SetStatus(ctx, r.userID, models.ConversationActive, nil)
+		if err := h.Conversations.SetStatus(ctx, r.userID, models.ConversationActive, nil); err != nil {
+			return nil, err
+		}
+		return say(resumedText), h.Planner.PlanPerson(ctx, r.userID)
 	}
 	goal, err := h.Goals.TransitionGoal(ctx, r.userID, r.plan.GoalID, models.GoalStatusActive, "")
 	if err != nil {

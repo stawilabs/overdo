@@ -55,11 +55,12 @@ func BuildProjections(
 			}
 		case models.EventTaskCompleted:
 			progress.CompletedTasks++
-			if task.Proposal != nil {
+			if task.Proposal != nil && answers(e, task.Proposal) {
 				progress.OpenTasks--
 				task = TaskState{}
 			} else {
-				// Work completed without a tracked proposal still counts as a task.
+				// Work completed on no tracked proposal, or on one that another has
+				// replaced, still counts as a task.
 				progress.TotalTasks++
 			}
 			progress.LastActivityAt = timePtr(at)

@@ -36,7 +36,7 @@ func (r *retentionRepository) expired(ctx context.Context, before time.Time) map
 	return map[any]*gorm.DB{
 		turn: rows(turn).Where("created_at < ?", before),
 		checkin: rows(checkin).Where("status IN ? AND modified_at < ?",
-			[]string{models.CheckinSent, models.CheckinCancelled}, before),
+			[]string{models.CheckinSent, models.CheckinCancelled, models.CheckinMissed}, before),
 		usage: rows(usage).Where("day < ?", dateOf(before.UTC())),
 	}
 }

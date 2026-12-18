@@ -163,8 +163,8 @@ func registerSetup(steps *setup.Registry, svc *frame.Service, cfg *appconfig.Con
 	steps.RunAfter(stepWorkflows, stepTemplates)
 }
 
-// planCheckins has check-ins planned from every event that repos stores from now
-// on. Without conversations there are none, and the planner is nil.
+// planCheckins has check-ins planned from every event and timezone that repos
+// stores from now on. Without conversations there are none, and the planner is nil.
 func planCheckins(
 	cfg *appconfig.Config,
 	repos *repository.Repositories,
@@ -178,6 +178,7 @@ func planCheckins(
 		Checkins: repos.Checkin, Queue: publisher,
 	})
 	repos.Event = repository.NewObservedEventRepository(repos.Event, planner)
+	repos.UserPreferences = repository.NewObservedPreferencesRepository(repos.UserPreferences, planner)
 	return planner
 }
 

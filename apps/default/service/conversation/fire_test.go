@@ -22,6 +22,7 @@ const (
 	resultCancelled   = "cancelled"
 	resultRescheduled = "rescheduled"
 	resultSent        = "sent"
+	resultMissed      = "missed"
 )
 
 // morningOffset is the person's own share of the hour after 08:00.
@@ -209,17 +210,68 @@ func (s *InboundSuite) TestWindowEdges() {
 	})
 }
 
-func (s *InboundSuite) TestNoTimezoneReschedules() {
+// statuses returns those of the goal's check-ins, by kind.
+func (e *inboundEnv) statuses(goalID string, kinds ...string) []string {
+	e.t.Helper()
+	var out []string
+	for _, kind := range kinds {
+		out = append(out, e.planned(goalID, kind).Status)
+	}
+	return out
+}
+
+// Without a timezone there is no knowing when the person may be written to, so
+// the timers end rather than look again every day. Setting it brings them back.
+func (s *InboundSuite) TestNoTimezoneEndsTimers() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		require.NoError(t, e.starter.Start(e.rest(), "alice", "", "chat"))
-		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
-		e.fires(c, resultRescheduled)
-		row := e.stored(c)
-		require.WithinDuration(t, c.DueAt.Add(day), row.DueAt, 0)
-		require.Empty(t, e.checkins())
+		goalID, paused := e.goal("Run").GetID(), e.goal("Swim").GetID()
+		kinds := []string{models.CheckinStalled, models.CheckinReviewDue}
+		end := func() {
+			t.Helper()
+			for _, kind := range kinds {
+				c := e.planned(goalID, kind)
+				e.fires(c, resultCancelled)
+				e.fires(c, resultStale)
+				e.fires(e.stored(c), resultStale)
+			}
+			require.Equal(t, []string{models.CheckinCancelled, models.CheckinCancelled}, e.statuses(goalID, kinds...))
+		}
+		live := []string{models.CheckinScheduled, models.CheckinScheduled}
+		end()
+		e.fires(e.planned(paused, models.CheckinStalled), resultCancelled)
+		e.transition(paused, models.GoalStatusPaused)
 
-		require.NoError(t, e.repos.Conversation.MarkTimezoneSet(e.ctx, "alice"))
-		e.fires(e.moveDue(row, time.Date(e.now.Year(), e.now.Month(), e.now.Day(), 12, 0, 0, 0, time.UTC)), resultSent)
+		// In chat, when the app opens the conversation, and over the API.
+		e.llm.answers(map[string]business.Intent{"Nairobi": {Kind: "set_timezone", Timezone: "Africa/Nairobi"}})
+		require.Contains(t, e.say("alice", "Nairobi"), "Nairobi time")
+		require.Equal(t, live, e.statuses(goalID, kinds...))
+		require.WithinDuration(t, e.now.Add(3*day+aliceJitter()), e.planned(goalID, models.CheckinStalled).DueAt,
+			time.Second)
+		require.Equal(t, models.CheckinCancelled, e.planned(paused, models.CheckinStalled).Status, "not active")
+
+		unset := func() {
+			t.Helper()
+			for model, values := range map[any]map[string]any{
+				&models.Conversation{}:    {"timezone_set": false},
+				&models.UserPreferences{}: {"timezone": "UTC"},
+			} {
+				require.NoError(t, e.db.DB(e.ctx, false).Model(model).Where("1 = 1").UpdateColumns(values).Error)
+			}
+			end()
+		}
+		unset()
+		require.NoError(t, e.starter.Start(e.rest(), "alice", "Africa/Nairobi", "chat"))
+		require.Equal(t, live, e.statuses(goalID, kinds...))
+		unset()
+		_, err := e.prefs.Update(e.rest(), "alice", &business.PreferencesUpdate{Timezone: "Africa/Nairobi"})
+		require.NoError(t, err)
+		require.Equal(t, live, e.statuses(goalID, kinds...))
+		unset()
+		e.fail.next("schedule")
+		_, err = e.prefs.Update(e.rest(), "alice", &business.PreferencesUpdate{Timezone: "Africa/Nairobi"})
+		require.ErrorIs(t, err, errDatabase, "who sets it has to try again")
+		require.Empty(t, e.checkins())
 	})
 }
 
@@ -244,26 +296,46 @@ func (s *InboundSuite) TestDailyCap() {
 	})
 }
 
-func (s *InboundSuite) TestStoppedConversationReschedules() {
+// "stop" has no end, so the timers end too; "resume" brings them back.
+func (s *InboundSuite) TestStoppedConversationEndsTimers() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()
 		goalID := e.goal("Run").GetID()
-		noon := e.now
-		morning := func(days int) time.Time {
-			return time.Date(noon.Year(), noon.Month(), noon.Day()+days, 8, 0, 0, 0, noon.Location()).
-				Add(morningOffset("alice"))
-		}
 		e.say("alice", "stop")
-		c := e.moveDue(e.planned(goalID, models.CheckinStalled), noon)
-		e.fires(c, resultRescheduled)
-		c = e.stored(c)
-		require.WithinDuration(t, morning(1), c.DueAt, 0)
+		e.fires(e.planned(goalID, models.CheckinStalled), resultCancelled)
+		e.fires(e.planned(goalID, models.CheckinReviewDue), resultCancelled)
 
-		until := noon.Add(3 * day)
-		require.NoError(t, e.repos.Conversation.SetStatus(e.ctx, "alice", models.ConversationActive, &until))
-		e.fires(c, resultRescheduled)
-		c = e.stored(c)
-		require.WithinDuration(t, morning(4), c.DueAt, 0, "the first morning after the silence")
+		e.fail.next("schedule")
+		require.ErrorIs(t, e.deliver("m1", "alice", "resume"), errDatabase)
+		require.NoError(t, e.deliver("m1", "alice", "resume"))
+		require.WithinDuration(t, e.now.Add(3*day+aliceJitter()), e.planned(goalID, models.CheckinStalled).DueAt,
+			time.Second)
+		require.True(t, live(e.planned(goalID, models.CheckinReviewDue)))
+		require.Empty(t, e.checkins())
+	})
+}
+
+// A silence with an end is waited for, to the minute the person gave.
+func (s *InboundSuite) TestSilenceWithAnEndIsWaitedFor() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		noon := e.now
+		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
+		at := func(days, hour int) time.Time {
+			return time.Date(noon.Year(), noon.Month(), noon.Day()+days, hour, 0, 0, 0, noon.Location())
+		}
+		for _, tt := range []struct{ until, next time.Time }{
+			{at(0, 14).Add(time.Millisecond), at(0, 14).Add(time.Second)},
+			{at(3, 8), at(3, 8)},
+			{at(3, 3), at(3, 8).Add(morningOffset("alice"))},
+			{at(3, 20), at(4, 8).Add(morningOffset("alice"))},
+		} {
+			require.NoError(t, e.repos.Conversation.SetStatus(e.ctx, "alice", models.ConversationActive, &tt.until))
+			c = e.moveDue(c, noon)
+			e.fires(c, resultRescheduled)
+			c = e.stored(c)
+			require.WithinDuration(t, tt.next, c.DueAt, 0)
+		}
 		require.Empty(t, e.checkins())
 		e.fires(c, resultSent)
 	})
@@ -311,7 +383,7 @@ func (s *InboundSuite) TestBlockOnlyForTheAcceptedStep() {
 		e.accept(other, &at)
 		late := e.planned(other, models.CheckinBlockStart)
 		e.now = at.Add(45 * time.Minute)
-		e.fires(late, resultCancelled)
+		e.fires(late, resultMissed)
 
 		third := e.goal("Read").GetID()
 		at = e.now.Add(time.Hour)
@@ -319,9 +391,83 @@ func (s *InboundSuite) TestBlockOnlyForTheAcceptedStep() {
 		started := e.planned(third, models.CheckinBlockStart)
 		e.fires(started, resultSent)
 		followUp := e.planned(third, models.CheckinBlockFollowup)
-		e.accept(third, nil) // moved on, with no time
-		e.fires(followUp, resultCancelled)
-		require.Len(t, e.checkins(), 1)
+		e.accept(third, nil) // moved on, with no time: the block took place all the same
+		e.fires(followUp, resultSent)
+		require.Len(t, e.checkins(), 2)
+	})
+}
+
+// The question is about the step of the block, and so is the answer, also when
+// the next step is on the table already.
+func (s *InboundSuite) TestFollowUpIsAboutItsOwnStep() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID, task, c := e.block()
+		e.fires(c, resultSent)
+		e.llm.steps = []string{"Draft section 2.1"}
+		next := e.propose(goalID)
+		e.fires(e.planned(goalID, models.CheckinBlockFollowup), resultSent)
+		require.Contains(t, e.lastSaid(), "The step was: outline chapter 2.\n")
+
+		e.llm.steps = []string{"Draft section 2.2"}
+		require.Contains(t, e.say("alice", "30"), "Nice, 30 min on “Finish my thesis”.")
+		events, err := e.repos.Event.ListAllByGoal(e.ctx, goalID)
+		require.NoError(t, err)
+		for _, ev := range events {
+			if ev.Type == models.EventTaskCompleted || ev.Type == models.EventSessionCompleted {
+				require.Contains(t, string(ev.Payload), task, ev.Type)
+				require.NotContains(t, string(ev.Payload), next, ev.Type)
+			}
+		}
+		require.Equal(t, 1, e.countEvents(goalID)[models.EventTaskCompleted])
+	})
+}
+
+// After an outage a block is not announced as if it began now, but how it went
+// is still asked.
+func (s *InboundSuite) TestLateBlockStartIsSkipped() {
+	for _, tt := range []struct {
+		late time.Duration
+		want string
+	}{{15 * time.Minute, resultSent}, {15*time.Minute + time.Second, resultMissed}, {5 * time.Hour, resultMissed}} {
+		late, want := tt.late, tt.want
+		s.Run(late.String(), func() {
+			s.run(func(t *testing.T, e *inboundEnv) {
+				goalID, _, c := e.block()
+				start := c.DueAt
+				if want == resultMissed {
+					// It died after the start was found to be late.
+					e.now = start.Add(late)
+					e.fail.next("schedule")
+					_, err := e.fire(c)
+					require.ErrorIs(t, err, errDatabase)
+				}
+				e.now = start.Add(late)
+				e.fires(c, want)
+				followUp := e.planned(goalID, models.CheckinBlockFollowup)
+				require.WithinDuration(t, start.Add(75*time.Minute), followUp.DueAt, 0)
+				if want == resultSent {
+					return
+				}
+				require.Empty(t, e.messenger.Sent()[1:], "only the welcome")
+				e.fires(followUp, resultSent)
+				require.Contains(t, e.lastSaid(), "How did it go")
+			})
+		})
+	}
+}
+
+// A short block can be over before the 15 minutes are.
+func (s *InboundSuite) TestBlockStartIsNotSaidAfterItsEnd() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goalID := e.goal("Run").GetID()
+		at := e.now.Add(time.Hour)
+		_, err := e.coach.AcceptProposal(e.rest(), "alice", goalID, e.propose(goalID), 10, &at)
+		require.NoError(t, err)
+		c := e.planned(goalID, models.CheckinBlockStart)
+		e.now = at.Add(10 * time.Minute)
+		e.fires(c, resultMissed)
+		require.NotNil(t, e.checkin(goalID, models.CheckinBlockFollowup))
 	})
 }
 
@@ -338,34 +484,138 @@ func (s *InboundSuite) TestBlockMovedLaterIsRearmed() {
 	})
 }
 
+// The message id belongs to the time that was agreed. One that may be out
+// already is used again for that time, and never for another.
+func (s *InboundSuite) TestMessageIDBelongsToTheAgreedTime() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goalID := e.goal("Run").GetID()
+		at := e.now.Add(time.Hour)
+		task := e.propose(goalID)
+		_, err := e.coach.AcceptProposal(e.rest(), "alice", goalID, task, 120, &at)
+		require.NoError(t, err)
+		c := e.planned(goalID, models.CheckinBlockStart)
+		e.fail.next("mark sent")
+		_, err = e.fire(c)
+		require.ErrorIs(t, err, errDatabase)
+		first := e.stored(c).MessageID
+		require.NotEmpty(t, first)
+
+		// An hour later its timer counts as lost.
+		require.NoError(t, e.repos.Checkin.MarkIngested(e.ctx, c.GetID(), c.Version))
+		e.now = at.Add(61 * time.Minute)
+		e.maintain()
+		c = e.stored(c)
+		require.EqualValues(t, 2, c.Version)
+		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+		c = e.stored(c)
+		require.EqualValues(t, 2, c.Version, "the plan has not changed")
+		require.Equal(t, first, c.MessageID)
+		require.WithinDuration(t, at, c.AgreedAt, time.Second)
+		e.fires(c, resultMissed)
+		require.Len(t, e.checkins(), 1)
+		require.NotNil(t, e.checkin(goalID, models.CheckinBlockFollowup))
+	})
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID, task, c := e.block()
+		e.fail.next("mark sent")
+		_, err := e.fire(c)
+		require.ErrorIs(t, err, errDatabase)
+		later := c.DueAt.Add(2 * time.Hour)
+		e.agree(goalID, task, later)
+		e.fires(c, resultRescheduled)
+		c = e.stored(c)
+		require.Empty(t, c.MessageID)
+		e.fires(c, resultSent)
+		sent := e.checkins()
+		require.Len(t, sent, 2)
+		require.NotEqual(t, sent[0].id, sent[1].id, "another time is another message")
+	})
+}
+
+// So does that of a check-in nobody agreed to: what happens to the goal makes
+// it another one, and it must not be taken for the one that went out.
+func (s *InboundSuite) TestActivityMakesAnotherMessage() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goalID := e.goal("Run").GetID()
+		c := e.planned(goalID, models.CheckinStalled)
+		e.fail.next("mark sent")
+		_, err := e.fire(c)
+		require.ErrorIs(t, err, errDatabase)
+		e.lastActivity(goalID, e.now)
+		e.fires(c, resultRescheduled)
+		c = e.stored(c)
+		e.fires(c, resultSent)
+		sent := e.checkins()
+		require.Len(t, sent, 2)
+		require.NotEqual(t, sent[0].id, sent[1].id)
+	})
+}
+
+// The goal is back when the person said; they hear of it when they may be
+// written to, however many messages they had that day.
 func (s *InboundSuite) TestResumeGoalResumes() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()
 		goalID := e.goal("Run").GetID()
 		pause := func(at time.Time) *models.Checkin {
+			t.Helper()
 			e.transition(goalID, models.GoalStatusPaused)
 			require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goalID, at))
 			return e.planned(goalID, models.CheckinResumeGoal)
 		}
 		midnight := time.Date(e.now.Year(), e.now.Month(), e.now.Day()+1, 0, 0, 0, 0, e.now.Location())
 		c := pause(midnight)
-		e.fires(c, resultSent)
+		e.fires(c, resultRescheduled)
 		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
 		require.Equal(t, 1, e.countEvents(goalID)[models.EventGoalResumed])
+		require.Empty(t, e.checkins())
+
+		require.NoError(t, e.planner.PlanGoal(e.ctx, goalID))
+		c = e.stored(c)
+		require.True(t, live(c), "it is still to be said")
+		require.WithinDuration(t, midnight.Add(8*time.Hour+morningOffset("alice")), c.DueAt, 0)
+		for range 3 {
+			require.True(t, e.claim(&models.Checkin{UserID: "alice", Kind: models.CheckinStalled}, c.DueAt))
+		}
+		e.fires(c, resultSent)
 		require.Equal(t, "overdo_resumed", e.checkins()[0].template)
 		require.Equal(t, "“Run” is active again, as we agreed.\nSay “next” and we'll start with something small.",
 			e.lastSaid())
-		_, err := e.fire(c)
-		require.NoError(t, err)
+		e.fires(c, resultSent)
 		require.Len(t, e.checkins(), 1)
 		require.Equal(t, 1, e.countEvents(goalID)[models.EventGoalResumed])
 
+		// By day it is said at once, and not when the person paused again before
+		// they were told.
+		e.fires(pause(midnight.Add(36*time.Hour)), resultSent)
+		require.Len(t, e.checkins(), 2)
+		c = pause(midnight.Add(2 * day))
+		e.fires(c, resultRescheduled)
+		e.transition(goalID, models.GoalStatusPaused)
+		e.fires(e.stored(c), resultCancelled)
+		require.Equal(t, models.GoalStatusPaused, e.onlyGoal().Status)
+		e.transition(goalID, models.GoalStatusActive)
+
 		// The pause ends when it was to end, also for those who want no messages.
-		c = pause(midnight.Add(day))
+		c = pause(midnight.Add(3 * day))
 		e.say("alice", "stop")
 		e.fires(c, resultCancelled)
 		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
-		require.Len(t, e.checkins(), 1)
+		require.Len(t, e.checkins(), 2)
+	})
+}
+
+// Someone who picks the goal up before the pause ends needs no telling.
+func (s *InboundSuite) TestEarlyResumeDropsTheEndOfThePause() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goalID := e.goal("Run").GetID()
+		e.transition(goalID, models.GoalStatusPaused)
+		require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goalID, e.now.Add(time.Hour)))
+		e.transition(goalID, models.GoalStatusActive)
+		require.Equal(t, models.CheckinCancelled, e.planned(goalID, models.CheckinResumeGoal).Status)
 	})
 }
 
@@ -379,15 +629,18 @@ func (s *InboundSuite) TestResumeSurvivesCrashes() {
 				e.transition(goalID, models.GoalStatusPaused)
 				require.NoError(t, e.planner.PlanResume(e.ctx, "alice", goalID, e.now.Add(time.Hour)))
 				c := e.planned(goalID, models.CheckinResumeGoal)
+				// Our clock may be a little behind that of the timer.
+				e.now = e.now.Add(time.Hour - time.Second)
 				if op == "send" {
 					e.messenger.failures = 1
 				} else {
 					e.fail.next(op)
 				}
-				_, err := e.fire(c)
+				_, err := e.firer.Fire(e.ctx, c.GetID(), c.Version)
 				require.Error(t, err)
-				_, err = e.fire(c)
+				result, err := e.firer.Fire(e.ctx, c.GetID(), c.Version)
 				require.NoError(t, err)
+				require.Equal(t, resultSent, result)
 				require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
 				require.Equal(t, 1, e.countEvents(goalID)[models.EventGoalResumed])
 				require.False(t, live(e.stored(c)))

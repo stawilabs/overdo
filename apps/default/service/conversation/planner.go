@@ -61,6 +61,8 @@ const (
 	slotResume  = "resume"
 
 	planTries = 5
+	// clockGrace is how far our clock may be behind that of a timer.
+	clockGrace = time.Minute
 )
 
 // Planner keeps each goal's check-ins in step with what happens to the goal. It
@@ -68,7 +70,10 @@ const (
 // can be told of an event late, twice, or not at all and then asked to PlanGoal.
 type Planner struct{ PlannerDeps }
 
-var _ repository.ActivityObserver = (*Planner)(nil)
+var (
+	_ repository.ActivityObserver = (*Planner)(nil)
+	_ repository.TimezoneObserver = (*Planner)(nil)
+)
 
 // NewPlanner creates a planner.
 func NewPlanner(deps PlannerDeps) *Planner {
@@ -110,6 +115,25 @@ func (p *Planner) onProposed(ctx context.Context, event *models.Event) error {
 	return p.PlanGoal(ctx, event.GoalID)
 }
 
+// OnTimezone implements repository.TimezoneObserver: timers that ended because
+// nobody knew when the person may be written to start again.
+func (p *Planner) OnTimezone(ctx context.Context, userID string) error {
+	return p.PlanPerson(ctx, userID)
+}
+
+// PlanPerson does what PlanGoal does for each active goal of the person.
+func (p *Planner) PlanPerson(ctx context.Context, userID string) error {
+	goals, err := p.Goals.ListByUser(ctx, userID, string(models.GoalStatusActive))
+	if err != nil {
+		return err
+	}
+	var errs []error
+	for _, g := range goals {
+		errs = append(errs, p.PlanGoal(ctx, g.GetID()))
+	}
+	return errors.Join(errs...)
+}
+
 // PlanGoal brings the goal's check-ins in line with its stored state: it
 // cancels the live ones that state has no place for, and schedules those an
 // active goal should have and does not. It moves a live one only for an agreed
@@ -137,7 +161,7 @@ func (p *Planner) PlanResume(ctx context.Context, userID, goalID string, at time
 			return false, p.dropResume(ctx, planned)
 		case at.IsZero():
 			return false, p.cancel(ctx, planned)
-		case placed && live(planned) && planned.DueAt.Equal(wholeSecond(at)):
+		case placed && live(planned) && planned.AgreedAt.Equal(wholeSecond(at)):
 			return false, nil
 		}
 		err = p.schedule(ctx, goal, planned, models.CheckinResumeGoal, slotResume, at)
@@ -233,7 +257,7 @@ func (p *Planner) reminds(ctx context.Context, userID, goalID, task string) bool
 }
 
 // nextOfBlock returns what the agreed block still needs planned: its start until
-// it ends, and once that was announced the question how it went. An empty kind
+// it ends, and once that was announced or missed the question how it went. An empty kind
 // means nothing.
 func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) (
 	*models.Checkin, string, string, time.Time,
@@ -243,13 +267,18 @@ func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) 
 	asking := end.Add(followUpAfter)
 	switch {
 	case task == "":
-	case now.Before(end) && (block == nil || (live(block) && wholeSecond(start).Before(block.DueAt))):
+	case now.Before(end) && (block == nil || (live(block) && wholeSecond(start).Before(block.AgreedAt))):
 		return block, models.CheckinBlockStart, task, start
-	case block != nil && block.Status == models.CheckinSent && now.Before(asking.Add(followUpStillPlanned)) &&
+	case began(block) && now.Before(asking.Add(followUpStillPlanned)) &&
 		find(rows, models.CheckinBlockFollowup, task) == nil && worthAsking(events, task):
 		return nil, models.CheckinBlockFollowup, task, asking
 	}
 	return nil, "", "", time.Time{}
+}
+
+// began reports whether c is the start of a block that has passed.
+func began(c *models.Checkin) bool {
+	return c != nil && (c.Status == models.CheckinSent || c.Status == models.CheckinMissed)
 }
 
 // obsolete returns the check-ins about a step or a block that is behind the
@@ -311,11 +340,12 @@ func (p *Planner) cancel(ctx context.Context, rows ...*models.Checkin) error {
 	return errors.Join(errs...)
 }
 
-// dropResume cancels the end of a pause that is over. The goal is read again
+// dropResume cancels the end of a pause that the person ended before its time.
+// When the time has come it stays, for it is yet to tell them. The goal is read again
 // after resume was: if it is not paused now, the pause that version belongs to
 // has ended. One planned meanwhile for a new pause has another version and stays.
 func (p *Planner) dropResume(ctx context.Context, resume *models.Checkin) error {
-	if !live(resume) {
+	if !live(resume) || !p.Now().Before(resume.AgreedAt.Add(-clockGrace)) {
 		return nil
 	}
 	goal, err := p.Goals.GetByID(ctx, resume.GoalID)
@@ -325,28 +355,31 @@ func (p *Planner) dropResume(ctx context.Context, resume *models.Checkin) error 
 	return p.cancel(ctx, resume)
 }
 
-// schedule gives c, or a new check-in when it is nil, the due time and hands it
-// on. A hand-over that fails is left to maintenance: the row says it is pending.
+// schedule agrees on a time for c, or for a new check-in when it is nil, and hands
+// it on. A hand-over that fails is left to maintenance: the row says it is pending.
 func (p *Planner) schedule(
 	ctx context.Context,
 	goal *models.Goal,
 	c *models.Checkin,
 	kind, slot string,
-	due time.Time,
+	at time.Time,
 ) error {
 	if c == nil {
 		c = &models.Checkin{UserID: goal.UserID, GoalID: goal.GetID(), Kind: kind, SlotKey: slot}
 		c.CopyPartitionInfo(&goal.BaseModel)
 	}
-	c.MessageID = "" // a new message
-	return p.place(ctx, c, due)
+	return p.place(ctx, c, at, at)
 }
 
-// place gives c a new version with the due time and hands it on. It keeps the
-// message id that c carries.
-func (p *Planner) place(ctx context.Context, c *models.Checkin, due time.Time) error {
+// place gives c a new version for the time at, with a timer for due, and hands it
+// on. While c is live and at is the time it was for, it keeps its message id: that
+// message may be out already. Otherwise it will be another message.
+func (p *Planner) place(ctx context.Context, c *models.Checkin, at, due time.Time) error {
 	next := *c
-	next.DueAt = wholeSecond(due)
+	next.AgreedAt, next.DueAt = wholeSecond(at), wholeSecond(due)
+	if !live(c) || !next.AgreedAt.Equal(c.AgreedAt) {
+		next.MessageID = ""
+	}
 	stored, err := p.Checkins.Schedule(ctx, &next)
 	if err != nil {
 		return fmt.Errorf("%s: %w", c.Kind, err)
@@ -428,25 +461,28 @@ func (p *Planner) reviewDue(
 	return time.Time{}, false, nil
 }
 
+// latestBlock returns the step that a time was last agreed for, and that block.
+func latestBlock(events []*models.Event) (string, time.Time, time.Time) {
+	for _, e := range slices.Backward(events) {
+		var accepted models.TaskAcceptedPayload
+		if e.Type == models.EventTaskAccepted && json.Unmarshal(e.Payload, &accepted) == nil &&
+			accepted.ScheduledAt != nil {
+			start := *accepted.ScheduledAt
+			return accepted.TaskEventID, start, start.Add(time.Duration(accepted.DurationMinutes) * time.Minute)
+		}
+	}
+	return "", time.Time{}, time.Time{}
+}
+
 // agreedBlock returns the goal's accepted step and the block agreed for it.
 // Without one the end is the zero time.
 func agreedBlock(events []*models.Event) (string, time.Time, time.Time) {
-	task := business.CurrentTask(events)
-	if !task.Accepted {
+	current := business.CurrentTask(events)
+	task, start, end := latestBlock(events)
+	if !current.Accepted || current.Proposal.GetID() != task {
 		return "", time.Time{}, time.Time{}
 	}
-	for _, e := range slices.Backward(events) {
-		var accepted models.TaskAcceptedPayload
-		if e.Type != models.EventTaskAccepted || json.Unmarshal(e.Payload, &accepted) != nil {
-			continue
-		}
-		if accepted.TaskEventID != task.Proposal.GetID() || accepted.ScheduledAt == nil {
-			break
-		}
-		start := *accepted.ScheduledAt
-		return accepted.TaskEventID, start, start.Add(time.Duration(accepted.DurationMinutes) * time.Minute)
-	}
-	return "", time.Time{}, time.Time{}
+	return task, start, end
 }
 
 func find(rows []*models.Checkin, kind, slot string) *models.Checkin {

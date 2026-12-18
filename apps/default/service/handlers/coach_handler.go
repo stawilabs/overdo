@@ -120,7 +120,7 @@ func (h *CoachHandler) CompleteSession(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req, false) {
 		return
 	}
-	if err := h.coachSvc.CompleteSession(r.Context(), uid, r.PathValue("id"),
+	if err := h.coachSvc.CompleteSession(r.Context(), uid, r.PathValue("id"), "",
 		req.DurationMinutes, req.Notes, req.TaskCompleted); err != nil {
 		writeServiceError(w, r, err)
 		return

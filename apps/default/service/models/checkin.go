@@ -20,6 +20,8 @@ const (
 	CheckinScheduled = "scheduled"
 	CheckinSent      = "sent"
 	CheckinCancelled = "cancelled"
+	// CheckinMissed is a block start that came too late to be said.
+	CheckinMissed = "missed"
 )
 
 // Ingest statuses: whether Trustage has the timer of a check-in's version.
@@ -38,12 +40,17 @@ type Checkin struct {
 	GoalID string `gorm:"column:goal_id;not null;uniqueIndex:checkins_user_goal_kind_slot_uq,priority:2"`
 	Kind   string `gorm:"column:kind;not null;uniqueIndex:checkins_user_goal_kind_slot_uq,priority:3"`
 	// SlotKey tells check-ins of one kind apart: the task of a work block.
-	SlotKey string    `gorm:"column:slot_key;not null;default:'';uniqueIndex:checkins_user_goal_kind_slot_uq,priority:4"`
-	DueAt   time.Time `gorm:"column:due_at;not null"`
-	Status  string    `gorm:"column:status;not null;default:scheduled"`
+	SlotKey string `gorm:"column:slot_key;not null;default:'';uniqueIndex:checkins_user_goal_kind_slot_uq,priority:4"`
+	// AgreedAt is the time the check-in is for, such as the start of a block.
+	AgreedAt time.Time `gorm:"column:agreed_at;not null"`
+	// DueAt is when its timer fires: at AgreedAt, or later when it has to wait.
+	DueAt  time.Time `gorm:"column:due_at;not null"`
+	Status string    `gorm:"column:status;not null;default:scheduled"`
 
 	IngestStatus string `gorm:"column:ingest_status;not null;default:pending"`
-	MessageID    string `gorm:"column:message_id;not null;default:''"`
+	// MessageID is stored before the first send and belongs to AgreedAt: however
+	// often the check-in is scheduled for that time, it is one message.
+	MessageID string `gorm:"column:message_id;not null;default:''"`
 	// SentAt is when it was last sent. Scheduling it again keeps it.
 	SentAt *time.Time `gorm:"column:sent_at"`
 }

@@ -24,6 +24,8 @@ const (
 	FireRescheduled = "rescheduled"
 	// FireSent means the person has the message.
 	FireSent = "sent"
+	// FireMissed means a block began too long ago to say so now.
+	FireMissed = "missed"
 )
 
 const (
@@ -36,8 +38,8 @@ const (
 	maxDailyCheckins = 3
 	// followUpAfter is how long after a block its follow-up is due.
 	followUpAfter = 30 * time.Minute
-	// timezoneWait is when to look again whether the person's timezone is known.
-	timezoneWait = 24 * time.Hour
+	// startStillNews is how long after its start a block is still announced.
+	startStillNews = 15 * time.Minute
 
 	awaitingReview = "review"
 )
@@ -71,6 +73,8 @@ type firing struct {
 type verdict struct {
 	// drop means it has no point any more.
 	drop bool
+	// late means it is a block start that should not be said any more.
+	late bool
 	// due is when it has one; a time to come means waiting again.
 	due time.Time
 	// step is the open step, for the message to name.
@@ -96,7 +100,9 @@ func (f *Firer) Fire(ctx context.Context, checkinID string, version uint) (strin
 	case c.Version != version || c.Status == models.CheckinCancelled:
 		return FireStale, nil
 	case c.Status == models.CheckinSent:
-		return FireSent, f.afterSend(ctx, c)
+		return FireSent, f.afterStart(ctx, c)
+	case c.Status == models.CheckinMissed:
+		return FireMissed, f.afterStart(ctx, c)
 	}
 	result, err := f.fire(ctx, c)
 	if errors.Is(err, repository.ErrConflict) {
@@ -137,7 +143,9 @@ func (f *Firer) fire(ctx context.Context, c *models.Checkin) (string, error) {
 	now := later(f.Planner.Now(), c.DueAt)
 	r := &firing{c: c, goal: goal, conv: conv, now: now}
 	if c.Kind == models.CheckinResumeGoal {
-		return f.resume(ctx, r)
+		if err = f.endPause(ctx, r); err != nil {
+			return "", err
+		}
 	}
 
 	v, err := f.assess(ctx, r)
@@ -148,14 +156,23 @@ func (f *Firer) fire(ctx context.Context, c *models.Checkin) (string, error) {
 		return f.cancel(ctx, c)
 	}
 	if v.due.After(now) {
-		return f.reschedule(ctx, c, v.due)
+		return FireRescheduled, f.Planner.place(ctx, c, v.due, v.due)
 	}
-	allowed, err := f.allowedAt(ctx, r)
+	if v.late {
+		if err = f.Planner.Checkins.MarkMissed(ctx, c.GetID(), c.Version); err != nil {
+			return "", err
+		}
+		return FireMissed, f.afterStart(ctx, c)
+	}
+	allowed, known, err := f.allowedAt(ctx, r)
 	if err != nil {
 		return "", err
 	}
+	if !known {
+		return f.cancel(ctx, c)
+	}
 	if allowed.After(now) {
-		return f.reschedule(ctx, c, allowed)
+		return FireRescheduled, f.Planner.place(ctx, c, c.AgreedAt, allowed)
 	}
 
 	err = f.send(ctx, r, v)
@@ -166,12 +183,12 @@ func (f *Firer) fire(ctx context.Context, c *models.Checkin) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return FireSent, f.afterSend(ctx, c)
+	return FireSent, f.afterStart(ctx, c)
 }
 
-// afterSend plans what follows from a check-in that was sent: how a block went
-// is asked once its start was announced.
-func (f *Firer) afterSend(ctx context.Context, c *models.Checkin) error {
+// afterStart plans what follows once the start of a block was announced, or
+// missed: the question how it went.
+func (f *Firer) afterStart(ctx context.Context, c *models.Checkin) error {
 	if c.Kind != models.CheckinBlockStart {
 		return nil
 	}
@@ -182,18 +199,16 @@ func (f *Firer) cancel(ctx context.Context, c *models.Checkin) (string, error) {
 	return FireCancelled, f.Planner.Checkins.CancelVersion(ctx, c.GetID(), c.Version)
 }
 
-// reschedule sets another timer. The message id stays: a message that was sent
-// without our knowing must not be followed by a second one.
-func (f *Firer) reschedule(ctx context.Context, c *models.Checkin, due time.Time) (string, error) {
-	return FireRescheduled, f.Planner.place(ctx, c, due)
-}
-
 // assess decides whether a check-in of an active goal still has a point, and when.
 func (f *Firer) assess(ctx context.Context, r *firing) (*verdict, error) {
 	if r.goal.Status != models.GoalStatusActive {
 		return &verdict{drop: true}, nil
 	}
-	events, err := f.Planner.Events.ListFromTasks(ctx, r.goal.GetID())
+	var older []string
+	if r.c.Kind == models.CheckinBlockFollowup {
+		older = []string{r.c.SlotKey}
+	}
+	events, err := f.Planner.Events.ListFromTasks(ctx, r.goal.GetID(), older...)
 	if err != nil {
 		return nil, err
 	}
@@ -203,15 +218,18 @@ func (f *Firer) assess(ctx context.Context, r *firing) (*verdict, error) {
 
 	switch r.c.Kind {
 	case models.CheckinBlockStart:
-		v.drop = task != r.c.SlotKey || !r.now.Before(end)
+		v.drop = task != r.c.SlotKey
+		v.late = !r.now.Before(end) || r.now.Sub(start) > startStillNews
 		v.due = start
 		v.next.awaiting, v.next.taskID = awaitingMinutes, task
 	case models.CheckinBlockFollowup:
-		// After stalledAfter the goal is stalled, and that is another message.
-		v.drop = task != r.c.SlotKey || !worthAsking(events, task) || r.now.Sub(end) > stalledAfter
+		// The block took place, whatever step was offered or accepted since. After
+		// stalledAfter the goal is stalled, and that is another message.
+		_, _, end = latestBlock(events)
+		v.drop = !worthAsking(events, r.c.SlotKey) || r.now.Sub(end) > stalledAfter
 		v.due = end.Add(followUpAfter)
-		v.step = stepText(step.Description, 0)
-		v.next.awaiting, v.next.taskID = awaitingMinutes, task
+		v.step = stepText(stepNamed(events, r.c.SlotKey).Description, 0)
+		v.next.awaiting, v.next.taskID = awaitingMinutes, r.c.SlotKey
 	case models.CheckinReviewDue:
 		due, ok, dueErr := f.Planner.reviewDue(ctx, r.goal, r.c)
 		if dueErr != nil {
@@ -230,6 +248,8 @@ func (f *Firer) assess(ctx context.Context, r *firing) (*verdict, error) {
 			last = later(last, e.CreatedAt)
 		}
 		v.due = last.Add(stalledAfter + jitter(r.c.UserID))
+	case models.CheckinResumeGoal:
+		v.due = r.c.AgreedAt
 	default:
 		v.drop = true
 	}
@@ -237,49 +257,49 @@ func (f *Firer) assess(ctx context.Context, r *firing) (*verdict, error) {
 	return v, nil
 }
 
-// allowedAt returns when the person may next be written to, which is now or
-// earlier when they may be. A block starts when the person said it does.
-func (f *Firer) allowedAt(ctx context.Context, r *firing) (time.Time, error) {
+// allowedAt returns when the person may next be written to, which is r.now when
+// they may be now. It reports false when nobody can tell: they asked for silence
+// without an end, or their timezone is unknown. Their timers are then planned
+// anew once they end the silence or set it. A block starts when the person said
+// it does.
+func (f *Firer) allowedAt(ctx context.Context, r *firing) (time.Time, bool, error) {
 	if r.c.Kind == models.CheckinBlockStart {
-		return r.now, nil
+		return r.now, true, nil
 	}
 	prefs, err := f.Planner.Preferences.GetByUserID(ctx, r.c.UserID)
 	if repository.IsNotFound(err) {
 		prefs, err = &models.UserPreferences{}, nil
 	}
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, false, err
 	}
-	if !timezoneKnown(r.conv, prefs) {
-		return r.now.Add(timezoneWait), nil
+	if r.conv.Status == models.ConversationStopped || !timezoneKnown(r.conv, prefs) {
+		return time.Time{}, false, nil
 	}
 	loc, err := time.LoadLocation(prefs.Timezone)
 	if err != nil {
-		return time.Time{}, fmt.Errorf("timezone of a person: %w", err)
+		return time.Time{}, false, fmt.Errorf("timezone of a person: %w", err)
 	}
 
-	local := r.now.In(loc)
+	from := r.now
 	if quiet(r.conv, r.now) {
-		from := r.now
-		if r.conv.Status != models.ConversationStopped {
-			from = *r.conv.PausedUntil
-		}
-		return nextMorning(from.In(loc), r.c.UserID), nil
+		from = wholeSecond(r.conv.PausedUntil.Add(time.Second - 1)) // not before it ends
 	}
-	if local.Hour() < windowOpens || local.Hour() >= windowCloses {
-		return nextMorning(local, r.c.UserID), nil
+	at := from.In(loc)
+	if at.Hour() < windowOpens || at.Hour() >= windowCloses {
+		at = nextMorning(at, r.c.UserID)
 	}
-	if r.c.MessageID != "" {
-		return r.now, nil // counted when the id was stored
+	if at.After(r.now) || r.c.MessageID != "" { // counted when the id was stored
+		return at, true, nil
 	}
-	ok, err := f.Usage.ClaimCheckin(ctx, r.c, local, maxDailyCheckins)
+	ok, err := f.Usage.ClaimCheckin(ctx, r.c, at, maxDailyCheckins)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, false, err
 	}
 	if !ok {
-		return nextMorning(local, r.c.UserID), nil
+		return nextMorning(at, r.c.UserID), true, nil
 	}
-	return r.now, nil
+	return at, true, nil
 }
 
 // nextMorning is when the person is next written to after local, which is in
@@ -363,41 +383,25 @@ func (f *Firer) remember(ctx context.Context, userID string, said exchange, next
 	return err
 }
 
-// resume ends a pause at the time the person gave. The goal is active again
-// whether or not they can be told, and a crash on the way is made up for.
-func (f *Firer) resume(ctx context.Context, r *firing) (string, error) {
-	messageID := "" // of what they were told
-	if r.goal.Status == models.GoalStatusPaused && r.conv != nil && !quiet(r.conv, r.now) {
-		events, err := f.Planner.Events.ListFromTasks(ctx, r.goal.GetID())
-		if err != nil {
-			return "", err
-		}
-		step := openStep(events)
-		messageID, err = f.deliver(ctx, r, &verdict{
-			step: stepText(step.Description, step.EstimatedMinutes), next: focus{goalID: r.goal.GetID()},
-		})
-		if errors.Is(err, ErrRefused) {
-			messageID = ""
-		} else if err != nil {
-			return "", err
-		}
+// endPause makes the goal active at the time the person gave, whether or not
+// they can be told by then. What it does is done once for that time: a pause the
+// person asked for since is left alone.
+func (f *Firer) endPause(ctx context.Context, r *firing) error {
+	if r.goal.Status != models.GoalStatusPaused && r.goal.Status != models.GoalStatusActive {
+		return nil
 	}
-
-	if r.goal.Status == models.GoalStatusPaused || r.goal.Status == models.GoalStatusActive {
-		// For an active goal this records the event that an earlier try did not.
-		key := fmt.Sprintf("checkin:%s:%d", r.c.GetID(), r.c.Version)
-		_, err := f.Goals.TransitionGoal(business.WithTurnKey(ctx, key, r.c.DueAt),
-			r.c.UserID, r.goal.GetID(), models.GoalStatusActive, "")
-		if err != nil && !errors.Is(err, business.ErrTransition) {
-			return "", err
-		}
+	// For an active goal this records the event that an earlier try did not.
+	key := fmt.Sprintf("checkin:%s:%d", r.c.GetID(), r.c.AgreedAt.Unix())
+	goal, err := f.Goals.TransitionGoal(business.WithTurnKey(ctx, key, r.c.AgreedAt),
+		r.c.UserID, r.goal.GetID(), models.GoalStatusActive, "")
+	if errors.Is(err, business.ErrTransition) {
+		return nil // it was completed or given up meanwhile
 	}
-	if messageID == "" {
-		return f.cancel(ctx, r.c)
+	if err != nil {
+		return err
 	}
-	// False when the resumed goal has cancelled the check-in, which ends it too.
-	_, err := f.Planner.Checkins.MarkSent(ctx, r.c.GetID(), r.c.Version, messageID)
-	return FireSent, err
+	r.goal = goal
+	return nil
 }
 
 // openStep returns the step the goal is at, or an empty one.
@@ -406,6 +410,17 @@ func openStep(events []*models.Event) models.TaskProposedPayload {
 	if task := business.CurrentTask(events); task.Proposal != nil {
 		// One that cannot be read is left out of the message.
 		_ = json.Unmarshal(task.Proposal.Payload, &step)
+	}
+	return step
+}
+
+// stepNamed returns the step that was proposed as task, or an empty one.
+func stepNamed(events []*models.Event, task string) models.TaskProposedPayload {
+	var step models.TaskProposedPayload
+	for _, e := range events {
+		if e.GetID() == task {
+			_ = json.Unmarshal(e.Payload, &step)
+		}
 	}
 	return step
 }

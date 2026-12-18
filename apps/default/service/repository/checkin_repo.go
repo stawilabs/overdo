@@ -17,8 +17,8 @@ const columnIngestStatus = "ingest_status"
 
 // CheckinRepository stores the check-ins planned for each goal.
 type CheckinRepository interface {
-	// Schedule gives c, with its DueAt and MessageID, a new version that is scheduled and has
-	// yet to reach Trustage. A c without an id is new; otherwise it must be as
+	// Schedule gives c, with its AgreedAt, DueAt and MessageID, a new version that is
+	// scheduled and has yet to reach Trustage. A c without an id is new; otherwise it must be as
 	// it was read. When someone else scheduled, sent or cancelled it meanwhile
 	// nothing is written and the error is ErrConflict.
 	Schedule(ctx context.Context, c *models.Checkin) (*models.Checkin, error)
@@ -38,6 +38,9 @@ type CheckinRepository interface {
 	// MarkSent records that version was sent as messageID. It reports false
 	// when the check-in is not scheduled at that version.
 	MarkSent(ctx context.Context, id string, version uint, messageID string) (bool, error)
+	// MarkMissed records that version came too late to be said. It is a no-op when
+	// the check-in is not scheduled at that version.
+	MarkMissed(ctx context.Context, id string, version uint) error
 	// StuckIngests returns scheduled check-ins of any user that have been
 	// waiting to reach Trustage since before olderThan, oldest first.
 	StuckIngests(ctx context.Context, olderThan time.Time, limit int) ([]*models.Checkin, error)
@@ -80,6 +83,7 @@ func (r *checkinRepository) Schedule(ctx context.Context, c *models.Checkin) (*m
 	res := db.Table(models.Checkin{}.TableName()).
 		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL", c.ID, c.Version, c.Status).
 		Updates(map[string]any{
+			"agreed_at":        next.AgreedAt,
 			"due_at":           next.DueAt,
 			columnStatus:       next.Status,
 			columnIngestStatus: next.IngestStatus,
@@ -103,10 +107,18 @@ func (r *checkinRepository) scheduled(ctx context.Context) *gorm.DB {
 }
 
 func (r *checkinRepository) CancelVersion(ctx context.Context, id string, version uint) error {
+	return r.end(ctx, id, version, models.CheckinCancelled)
+}
+
+func (r *checkinRepository) MarkMissed(ctx context.Context, id string, version uint) error {
+	return r.end(ctx, id, version, models.CheckinMissed)
+}
+
+func (r *checkinRepository) end(ctx context.Context, id string, version uint, status string) error {
 	err := r.scheduled(ctx).Where("id = ? AND version = ?", id, version).
-		Updates(map[string]any{columnStatus: models.CheckinCancelled, columnModifiedAt: time.Now()}).Error
+		Updates(map[string]any{columnStatus: status, columnModifiedAt: time.Now()}).Error
 	if err != nil {
-		return fmt.Errorf("cancel check-in: %w", err)
+		return fmt.Errorf("end check-in as %s: %w", status, err)
 	}
 	return nil
 }
