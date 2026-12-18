@@ -30,6 +30,7 @@ const (
 type recordingMessenger struct {
 	mu       sync.Mutex
 	failures int
+	failure  error // what a failure is; unavailable when nil
 	sent     []sentMessage
 }
 
@@ -41,6 +42,9 @@ func (m *recordingMessenger) Send(_ context.Context, userID, channel, messageID,
 	m.sent = append(m.sent, sentMessage{userID, channel, messageID, text})
 	if m.failures > 0 {
 		m.failures--
+		if m.failure != nil {
+			return m.failure
+		}
 		return errors.New("notification unavailable")
 	}
 	return nil
@@ -187,6 +191,16 @@ func (s *StartSuite) TestFailedSendIsRetriedWithSameID() {
 
 		require.NoError(t, e.starter.Start(ctx, "erin", "UTC", "chat"))
 		require.Len(t, e.messenger.Sent(), 2, "once delivered, no more sends")
+	})
+}
+
+func (s *StartSuite) TestRefusedWelcomeIsNotMarkedSent() {
+	s.run(func(t *testing.T, ctx context.Context, e *startEnv) {
+		e.messenger.failures, e.messenger.failure = 1, conversation.ErrRefused
+		require.ErrorIs(t, e.starter.Start(ctx, "erin", "UTC", "chat"), conversation.ErrRefused)
+		conv, err := e.repos.Conversation.Get(ctx, "erin")
+		require.NoError(t, err)
+		require.Nil(t, conv.WelcomeSentAt)
 	})
 }
 

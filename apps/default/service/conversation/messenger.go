@@ -7,11 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"connectrpc.com/connect/v2"
 	"github.com/antinvestor/common/v3"
 	"github.com/antinvestor/common/v3/connection"
 	"github.com/antinvestor/common/v3/connection/options"
@@ -23,6 +25,7 @@ import (
 type Messenger interface {
 	// Send queues text for userID on channel. messageID must be a valid xid
 	// (ErrInvalidMessageID otherwise); the notification service dedupes on it.
+	// ErrRefused means that sending the message again is pointless.
 	Send(ctx context.Context, userID, channel, messageID, text string) error
 }
 
@@ -30,6 +33,10 @@ type Messenger interface {
 // service dedupes only xids and silently replaces any other id, so a retry
 // with one would be delivered twice.
 var ErrInvalidMessageID = errors.New("message id must be a valid xid")
+
+// ErrRefused means the notification service will never accept this message, so
+// sending it again is pointless.
+var ErrRefused = errors.New("the notification service refused the message")
 
 type messenger struct {
 	client         notificationv1connect.NotificationServiceClient
@@ -68,7 +75,7 @@ func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text s
 		}},
 	})
 	if err != nil {
-		return fmt.Errorf("send notification: %w", err)
+		return sendError(err)
 	}
 	defer func() { _ = stream.Close() }()
 
@@ -78,9 +85,19 @@ func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text s
 			if errors.Is(recvErr, io.EOF) {
 				return nil
 			}
-			return fmt.Errorf("send notification: %w", recvErr)
+			return sendError(recvErr)
 		}
 	}
+}
+
+// sendError marks the errors that no retry can cure with ErrRefused. Missing
+// credentials or permissions are not among them: those are ours to fix.
+func sendError(err error) error {
+	refusals := []connect.Code{connect.CodeInvalidArgument, connect.CodeNotFound, connect.CodeFailedPrecondition}
+	if slices.Contains(refusals, connect.CodeOf(err)) {
+		return fmt.Errorf("send notification: %w: %w", ErrRefused, err)
+	}
+	return fmt.Errorf("send notification: %w", err)
 }
 
 // NotificationConfig is the configuration NewNotificationClient needs: the

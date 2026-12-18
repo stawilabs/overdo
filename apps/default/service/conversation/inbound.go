@@ -356,6 +356,10 @@ func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
 	err := h.Messenger.Send(ctx, turn.UserID, channel, turn.ReplyMessageID, turn.ReplyText)
 	status := models.TurnReplied
 	switch {
+	case errors.Is(err, ErrRefused):
+		util.Log(ctx).Error("the notification service refused a reply; it will not be sent again",
+			"message_id", turn.MessageID, "reply_message_id", turn.ReplyMessageID)
+		status = models.TurnRefused
 	case err != nil:
 		return fmt.Errorf("send reply: %w", err)
 	case turn.Intent == models.TurnDeferred:

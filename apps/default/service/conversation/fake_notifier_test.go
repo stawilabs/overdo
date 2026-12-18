@@ -19,6 +19,7 @@ type fakeNotifier struct {
 
 	mu   sync.Mutex
 	sent []*notificationv1.Notification
+	code connect.Code // when set, every Send fails with it
 }
 
 func (f *fakeNotifier) Send(
@@ -28,7 +29,11 @@ func (f *fakeNotifier) Send(
 ) error {
 	f.mu.Lock()
 	f.sent = append(f.sent, req.GetData()...)
+	code := f.code
 	f.mu.Unlock()
+	if code != 0 {
+		return connect.NewError(code, "no")
+	}
 	return stream.Send(&notificationv1.SendResponse{})
 }
 

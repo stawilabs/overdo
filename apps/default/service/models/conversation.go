@@ -20,6 +20,8 @@ const (
 	TurnReplied  = "replied"
 	TurnDropped  = "dropped"
 	TurnDeferred = "deferred"
+	// TurnRefused is an applied turn whose reply can never be delivered.
+	TurnRefused = "refused"
 )
 
 // Conversation is the one chat a user has with Overdo.

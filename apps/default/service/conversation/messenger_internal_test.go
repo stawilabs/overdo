@@ -1,13 +1,16 @@
 package conversation_test
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"sync"
 	"testing"
 	"time"
 
+	"connectrpc.com/connect/v2"
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/util"
 	"github.com/stretchr/testify/require"
@@ -62,6 +65,19 @@ func TestSendRejectsInvalidMessageID(t *testing.T) {
 		require.ErrorIs(t, err, conversation.ErrInvalidMessageID, id)
 	}
 	require.Empty(t, fake.Sent(), "nothing reaches the notification service")
+}
+
+func TestSendTellsRefusalsFromOutages(t *testing.T) {
+	fake, client := newFakeNotifier(t)
+	m := conversation.NewMessenger(client, testRoutes, "chat")
+	// A missing token or permission is ours to fix, after which the send works.
+	permanent := []connect.Code{connect.CodeInvalidArgument, connect.CodeNotFound, connect.CodeFailedPrecondition}
+	for code := connect.CodeCanceled; code <= connect.CodeUnauthenticated; code++ {
+		fake.code = code
+		err := m.Send(t.Context(), "user-1", "chat", msgOne, "hi")
+		require.Error(t, err)
+		require.Equal(t, slices.Contains(permanent, code), errors.Is(err, conversation.ErrRefused), code.String())
+	}
 }
 
 // The service config must satisfy what the notification client needs.

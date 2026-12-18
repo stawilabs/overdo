@@ -2,6 +2,7 @@ package conversation_test
 
 import (
 	"context"
+	"fmt"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -516,5 +517,31 @@ func (s *InboundSuite) TestFailedReadUnderTheLeaseReleasesIt() {
 		e.fail.nth("get turn", 2)
 		require.ErrorIs(t, e.deliver("m1", "alice", "help"), errDatabase)
 		require.NoError(t, e.deliver("m1", "alice", "help"))
+	})
+}
+
+// A reply that can never be delivered must not come back every hour, while one
+// that failed for any other reason must.
+func (s *InboundSuite) TestRefusedReplyEndsTheTurn() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.messenger.sent = nil
+		e.messenger.failures = 1
+		require.Error(t, e.deliver("m1", "alice", "status"))
+		require.Equal(t, models.TurnApplied, e.turn("m1").Status)
+		require.NoError(t, e.deliver("m1", "alice", "status"))
+
+		e.crashedPauseOf("m2")
+		e.messenger.failures, e.messenger.failure = 1, fmt.Errorf("send: %w", conversation.ErrRefused)
+		require.NoError(t, e.deliver("m2", "alice", "pause running"), "acked")
+		require.Equal(t, models.TurnRefused, e.turn("m2").Status)
+		sent := len(e.messenger.Sent())
+		require.NoError(t, e.deliver("m2", "alice", "pause running"))
+		require.Len(t, e.messenger.Sent(), sent, "and not sent again")
+
+		late, err := e.repos.Turn.NewerApplied(e.ctx, e.turn("m1"))
+		require.NoError(t, err)
+		require.True(t, late, "what it asked for was still done")
 	})
 }

@@ -339,6 +339,8 @@ func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status strin
 	switch status {
 	case models.TurnReplied:
 		db = db.Where("status IN ?", append(open, models.TurnApplied))
+	case models.TurnRefused:
+		db = db.Where("status = ?", models.TurnApplied)
 	case models.TurnDeferred:
 		db = db.Where("status IN ? OR (status = ? AND intent = ?)", open, models.TurnApplied, models.TurnDeferred)
 	default:
@@ -405,7 +407,7 @@ func (r *turnRepository) UnfinishedBefore(
 func (r *turnRepository) NewerApplied(ctx context.Context, t *models.Turn, idle ...string) (bool, error) {
 	db := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
 		Where("user_id = ? AND seq > ? AND deleted_at IS NULL", t.UserID, t.Seq).
-		Where("status IN ?", []string{models.TurnApplied, models.TurnReplied})
+		Where("status IN ?", []string{models.TurnApplied, models.TurnReplied, models.TurnRefused})
 	if len(idle) > 0 {
 		db = db.Where("intent NOT IN ?", idle)
 	}
