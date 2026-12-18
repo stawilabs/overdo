@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"slices"
 	"time"
 
 	commonv1 "buf.build/gen/go/antinvestor/common/protocolbuffers/go/common/v1"
@@ -90,11 +89,11 @@ func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text s
 	}
 }
 
-// sendError marks the errors that no retry can cure with ErrRefused. Missing
-// credentials or permissions are not among them: those are ours to fix.
+// sendError marks an error that no retry can cure with ErrRefused: the message
+// itself is wrong. Anything else, such as missing permissions or an unknown
+// route, is ours to fix and must not cost anyone their reply.
 func sendError(err error) error {
-	refusals := []connect.Code{connect.CodeInvalidArgument, connect.CodeNotFound, connect.CodeFailedPrecondition}
-	if slices.Contains(refusals, connect.CodeOf(err)) {
+	if connect.CodeOf(err) == connect.CodeInvalidArgument {
 		return fmt.Errorf("send notification: %w: %w", ErrRefused, err)
 	}
 	return fmt.Errorf("send notification: %w", err)

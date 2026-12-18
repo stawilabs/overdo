@@ -84,6 +84,23 @@ func (r *request) acceptedText(task *business.CurrentTaskView, result *business.
 	return text + "\n" + tellMeText
 }
 
+// maxQuotedChars bounds how much of a person's message is quoted back.
+const maxQuotedChars = 40
+
+// skippedText answers a message that came back after a newer one was done.
+func skippedText(text string) string {
+	skipped := "the one before it"
+	if words := strings.Join(strings.Fields(text), " "); words != "" {
+		quote := truncate(words, maxQuotedChars)
+		if quote != words {
+			quote += "…"
+		}
+		skipped = "“" + quote + "”"
+	}
+	return fmt.Sprintf("I answered your later message first, so I skipped %s. "+
+		"Send it again if you still want it.", skipped)
+}
+
 func loggedText(minutes int, d *business.GoalDashboard) string {
 	tally := "Your first session is in."
 	if d.Effort.WorkSessions > 1 {

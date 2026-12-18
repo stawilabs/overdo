@@ -82,11 +82,11 @@ minutes or more, and `consumer_max_deliver=-1`.
 
 Each person's messages are worked on one at a time. If one is cut short, the person's next message finishes it first, up to
 10 minutes later.
-An old message that comes back after a newer one was applied is not applied; the person is asked to try again. Messages
+An old message that comes back after a newer one was applied is not applied; the person is told so and can send it again. Messages
 that wait are taken in the order they arrived. Three of a person's messages may wait at a time; more go back to the queue.
 
-A reply that the notification service refuses for good (invalid argument, not found, failed precondition) is logged as
-an error and not sent again.
+A reply that the notification service refuses as invalid is logged as an error and not sent again. Every other failure,
+a missing route or permission included, is retried.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

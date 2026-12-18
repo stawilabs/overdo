@@ -308,7 +308,52 @@ func (s *InboundSuite) TestOldMessageDoesNotUndoANewerOne() {
 		require.Equal(t, models.TurnDeferred, e.turn("m1").Status)
 		sent := e.messenger.Sent()
 		require.Len(t, sent, 2)
-		require.Equal(t, deferredText, sent[1].text)
+		require.Equal(t, "I answered your later message first, so I skipped “pause running”. "+
+			"Send it again if you still want it.", sent[1].text)
+	})
+}
+
+// A newer message that took effect but was not marked applied counts as newer
+// too: its retry does nothing, so it could not put right what an old one undid.
+func (s *InboundSuite) TestOldMessageDoesNotUndoANewerOneStillUnmarked() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		const old = "please\npause running, as my knee hurts quite a lot today"
+		e.llm.answers(map[string]business.Intent{
+			"pause running":  {Kind: "pause", GoalRef: "Run"},
+			old:              {Kind: "pause", GoalRef: "Run"},
+			"resume running": {Kind: "resume", GoalRef: "Run"},
+		})
+		e.say("alice", "pause running")
+		e.messenger.sent = nil
+		e.fail.next("save plan")
+		require.ErrorIs(t, e.deliver("m1", "alice", old), errDatabase)
+		e.fail.next("mark applied")
+		require.ErrorIs(t, e.deliver("m2", "alice", "resume running"), errDatabase)
+		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
+
+		require.NoError(t, e.deliver("m1", "alice", old))
+		require.NoError(t, e.deliver("m2", "alice", "resume running"))
+		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
+		sent := e.messenger.Sent()
+		require.Len(t, sent, 2)
+		require.Contains(t, sent[0].text, "I skipped “please pause running, as my knee hurts q…”.")
+		require.Contains(t, sent[1].text, "“Run” is active again")
+	})
+}
+
+// A photo has no words to quote.
+func (s *InboundSuite) TestSkippedMessageWithoutText() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.messenger.sent = nil
+		e.fail.next("save plan")
+		require.ErrorIs(t, e.deliver("m1", "alice", ""), errDatabase)
+		e.say("alice", "help")
+		require.NoError(t, e.deliver("m1", "alice", ""))
+		require.Equal(t, "I answered your later message first, so I skipped the one before it. "+
+			"Send it again if you still want it.", e.messenger.Sent()[1].text)
 	})
 }
 

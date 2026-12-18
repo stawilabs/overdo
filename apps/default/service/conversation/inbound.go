@@ -271,25 +271,25 @@ func (h *inboundHandler) finish(ctx context.Context, hd *hold, turn *models.Turn
 // the turn, which it leaves applied. It runs with the turn leased and the
 // person claimed.
 func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn, text string) error {
+	var p *plan
+	if len(turn.Plan) > 0 {
+		if err := json.Unmarshal(turn.Plan, &p); err != nil {
+			return fmt.Errorf("decode turn plan: %w", err)
+		}
+		text = p.Text
+	}
 	// Doing an old message now could undo what a newer one did.
 	late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota)
 	if err != nil {
 		return err
 	}
 	if late {
-		return h.markApplied(ctx, hd, turn, models.TurnDeferred, deferredText)
+		return h.markApplied(ctx, hd, turn, models.TurnDeferred, skippedText(text))
 	}
 
 	conv, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel)
 	if err != nil {
 		return err
-	}
-	var p *plan
-	if len(turn.Plan) > 0 {
-		if err = json.Unmarshal(turn.Plan, &p); err != nil {
-			return fmt.Errorf("decode turn plan: %w", err)
-		}
-		text = p.Text
 	}
 	r, err := h.newRequest(ctx, conv, text)
 	if err != nil {

@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -70,13 +69,13 @@ func TestSendRejectsInvalidMessageID(t *testing.T) {
 func TestSendTellsRefusalsFromOutages(t *testing.T) {
 	fake, client := newFakeNotifier(t)
 	m := conversation.NewMessenger(client, testRoutes, "chat")
-	// A missing token or permission is ours to fix, after which the send works.
-	permanent := []connect.Code{connect.CodeInvalidArgument, connect.CodeNotFound, connect.CodeFailedPrecondition}
+	// Anything but the message itself, such as a missing permission or route, is
+	// ours to fix, after which the send works.
 	for code := connect.CodeCanceled; code <= connect.CodeUnauthenticated; code++ {
 		fake.code = code
 		err := m.Send(t.Context(), "user-1", "chat", msgOne, "hi")
 		require.Error(t, err)
-		require.Equal(t, slices.Contains(permanent, code), errors.Is(err, conversation.ErrRefused), code.String())
+		require.Equal(t, code == connect.CodeInvalidArgument, errors.Is(err, conversation.ErrRefused), code.String())
 	}
 }
 

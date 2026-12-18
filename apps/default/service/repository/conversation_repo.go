@@ -211,7 +211,8 @@ type TurnRepository interface {
 	// count, as the caller acts in that one.
 	UnfinishedBefore(ctx context.Context, t *models.Turn, window time.Duration) ([]*models.Turn, error)
 	// NewerApplied reports whether a turn of the user's that came after t has
-	// been applied. Turns with one of the idle intents did nothing and do not count.
+	// been applied, or may have been: it has a plan, and died before it was
+	// marked. Turns with one of the idle intents did nothing and do not count.
 	NewerApplied(ctx context.Context, t *models.Turn, idle ...string) (bool, error)
 }
 
@@ -407,7 +408,8 @@ func (r *turnRepository) UnfinishedBefore(
 func (r *turnRepository) NewerApplied(ctx context.Context, t *models.Turn, idle ...string) (bool, error) {
 	db := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
 		Where("user_id = ? AND seq > ? AND deleted_at IS NULL", t.UserID, t.Seq).
-		Where("status IN ?", []string{models.TurnApplied, models.TurnReplied, models.TurnRefused})
+		Where("status IN ? OR (status = ? AND plan IS NOT NULL)",
+			[]string{models.TurnApplied, models.TurnReplied, models.TurnRefused}, models.TurnReceived)
 	if len(idle) > 0 {
 		db = db.Where("intent NOT IN ?", idle)
 	}
