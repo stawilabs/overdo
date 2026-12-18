@@ -229,7 +229,10 @@ func (c *Config) validateConversations() []error {
 			errs = append(errs, fmt.Errorf("CONVERSATION_PARTITIONS entry %q must be tenant/partition", p))
 		}
 	}
-	if strings.HasPrefix(strings.TrimSpace(c.QueueConversationInboundURI), "mem://") && c.inDeployedEnvironment() {
+	switch uri := strings.TrimSpace(c.QueueConversationInboundURI); {
+	case uri == "":
+		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI is required when conversations are enabled"))
+	case strings.HasPrefix(uri, "mem://") && c.inDeployedEnvironment():
 		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI must not be mem:// in staging or production"))
 	}
 	return errs

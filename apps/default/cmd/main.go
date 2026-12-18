@@ -8,6 +8,7 @@ import (
 	"github.com/pitabwire/frame/v3/client"
 	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/queue"
 	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/frame/v3/security/interceptors/httptor"
 	"github.com/pitabwire/frame/v3/setup"
@@ -33,11 +34,15 @@ func main() {
 		util.Log(ctx).WithError(err).Fatal("failed to load configuration")
 	}
 
-	ctx, svc := frame.NewServiceWithContext(ctx,
+	serviceOpts := []frame.Option{
 		frame.WithName("overdo"),
 		frame.WithConfig(&cfg),
 		frame.WithDatastore(),
-	)
+	}
+	if cfg.ConversationsEnabled {
+		serviceOpts = append(serviceOpts, conversation.QueueTrustOptions()...)
+	}
+	ctx, svc := frame.NewServiceWithContext(ctx, serviceOpts...)
 	defer svc.Stop(ctx)
 
 	// Setup process (argv "setup"/"migrate", DO_SETUP, DO_MIGRATION): migrate, then exit.
@@ -92,20 +97,25 @@ func main() {
 	if calSvc != nil {
 		handlers.NewCalendarHandler(calSvc).RegisterRoutes(mux)
 	}
-	if cfg.ConversationsEnabled {
-		starter := buildStarter(ctx, &cfg, repos, prefsSvc)
-		handlers.NewConversationHandler(starter).RegisterRoutes(mux)
-	}
 
 	authenticator := svc.SecurityManager().GetAuthenticator(ctx)
-	svc.Init(ctx,
+	runtimeOpts := []frame.Option{
 		frame.WithHTTPRequestTimeout(cfg.HTTPRequestTimeout),
 		frame.WithHTTPMiddleware(requireAuthentication(authenticator)),
 		frame.WithHTTPHandler(mux),
-	)
+	}
+	if cfg.ConversationsEnabled {
+		starter, inbound := buildConversations(ctx, &cfg, repos, conversation.InboundDeps{
+			Goals: goalSvc, Coach: coachSvc, Reviews: reviewSvc, Preferences: prefsSvc, Interpreter: coach,
+		})
+		handlers.NewConversationHandler(starter).RegisterRoutes(mux)
+		runtimeOpts = append(runtimeOpts,
+			conversation.SubscriberOptions(cfg.QueueConversationInboundURI, inbound)...)
+	}
+	svc.Init(ctx, runtimeOpts...)
 
 	util.Log(ctx).Info("overdo service starting",
-		"calendar_enabled", calSvc != nil, "llm_model", cfg.LLMModel)
+		"calendar_enabled", calSvc != nil, "conversations_enabled", cfg.ConversationsEnabled, "llm_model", cfg.LLMModel)
 	if runErr := svc.Run(ctx, ""); runErr != nil {
 		util.Log(ctx).WithError(runErr).Fatal("service stopped with error")
 	}
@@ -152,13 +162,15 @@ func buildCalendarService(
 	)
 }
 
-// buildStarter wires the conversation starter to the notification service.
-func buildStarter(
+// buildConversations wires conversations to the notification service: what
+// opens one, and the worker that answers inbound messages. deps brings the
+// services the worker acts through; the rest is filled in here.
+func buildConversations(
 	ctx context.Context,
 	cfg *appconfig.Config,
 	repos *repository.Repositories,
-	prefsSvc *business.PreferencesService,
-) *conversation.Starter {
+	deps conversation.InboundDeps,
+) (*conversation.Starter, queue.SubscribeWorker) {
 	routes, err := cfg.ChannelRouteMap()
 	if err != nil {
 		util.Log(ctx).WithError(err).Fatal("invalid channel routes")
@@ -169,6 +181,19 @@ func buildStarter(
 		util.Log(ctx).WithError(err).Fatal("failed to create notification client")
 	}
 	messenger := conversation.NewMessenger(notifier, routes, cfg.DefaultChannel)
-	return conversation.NewStarter(
-		repos.Conversation, repos.State, prefsSvc, messenger, routes, cfg.DefaultChannel)
+	starter := conversation.NewStarter(
+		repos.Conversation, repos.State, deps.Preferences, messenger, routes, cfg.DefaultChannel)
+
+	deps.Conversations = repos.Conversation
+	deps.Turns = repos.Turn
+	deps.States = repos.State
+	deps.Usage = repos.LLMUsage
+	deps.Messenger = messenger
+	deps.Routes = routes
+	deps.DefaultChannel = cfg.DefaultChannel
+	deps.Partitions = cfg.ConversationPartitions
+	deps.InboundLimit = cfg.ConversationInboundLimit
+	deps.InboundWindow = cfg.ConversationInboundWindow
+	deps.DailyLLMCalls = cfg.DailyLLMCalls()
+	return starter, conversation.NewInboundHandler(deps)
 }

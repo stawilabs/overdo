@@ -62,6 +62,48 @@ func TestValidateConversations(t *testing.T) {
 	require.NoError(t, cfg.ValidateRuntime(), "disabled conversations need no settings")
 }
 
+func conversationsConfig() Config {
+	return Config{
+		LLMAPIKey: "k", LLMModel: "m", LLMRequestTimeout: 1, SchedulerSearchWindowDays: 7,
+		ConversationsEnabled: true, NotificationServiceURI: "https://notify", NotificationHTTPTimeout: 1,
+		ChannelRoutes: "chat=overdo-chat", DefaultChannel: "chat",
+		QueueConversationInboundURI: "nats://x", ConversationInboundLimit: 20, ConversationInboundWindow: 1,
+		ConversationPartitions: []string{"t/p"},
+	}
+}
+
+func TestConversationsRequireNotificationURI(t *testing.T) {
+	cfg := conversationsConfig()
+	require.NoError(t, cfg.ValidateRuntime())
+	for _, uri := range []string{"", "  "} {
+		cfg.NotificationServiceURI = uri
+		require.ErrorContains(t, cfg.ValidateRuntime(), "NOTIFICATION_SERVICE_URI")
+	}
+	cfg.ConversationsEnabled = false
+	require.NoError(t, cfg.ValidateRuntime(), "not needed while conversations are off")
+}
+
+func TestInboundQueueIsRequired(t *testing.T) {
+	cfg := conversationsConfig()
+	cfg.QueueConversationInboundURI = " "
+	require.ErrorContains(t, cfg.ValidateRuntime(), "QUEUE_CONVERSATION_INBOUND_URI is required")
+}
+
+func TestMemInboundRefusedInProduction(t *testing.T) {
+	for env, refused := range map[string]bool{
+		"": false, "development": false, "staging": true, "production": true, "Production": true,
+	} {
+		cfg := conversationsConfig()
+		cfg.QueueConversationInboundURI = "mem://overdo.conversation.inbound"
+		cfg.ServiceEnvironment = env
+		if refused {
+			require.ErrorContains(t, cfg.ValidateRuntime(), "mem://", env)
+		} else {
+			require.NoError(t, cfg.ValidateRuntime(), env)
+		}
+	}
+}
+
 func TestDailyLLMCalls(t *testing.T) {
 	five, zero := 5, 0
 	tests := []struct {

@@ -41,8 +41,29 @@ Publishing a `v*.*.*` tag builds `ghcr.io/stawilabs/overdo` (`.github/workflows/
 | `GET`/`PUT /api/v1/preferences` | Timezone, working hours and days, review cadence |
 | `POST /api/v1/calendar/{connect,disconnect}`, `GET /api/v1/calendar/upcoming` | Calendar (when configured) |
 | `POST /api/v1/calendar/callback` | Finish connecting: `{provider, code, state}` |
+| `POST /api/v1/conversations/start` | Open the caller's conversation: `{timezone?, channel?}` (when enabled) |
 
 Connecting a calendar: `connect` returns the provider's `auth_url`. The provider redirects the browser to
 `GOOGLE_REDIRECT_URI` / `MICROSOFT_REDIRECT_URI`, a page of the client app, which posts the `code` and `state`
 from that URL to `/api/v1/calendar/callback` with the same user's token. A state started by another user is
 refused, so a shared link cannot attach someone's calendar to another account.
+
+## Conversations
+
+With `CONVERSATIONS_ENABLED=true`, people can also use Overdo by writing to it. Overdo sends and receives only through
+the notification service, so it is the same on every channel. `start` sends a welcome; after that each message arrives
+on the inbound queue, is applied to the same goals the API serves, and gets one reply.
+
+| Variable | Purpose |
+|---|---|
+| `NOTIFICATION_SERVICE_URI` | Notification service address (required) |
+| `OAUTH2_SERVICE_CLIENT_ID`, `OAUTH2_SERVICE_CLIENT_SECRET`, `OAUTH2_AUDIENCE_BASE_URL` | Client credentials for that service (required) |
+| `NOTIFICATION_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
+| `CHANNEL_ROUTES`, `DEFAULT_CHANNEL` | Notification route per channel (`chat=overdo-chat`), and the fallback channel (`chat`) |
+| `QUEUE_CONVERSATION_INBOUND_URI` | Queue that the `overdo-in` route publishes to; `mem://` is refused in staging and production |
+| `CONVERSATION_PARTITIONS` | `<tenant>/<partition>` pairs messages are accepted from; others are dropped |
+| `CONVERSATION_INBOUND_LIMIT`, `CONVERSATION_INBOUND_WINDOW` | Messages per person per window (`20` per `10m`) |
+| `LLM_DAILY_CALLS_PER_USER` | Model calls per person per day, shared with the API (`30` when conversations are on) |
+
+Give the inbound consumer an `ack_wait` of 5 minutes: longer than the 3-minute lease a replica holds on a message, so
+that a message whose replica crashed can be taken over when it is redelivered.
