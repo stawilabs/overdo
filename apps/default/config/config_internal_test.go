@@ -1,6 +1,7 @@
 package config
 
 import (
+	"math"
 	"os"
 	"regexp"
 	"strings"
@@ -19,6 +20,8 @@ func TestValidateRuntime(t *testing.T) {
 	cfg.GoogleClientSecret = "s"
 	cfg.GoogleRedirectURI = "https://x/cb"
 	cfg.OAuthStateTTL = 1
+	cfg.GoogleCalendarQPS, cfg.MicrosoftCalendarQPS, cfg.MaxReplicas = 10, 10, 5
+	cfg.CalendarUserMinInterval, cfg.CalendarHTTPTimeout = time.Second, 15*time.Second
 	cfg.TokenEncryptionKey = strings.Repeat("00", 32)
 	cfg.OAuthStateSecret = strings.Repeat("ab", 32)
 	require.ErrorContains(t, cfg.ValidateRuntime(), "all zeros")
@@ -30,6 +33,36 @@ func TestValidateRuntime(t *testing.T) {
 	require.ErrorContains(t, cfg.ValidateRuntime(), "32 bytes")
 
 	require.ErrorContains(t, (&Config{}).ValidateRuntime(), "LLM_API_KEY")
+}
+
+// Each of these would let the calendar exceed a provider's limits.
+func TestCalendarLimitsAreRequired(t *testing.T) {
+	valid := func(t *testing.T) Config {
+		t.Helper()
+		t.Setenv("LLM_API_KEY", "k")
+		t.Setenv("LLM_MODEL", "m")
+		t.Setenv("GOOGLE_CLIENT_ID", "id")
+		t.Setenv("GOOGLE_CLIENT_SECRET", "s")
+		t.Setenv("GOOGLE_REDIRECT_URI", "https://x/cb")
+		t.Setenv("TOKEN_ENCRYPTION_KEY", strings.Repeat("0f", 32))
+		t.Setenv("OAUTH_STATE_SECRET", strings.Repeat("ab", 32))
+		cfg, err := frameconfig.FromEnv[Config]()
+		require.NoError(t, err)
+		return cfg
+	}
+	cfg := valid(t)
+	require.NoError(t, cfg.ValidateRuntime(), "the defaults do")
+	for want, change := range map[string]func(*Config){
+		"GOOGLE_CALENDAR_QPS":        func(c *Config) { c.GoogleCalendarQPS = 0 },
+		"MICROSOFT_CALENDAR_QPS":     func(c *Config) { c.MicrosoftCalendarQPS = math.NaN() },
+		"MAX_REPLICAS":               func(c *Config) { c.MaxReplicas = 0 },
+		"CALENDAR_USER_MIN_INTERVAL": func(c *Config) { c.CalendarUserMinInterval = time.Millisecond },
+		"CALENDAR_HTTP_TIMEOUT":      func(c *Config) { c.CalendarHTTPTimeout = time.Minute },
+	} {
+		broken := valid(t)
+		change(&broken)
+		require.ErrorContains(t, broken.ValidateRuntime(), want)
+	}
 }
 
 func TestValidateConversations(t *testing.T) {

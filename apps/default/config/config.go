@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"strconv"
 	"strings"
@@ -95,6 +96,17 @@ type Config struct {
 
 	// CalendarHTTPTimeout bounds every call to Google/Microsoft.
 	CalendarHTTPTimeout time.Duration `env:"CALENDAR_HTTP_TIMEOUT" envDefault:"15s"`
+	// GoogleCalendarQPS and MicrosoftCalendarQPS cap the requests a second to each
+	// provider, from all replicas together. Google allows a project 10,000 a
+	// minute and counts in sliding windows.
+	GoogleCalendarQPS    float64 `env:"GOOGLE_CALENDAR_QPS"    envDefault:"10"`
+	MicrosoftCalendarQPS float64 `env:"MICROSOFT_CALENDAR_QPS" envDefault:"10"`
+	// MaxReplicas is the most replicas that ever run at once: the autoscaler's
+	// maximum plus the surge of a rolling update. Each takes that share of a quota,
+	// so a number that is too low breaks the provider's limits.
+	MaxReplicas int `env:"MAX_REPLICAS" envDefault:"5"`
+	// CalendarUserMinInterval keeps the calls for one person's calendar apart.
+	CalendarUserMinInterval time.Duration `env:"CALENDAR_USER_MIN_INTERVAL" envDefault:"1s"`
 
 	// HTTPRequestTimeout bounds every inbound API request.
 	HTTPRequestTimeout time.Duration `env:"HTTP_REQUEST_TIMEOUT" envDefault:"90s"`
@@ -425,6 +437,14 @@ func (c *Config) inDeployedEnvironment() bool {
 	}
 }
 
+const (
+	// minCalendarUserInterval is ten times less often than Google allows per person.
+	minCalendarUserInterval = time.Second
+	// maxCalendarHTTPTimeout lets a calendar operation end before its queue
+	// delivers it again.
+	maxCalendarHTTPTimeout = 15 * time.Second
+)
+
 func (c *Config) validateCalendar() []error {
 	var errs []error
 	if _, err := c.EncryptionKey(); err != nil {
@@ -435,6 +455,22 @@ func (c *Config) validateCalendar() []error {
 	}
 	if c.OAuthStateTTL <= 0 {
 		errs = append(errs, errors.New("OAUTH_STATE_TTL must be positive"))
+	}
+	for name, qps := range map[string]float64{
+		"GOOGLE_CALENDAR_QPS": c.GoogleCalendarQPS, "MICROSOFT_CALENDAR_QPS": c.MicrosoftCalendarQPS,
+	} {
+		if !(qps > 0) || math.IsInf(qps, 1) { // NaN is refused too
+			errs = append(errs, errors.New(name+" must be positive"))
+		}
+	}
+	if c.MaxReplicas < 1 {
+		errs = append(errs, errors.New("MAX_REPLICAS must be at least 1"))
+	}
+	if c.CalendarUserMinInterval < minCalendarUserInterval {
+		errs = append(errs, fmt.Errorf("CALENDAR_USER_MIN_INTERVAL must be at least %s", minCalendarUserInterval))
+	}
+	if c.CalendarHTTPTimeout <= 0 || c.CalendarHTTPTimeout > maxCalendarHTTPTimeout {
+		errs = append(errs, fmt.Errorf("CALENDAR_HTTP_TIMEOUT must be positive and at most %s", maxCalendarHTTPTimeout))
 	}
 	if c.GoogleClientID != "" && (c.GoogleClientSecret == "" || c.GoogleRedirectURI == "") {
 		errs = append(

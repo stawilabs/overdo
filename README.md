@@ -17,7 +17,7 @@ Every `/api/v1` request needs a JWT that the configured OIDC issuer signed for `
 ## Test
 
 ```sh
-make test   # go test -race ./...; the business tests start Postgres with testcontainers (Docker required)
+make tests  # go test -race ./...; the business tests start Postgres with testcontainers (Docker required)
 make lint
 ```
 
@@ -47,6 +47,15 @@ Connecting a calendar: `connect` returns the provider's `auth_url`. The provider
 `GOOGLE_REDIRECT_URI` / `MICROSOFT_REDIRECT_URI`, a page of the client app, which posts the `code` and `state`
 from that URL to `/api/v1/calendar/callback` with the same user's token. A state started by another user is
 refused, so a shared link cannot attach someone's calendar to another account.
+
+Calls to Google and Microsoft stay within their limits whatever the number of replicas:
+
+| Variable | Purpose |
+|---|---|
+| `GOOGLE_CALENDAR_QPS`, `MICROSOFT_CALENDAR_QPS` | Requests a second to the provider from all replicas together (`10`). Google allows a project 10,000 a minute |
+| `MAX_REPLICAS` | The most replicas that ever run at once (`5`): the autoscaler's maximum **plus** the surge of a rolling update. Each replica takes that share of the quota, so a number that is too low breaks the limit |
+| `CALENDAR_USER_MIN_INTERVAL` | The least time between two calls for one person (`1s`, which is also the minimum) |
+| `CALENDAR_HTTP_TIMEOUT` | Timeout of each call (`15s`, at most that) |
 
 ## Conversations
 

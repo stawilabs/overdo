@@ -1,0 +1,123 @@
+package calendar
+
+import (
+	"net/http"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+)
+
+// Each replica takes its share, so all of them together stay within the quota.
+func TestLimiterShareNeverExceedsQuota(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewLimiter(10, 5)
+		began, calls := time.Now(), 0
+		for time.Since(began) < 10*time.Second {
+			require.NoError(t, limiter.Wait(t.Context()))
+			calls++
+		}
+		require.InDelta(t, 2*10, calls, 1, "two a second, with no burst")
+	})
+}
+
+// A call that would wait too long is told when to come back instead.
+func TestLimiterDoesNotQueueForLong(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewLimiter(1, 60) // one a minute
+		require.NoError(t, limiter.Wait(t.Context()))
+		began := time.Now()
+		for range 3 {
+			var throttled *ThrottledError
+			require.ErrorAs(t, limiter.Wait(t.Context()), &throttled)
+			require.Equal(t, time.Minute, throttled.RetryAfter, "a refused call takes no place")
+		}
+		require.Zero(t, time.Since(began))
+	})
+}
+
+func TestRetryAfterForms(t *testing.T) {
+	now := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	for value, want := range map[string]time.Duration{
+		"7":     7 * time.Second,
+		"86400": 24 * time.Hour,
+		now.Add(30 * time.Second).Format(http.TimeFormat): 30 * time.Second,
+		"":                     0,
+		"0":                    0,
+		"-5":                   0,
+		"86401":                0,
+		"99999999999999999999": 0,
+		"soon":                 0,
+		now.Add(-time.Minute).Format(http.TimeFormat):   0,
+		now.Add(48 * time.Hour).Format(http.TimeFormat): 0,
+	} {
+		h := http.Header{}
+		if value != "" {
+			h.Set("Retry-After", value)
+		}
+		got, ok := RetryAfter(h, now)
+		require.Equal(t, want > 0, ok, "%q", value)
+		require.Equal(t, want, got, "%q", value)
+	}
+}
+
+func TestBackoffBounds(t *testing.T) {
+	for attempt, limit := range map[int]time.Duration{
+		-1: 2 * time.Second, 0: 2 * time.Second, 1: 2 * time.Second, 2: 4 * time.Second, 5: 32 * time.Second,
+		8: 256 * time.Second, 9: 5 * time.Minute, 100: 5 * time.Minute,
+	} {
+		var longest time.Duration
+		for range 500 {
+			got := Backoff(attempt)
+			require.Positive(t, got)
+			require.LessOrEqual(t, got, limit, "attempt %d", attempt)
+			longest = max(longest, got)
+		}
+		require.Greater(t, longest, limit/2, "attempt %d spreads over all of it", attempt)
+	}
+}
+
+func TestBreakerOpensAndRecovers(t *testing.T) {
+	now := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
+	fail := func(b *Breaker, n int) {
+		for range n {
+			b.Failure(now, 0)
+		}
+	}
+	allowed := func(b *Breaker) bool { return b.Allow(now) == 0 }
+
+	b := &Breaker{}
+	fail(b, 4)
+	require.True(t, allowed(b))
+	b.Success()
+	fail(b, 4)
+	require.True(t, allowed(b), "only failures in a row count")
+	now = now.Add(61 * time.Second)
+	fail(b, 1)
+	require.True(t, allowed(b), "and only those of the last minute")
+
+	fail(b, 4)
+	require.Equal(t, time.Minute, b.Allow(now))
+	now = now.Add(59 * time.Second)
+	require.Equal(t, time.Second, b.Allow(now))
+
+	now = now.Add(time.Second)
+	require.True(t, allowed(b), "one call finds out")
+	require.False(t, allowed(b), "and no other")
+	fail(b, 1)
+	require.Equal(t, time.Minute, b.Allow(now), "still down")
+
+	now = now.Add(time.Minute)
+	require.True(t, allowed(b))
+	now = now.Add(time.Minute)
+	require.True(t, allowed(b), "a probe that never reported is followed by another")
+	b.Success()
+	require.True(t, allowed(b))
+	require.True(t, allowed(b), "recovered")
+
+	for range 5 {
+		b.Failure(now, 10*time.Minute)
+	}
+	require.Equal(t, 10*time.Minute, b.Allow(now), "the provider may ask for longer")
+}
