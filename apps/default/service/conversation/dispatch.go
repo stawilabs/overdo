@@ -23,8 +23,12 @@ type plan struct {
 	GoalID string     `json:"goal_id,omitempty"`
 	// InFocus marks that GoalID is the goal the conversation was about.
 	InFocus bool `json:"in_focus,omitempty"`
-	// At is the offered time a "yes" agrees to.
-	At *time.Time `json:"at,omitempty"`
+	// TaskID and At are the step and time that were offered for GoalID when
+	// the message was read: what a "yes" or "no" answers. Empty when none was.
+	TaskID string     `json:"task_id,omitempty"`
+	At     *time.Time `json:"at,omitempty"`
+	// Text is the message, kept so that the turn can be finished without it.
+	Text string `json:"text,omitempty"`
 	// Ask, when set, is the question to put to the person instead of acting.
 	Ask string `json:"ask,omitempty"`
 	// Awaiting is what the coach waits for after asking, or still waits for
@@ -43,8 +47,10 @@ type outcome struct {
 
 // focus is the goal the conversation is about and what the coach waits for.
 type focus struct {
-	goalID    string
-	awaiting  string
+	goalID   string
+	awaiting string
+	// taskID and offeredAt are the step put to the person, and its time.
+	taskID    string
 	offeredAt *time.Time
 }
 
@@ -54,21 +60,32 @@ func sayAbout(goalID, awaiting, text string) *outcome {
 	return &outcome{text: text, next: &focus{goalID: goalID, awaiting: awaiting}}
 }
 
+// stillAbout keeps the conversation on the plan's goal and on the step that
+// was offered for it.
+func (p *plan) stillAbout(awaiting, text string) *outcome {
+	return &outcome{text: text, next: &focus{
+		goalID: p.GoalID, awaiting: awaiting, taskID: p.TaskID, offeredAt: p.At,
+	}}
+}
+
 // resolve decides which goal and which offer an intent is about, or what has
 // to be asked first.
 func resolve(r *request, state *models.ConversationState, in *Intent) *plan {
 	p := &plan{Intent: *in, Until: in.Until, Awaiting: state.Awaiting}
+	p.pickGoal(r, state)
+	if p.GoalID != "" && p.GoalID == state.FocusGoalID {
+		p.TaskID, p.At = state.OfferedTaskID, state.OfferedAt
+	}
+	return p
+}
+
+func (p *plan) pickGoal(r *request, state *models.ConversationState) {
+	in := p.Intent
 	switch in.Kind {
 	case business.IntentAccept, business.IntentReject, business.IntentLogSession, business.IntentBlocked,
 		business.IntentPropose, business.IntentEncourage, business.IntentReviewAnswer:
 		p.pickActiveGoal(r, state)
-		if p.Ask != "" {
-			return p
-		}
-		if in.Kind == business.IntentAccept && p.GoalID == state.FocusGoalID {
-			p.At = state.OfferedAt
-		}
-		if in.Kind == business.IntentLogSession && in.Minutes == 0 {
+		if p.Ask == "" && in.Kind == business.IntentLogSession && in.Minutes == 0 {
 			p.Ask, p.Awaiting = askMinutesText, awaitingMinutes
 			if !in.Completed {
 				p.Awaiting = awaitingMinutesOpen
@@ -85,7 +102,6 @@ func resolve(r *request, state *models.ConversationState, in *Intent) *plan {
 			p.GoalID = state.FocusGoalID
 		}
 	}
-	return p
 }
 
 // pickActiveGoal chooses the goal the person named, else the one being talked
@@ -150,7 +166,7 @@ func (r *request) goalsWith(status models.GoalStatus) []*models.Goal {
 func (h *inboundHandler) dispatch(ctx context.Context, r *request) (*outcome, error) {
 	p := r.plan
 	if p.Ask != "" {
-		return sayAbout(p.GoalID, p.Awaiting, p.Ask), nil
+		return p.stillAbout(p.Awaiting, p.Ask), nil
 	}
 	switch p.Intent.Kind {
 	case business.IntentCreateGoal:
@@ -228,7 +244,13 @@ func (h *inboundHandler) createGoal(ctx context.Context, r *request) (*outcome, 
 	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, goal.GetID(), r.text)
 	switch {
 	case err == nil:
-		return r.offer(goal.GetID(), "Let's start small: ", proposal.NextAction, proposal.EstimatedMinutes), nil
+		return r.offer(
+			goal.GetID(),
+			proposal.TaskEventID,
+			"Let's start small: ",
+			proposal.NextAction,
+			proposal.EstimatedMinutes,
+		), nil
 	case coachAway(ctx, err):
 		return sayAbout(goal.GetID(), "", goalSavedText(goal.Title)), nil
 	default:
@@ -241,44 +263,71 @@ func (h *inboundHandler) propose(ctx context.Context, r *request) (*outcome, err
 	if err != nil {
 		return nil, err
 	}
-	out := r.offer(r.plan.GoalID, "Next: ", proposal.NextAction, proposal.EstimatedMinutes)
+	out := r.offer(r.plan.GoalID, proposal.TaskEventID, "Next: ", proposal.NextAction, proposal.EstimatedMinutes)
 	if why := sentence(proposal.Rationale); why != "" {
 		out.text = why + "\n" + out.text
 	}
 	return out, nil
 }
 
+// accept agrees to the step that was offered, at the time that was offered.
 func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, error) {
-	goalID := r.plan.GoalID
-	result, err := h.Coach.AcceptProposal(ctx, r.userID, goalID, "", 0, r.plan.At)
-	tooLate := errors.Is(err, business.ErrTimePassed)
-	if err != nil && !tooLate {
+	p := r.plan
+	if p.TaskID == "" {
+		return h.offerCurrent(ctx, r, sameStepLead)
+	}
+	result, err := h.Coach.AcceptProposal(ctx, r.userID, p.GoalID, p.TaskID, 0, p.At)
+	switch {
+	case errors.Is(err, business.ErrProposalChanged):
+		return h.offerCurrent(ctx, r, sameStepLead)
+	case errors.Is(err, business.ErrTimePassed):
+		return h.offerCurrent(ctx, r, "That time has gone by. Still up for this? ")
+	case err != nil:
 		return nil, err
 	}
-	dashboard, dashErr := h.Coach.GetGoalDashboard(ctx, r.userID, goalID)
-	if dashErr != nil {
-		return nil, dashErr
+	dashboard, err := h.Coach.GetGoalDashboard(ctx, r.userID, p.GoalID)
+	if err != nil {
+		return nil, err
 	}
 	task := dashboard.CurrentTask
-	if task == nil {
-		return nil, business.ErrNoOpenProposal
+	if task == nil || task.TaskEventID != result.TaskEventID {
+		// Finished or replaced elsewhere since.
+		return p.stillAbout(awaitingMinutes, "Great, it's a plan.\n"+tellMeText), nil
 	}
-	if tooLate {
-		return r.offer(
-			goalID,
-			"That time has gone by. Still up for this? ",
-			task.Description,
-			task.EstimatedMinutes,
-		), nil
-	}
-	return sayAbout(goalID, awaitingMinutes, r.acceptedText(task, result)), nil
+	return p.stillAbout(awaitingMinutes, r.acceptedText(task, result)), nil
 }
 
+// reject sets aside the step that was offered.
 func (h *inboundHandler) reject(ctx context.Context, r *request) (*outcome, error) {
-	if err := h.Coach.RejectProposal(ctx, r.userID, r.plan.GoalID, "", r.plan.Intent.Reason); err != nil {
+	p := r.plan
+	if p.TaskID == "" {
+		return h.offerCurrent(ctx, r, sameStepLead)
+	}
+	err := h.Coach.RejectProposal(ctx, r.userID, p.GoalID, p.TaskID, p.Intent.Reason)
+	if errors.Is(err, business.ErrProposalChanged) {
+		return h.offerCurrent(ctx, r, sameStepLead)
+	}
+	if err != nil {
 		return nil, err
 	}
-	return sayAbout(r.plan.GoalID, "", rejectedText), nil
+	return sayAbout(p.GoalID, "", rejectedText), nil
+}
+
+// offerCurrent changes nothing: it puts the goal's open step to the person, as
+// their answer was not about that one or came too late.
+func (h *inboundHandler) offerCurrent(ctx context.Context, r *request, lead string) (*outcome, error) {
+	dashboard, err := h.Coach.GetGoalDashboard(ctx, r.userID, r.plan.GoalID)
+	if err != nil {
+		return nil, err
+	}
+	task := dashboard.CurrentTask
+	switch {
+	case dashboard.Goal.Status != models.GoalStatusActive:
+		return nil, business.ErrGoalNotActive
+	case task == nil:
+		return nil, business.ErrNoOpenProposal
+	}
+	return r.offer(r.plan.GoalID, task.TaskEventID, lead, task.Description, task.EstimatedMinutes), nil
 }
 
 func (h *inboundHandler) logSession(ctx context.Context, r *request) (*outcome, error) {
@@ -298,14 +347,22 @@ func (h *inboundHandler) logSession(ctx context.Context, r *request) (*outcome, 
 
 	if !in.Completed {
 		if task := dashboard.CurrentTask; task != nil {
-			return sayAbout(goalID, awaitingMinutes, logged+"\n"+stillOpenText(task)), nil
+			out := sayAbout(goalID, awaitingMinutes, logged+"\n"+stillOpenText(task))
+			out.next.taskID = task.TaskEventID
+			return out, nil
 		}
 		return sayAbout(goalID, "", logged+"\n"+askNextText), nil
 	}
 	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, goalID, "")
 	switch {
 	case err == nil:
-		return r.offer(goalID, logged+"\nNext: ", proposal.NextAction, proposal.EstimatedMinutes), nil
+		return r.offer(
+			goalID,
+			proposal.TaskEventID,
+			logged+"\nNext: ",
+			proposal.NextAction,
+			proposal.EstimatedMinutes,
+		), nil
 	case coachAway(ctx, err):
 		return sayAbout(goalID, "", logged+"\n"+askNextText), nil
 	default:
@@ -336,7 +393,13 @@ func (h *inboundHandler) review(ctx context.Context, r *request) (*outcome, erro
 		return nil, err
 	}
 	lead := "Thanks for looking back. One thing to try: " + sentence(improvement.ProcessChange) + "\nNext: "
-	return r.offer(r.plan.GoalID, lead, improvement.NextAction, improvement.EstimatedMinutes), nil
+	return r.offer(
+		r.plan.GoalID,
+		improvement.TaskEventID,
+		lead,
+		improvement.NextAction,
+		improvement.EstimatedMinutes,
+	), nil
 }
 
 func (h *inboundHandler) status(ctx context.Context, r *request) (*outcome, error) {
@@ -429,7 +492,7 @@ func (h *inboundHandler) setTimezone(ctx context.Context, r *request) (*outcome,
 	if awaiting == awaitingTimezone {
 		awaiting = ""
 	}
-	return sayAbout(r.plan.GoalID, awaiting, lead+" I'll suggest times that fit your day."), nil
+	return r.plan.stillAbout(awaiting, lead+" I'll suggest times that fit your day."), nil
 }
 
 // offerOpenTask offers the goal's proposed but not yet accepted step again,
@@ -447,7 +510,7 @@ func (h *inboundHandler) offerOpenTask(
 	if task == nil || task.Accepted || dashboard.Goal.Status != models.GoalStatusActive {
 		return nil, nil //nolint:nilnil // nil means "nothing to offer"
 	}
-	return r.offer(goalID, lead+"\nNext: ", task.Description, task.EstimatedMinutes), nil
+	return r.offer(goalID, task.TaskEventID, lead+"\nNext: ", task.Description, task.EstimatedMinutes), nil
 }
 
 func (h *inboundHandler) setPreference(ctx context.Context, r *request) (*outcome, error) {
@@ -499,11 +562,11 @@ func (r *request) suggestTime() *time.Time {
 }
 
 // offer proposes a step with a time and waits for a yes to exactly that.
-func (r *request) offer(goalID, lead, action string, minutes int) *outcome {
+func (r *request) offer(goalID, taskID, lead, action string, minutes int) *outcome {
 	at := r.suggestTime()
 	return &outcome{
 		text: lead + stepText(action, minutes) + ".\n" + r.askText(at),
-		next: &focus{goalID: goalID, awaiting: awaitingAccept, offeredAt: at},
+		next: &focus{goalID: goalID, awaiting: awaitingAccept, taskID: taskID, offeredAt: at},
 	}
 }
 

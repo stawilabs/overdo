@@ -75,10 +75,15 @@ type ConversationState struct {
 	UserID      string `gorm:"column:user_id;not null;uniqueIndex"`
 	FocusGoalID string `gorm:"column:focus_goal_id;not null;default:''"`
 	Awaiting    string `gorm:"column:awaiting;not null;default:''"`
-	// OfferedAt is the time suggested with the focus goal's open proposal: a
-	// "yes" accepts exactly this time.
-	OfferedAt *time.Time     `gorm:"column:offered_at"`
-	Turns     datatypes.JSON `gorm:"column:turns;type:jsonb;not null;default:'[]'"`
+	// OfferedTaskID is the step of the focus goal that was put to the person,
+	// and OfferedAt the time suggested with it: a "yes" accepts exactly these.
+	OfferedTaskID string         `gorm:"column:offered_task_id;not null;default:''"`
+	OfferedAt     *time.Time     `gorm:"column:offered_at"`
+	Turns         datatypes.JSON `gorm:"column:turns;type:jsonb;not null;default:'[]'"`
+	// ClaimedBy is the message being worked on for this person. Until
+	// ClaimedUntil no other message may be.
+	ClaimedBy    string    `gorm:"column:claimed_by;not null;default:''"`
+	ClaimedUntil time.Time `gorm:"column:claimed_until;not null"`
 }
 
 // TableName returns the database table name.

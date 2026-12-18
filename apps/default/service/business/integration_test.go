@@ -81,8 +81,12 @@ func (f *fakeCoach) Interpret(context.Context, *business.InterpretInput) (*busin
 	return &business.Intent{Kind: business.IntentSmalltalk, Confidence: 1}, f.err
 }
 
-// turnStart is when every turn of these tests began.
-var turnStart = time.Now()
+var (
+	// turnStart is when every turn of these tests began.
+	turnStart = time.Now()
+	// leased is when the leases of these tests' turns end.
+	leased = turnStart.UTC().Truncate(time.Microsecond).Add(time.Hour)
+)
 
 type env struct {
 	pool   pool.Pool
@@ -618,24 +622,26 @@ func (s *Suite) TestAcceptStoresScheduledAt() {
 
 func (s *Suite) TestTurnInsertIsIdempotent() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
-		first, created, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice", Channel: "chat"})
+		first, created, err := e.repos.Turn.Insert(ctx,
+			&models.Turn{MessageID: "m1", UserID: "alice", Channel: "chat", LeasedUntil: leased})
 		require.NoError(t, err)
 		require.True(t, created)
 		require.Equal(t, models.TurnReceived, first.Status)
 
-		again, created, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice", Channel: "chat"})
+		again, created, err := e.repos.Turn.Insert(ctx,
+			&models.Turn{MessageID: "m1", UserID: "alice", Channel: "chat", LeasedUntil: leased})
 		require.NoError(t, err)
 		require.False(t, created)
 		require.Equal(t, first.GetID(), again.GetID(), "a redelivered message finds its turn")
 
-		require.NoError(t, e.repos.Turn.MarkApplied(ctx, "m1", "propose", "r1", "Try this"))
+		require.NoError(t, e.repos.Turn.MarkApplied(ctx, "m1", leased, "propose", "r1", "Try this"))
 		stored, created, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m1", UserID: "alice"})
 		require.NoError(t, err)
 		require.False(t, created)
 		require.Equal(t, models.TurnApplied, stored.Status)
 		require.Equal(t, "Try this", stored.ReplyText)
 		require.Equal(t, "r1", stored.ReplyMessageID)
-		require.ErrorIs(t, e.repos.Turn.MarkApplied(ctx, "m1", "x", "r2", "other"), repository.ErrConflict,
+		require.ErrorIs(t, e.repos.Turn.MarkApplied(ctx, "m1", leased, "x", "r2", "other"), repository.ErrConflict,
 			"an applied turn is not applied again")
 
 		second, _, err := e.repos.Turn.Insert(ctx, &models.Turn{MessageID: "m2", UserID: "alice"})
@@ -723,6 +729,45 @@ func (s *Suite) TestStateSaveDetectsConcurrentWrite() {
 	})
 }
 
+func (s *Suite) TestOnePersonIsClaimedByOneMessage() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		states := e.repos.State
+		now := leased
+		until := now.Add(time.Minute)
+		claim := func(id string, at time.Time) bool {
+			ok, err := states.Claim(ctx, "alice", id, at, at.Add(time.Minute))
+			require.NoError(t, err)
+			return ok
+		}
+		require.True(t, claim("m1", now), "this also creates the state")
+		require.False(t, claim("m2", now))
+		require.False(t, claim("m1", now), "not even another delivery of the same message")
+
+		held, err := states.Get(ctx, "alice")
+		require.NoError(t, err)
+		held.Awaiting = "minutes"
+		require.NoError(t, states.SaveClaimed(ctx, held))
+		require.NoError(t, states.RenewClaim(ctx, "alice", "m1", until, until.Add(time.Minute)))
+		require.ErrorIs(t, states.SaveClaimed(ctx, held), repository.ErrLeaseLost, "it names the old end")
+
+		late := until.Add(2 * time.Minute)
+		require.True(t, claim("m2", late), "a claim that ran out can be taken")
+		require.ErrorIs(t, states.RenewClaim(ctx, "alice", "m1", until.Add(time.Minute), late), repository.ErrLeaseLost)
+		require.NoError(t, states.ReleaseClaim(ctx, "alice", "m1", until.Add(time.Minute)))
+		require.False(t, claim("m3", late), "m1 cannot release the claim of m2")
+		require.NoError(t, states.ReleaseClaim(ctx, "alice", "m2", late.Add(time.Minute)))
+		require.True(t, claim("m3", late), "a released one can be taken at once")
+
+		current, err := states.Get(ctx, "alice")
+		require.NoError(t, err)
+		stale := *current
+		require.NoError(t, states.Save(ctx, current), "Start saves without a claim")
+		err = states.SaveClaimed(ctx, &stale)
+		require.ErrorIs(t, err, repository.ErrConflict)
+		require.NotErrorIs(t, err, repository.ErrLeaseLost, "the claim holds, only the version moved")
+	})
+}
+
 func (s *Suite) TestLLMUsageReserveStopsAtQuota() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		day := time.Date(2026, 12, 18, 15, 0, 0, 0, time.UTC)
@@ -786,15 +831,15 @@ func (s *Suite) TestMarkStatusIsConditional() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		turns := e.repos.Turn
 		status := func(id string) string {
-			got, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice"})
+			got, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice", LeasedUntil: leased})
 			require.NoError(t, err)
 			return got.Status
 		}
 		for _, id := range []string{"recv", "appl", "repl", "drop"} {
-			_, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice"})
+			_, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice", LeasedUntil: leased})
 			require.NoError(t, err)
 		}
-		require.NoError(t, turns.MarkApplied(ctx, "appl", "i", "r", "t"))
+		require.NoError(t, turns.MarkApplied(ctx, "appl", leased, "i", "r", "t"))
 		require.NoError(t, turns.MarkStatus(ctx, "repl", models.TurnReplied))
 		require.NoError(t, turns.MarkStatus(ctx, "drop", models.TurnDropped))
 
@@ -858,11 +903,11 @@ func (s *Suite) TestOnlyADeferredReplyEndsDeferred() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		turns := e.repos.Turn
 		for _, id := range []string{"plain", "late"} {
-			_, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice"})
+			_, _, err := turns.Insert(ctx, &models.Turn{MessageID: id, UserID: "alice", LeasedUntil: leased})
 			require.NoError(t, err)
 		}
-		require.NoError(t, turns.MarkApplied(ctx, "plain", "status", "r1", "t"))
-		require.NoError(t, turns.MarkApplied(ctx, "late", models.TurnDeferred, "r2", "t"))
+		require.NoError(t, turns.MarkApplied(ctx, "plain", leased, "status", "r1", "t"))
+		require.NoError(t, turns.MarkApplied(ctx, "late", leased, models.TurnDeferred, "r2", "t"))
 		require.ErrorIs(t, turns.MarkStatus(ctx, "plain", models.TurnDeferred), repository.ErrConflict)
 		require.NoError(t, turns.MarkStatus(ctx, "late", models.TurnDeferred))
 	})

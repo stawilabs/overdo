@@ -2,6 +2,7 @@ package repository
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -42,3 +43,7 @@ func IsUniqueViolationOn(err error, constraint string) bool {
 
 // ErrConflict means a conditional write lost to a concurrent writer.
 var ErrConflict = errors.New("repository: concurrent modification")
+
+// ErrLeaseLost means a write needed a lease or claim that has passed to someone
+// else. It is an ErrConflict.
+var ErrLeaseLost = fmt.Errorf("%w: the lease was lost", ErrConflict)

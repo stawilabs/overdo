@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -16,9 +17,11 @@ import (
 )
 
 const (
-	columnMessageID  = "message_id"
-	columnStatus     = "status"
-	columnModifiedAt = "modified_at"
+	columnMessageID    = "message_id"
+	columnStatus       = "status"
+	columnModifiedAt   = "modified_at"
+	columnLeasedUntil  = "leased_until"
+	columnClaimedUntil = "claimed_until"
 )
 
 // ConversationRepository stores each user's conversation.
@@ -179,15 +182,19 @@ type TurnRepository interface {
 	// TakeLease claims a received turn for lease from now. It reports false
 	// when the turn is not received or another worker's lease is still running.
 	TakeLease(ctx context.Context, messageID string, now time.Time, lease time.Duration) (bool, error)
+	// RenewLease moves the end of the lease from leasedUntil to until. Like
+	// every write under a lease it returns ErrLeaseLost when that lease is no
+	// longer the current one.
+	RenewLease(ctx context.Context, messageID string, leasedUntil, until time.Time) error
 	// ReleaseLease ends the lease that runs until leasedUntil, so the next
 	// delivery can start at once. Any other lease is left alone.
 	ReleaseLease(ctx context.Context, messageID string, leasedUntil time.Time) error
-	// SavePlan stores what a received turn asks for. Only the holder of the
-	// lease that runs until leasedUntil may; anyone else gets ErrConflict.
+	// SavePlan stores what a received turn asks for, under the lease that runs
+	// until leasedUntil.
 	SavePlan(ctx context.Context, messageID string, leasedUntil time.Time, plan []byte) error
-	// MarkApplied records the outcome of a received turn. It returns
-	// ErrConflict when the turn is no longer received.
-	MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error
+	// MarkApplied records the outcome of a received turn, under the lease that
+	// runs until leasedUntil.
+	MarkApplied(ctx context.Context, messageID string, leasedUntil time.Time, intent, replyID, replyText string) error
 	// MarkStatus moves a turn to status. Replied and dropped turns never change and
 	// an applied one only becomes replied, or deferred when its intent is
 	// TurnDeferred; otherwise it returns ErrConflict.
@@ -195,6 +202,12 @@ type TurnRepository interface {
 	// CountUpTo counts the user's turns in the window that ends with t, t
 	// included. Later turns do not count, so a redelivery gets the same answer.
 	CountUpTo(ctx context.Context, t *models.Turn, window time.Duration) (int64, error)
+	// UnfinishedBefore returns the user's turns from the window before t that
+	// were understood but not applied, oldest first.
+	UnfinishedBefore(ctx context.Context, t *models.Turn, window time.Duration) ([]*models.Turn, error)
+	// NewerApplied reports whether a turn of the user's that came after t has
+	// been applied. Turns with one of the idle intents did nothing and do not count.
+	NewerApplied(ctx context.Context, t *models.Turn, idle ...string) (bool, error)
 }
 
 type turnRepository struct {
@@ -246,16 +259,33 @@ func (r *turnRepository) TakeLease(
 	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
 		Where("message_id = ? AND status = ? AND leased_until < ? AND deleted_at IS NULL",
 			messageID, models.TurnReceived, now).
-		Updates(map[string]any{"leased_until": now.Add(lease), columnModifiedAt: now})
+		Updates(map[string]any{columnLeasedUntil: now.Add(lease), columnModifiedAt: now})
 	if res.Error != nil {
 		return false, fmt.Errorf("take turn lease: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
 }
 
+func (r *turnRepository) RenewLease(ctx context.Context, messageID string, leasedUntil, until time.Time) error {
+	res := r.underLease(ctx, messageID, leasedUntil).
+		Updates(map[string]any{columnLeasedUntil: until, columnModifiedAt: time.Now()})
+	return held("renew turn lease", res)
+}
+
+// held returns the error of a write that is conditional on a lease or claim.
+func held(op string, res *gorm.DB) error {
+	if res.Error != nil {
+		return fmt.Errorf("%s: %w", op, res.Error)
+	}
+	if res.RowsAffected == 0 {
+		return fmt.Errorf("%s: %w", op, ErrLeaseLost)
+	}
+	return nil
+}
+
 func (r *turnRepository) ReleaseLease(ctx context.Context, messageID string, leasedUntil time.Time) error {
 	if err := r.underLease(ctx, messageID, leasedUntil).
-		Updates(map[string]any{"leased_until": time.Unix(0, 0), columnModifiedAt: time.Now()}).Error; err != nil {
+		Updates(map[string]any{columnLeasedUntil: time.Unix(0, 0), columnModifiedAt: time.Now()}).Error; err != nil {
 		return fmt.Errorf("release turn lease: %w", err)
 	}
 	return nil
@@ -269,13 +299,7 @@ func (r *turnRepository) SavePlan(
 ) error {
 	res := r.underLease(ctx, messageID, leasedUntil).
 		Updates(map[string]any{"plan": datatypes.JSON(plan), columnModifiedAt: time.Now()})
-	if res.Error != nil {
-		return fmt.Errorf("save turn plan: %w", res.Error)
-	}
-	if res.RowsAffected == 0 {
-		return fmt.Errorf("save turn plan: %w", ErrConflict)
-	}
-	return nil
+	return held("save turn plan", res)
 }
 
 // underLease selects the received turn while the lease until leasedUntil is the current one.
@@ -285,9 +309,13 @@ func (r *turnRepository) underLease(ctx context.Context, messageID string, lease
 			messageID, models.TurnReceived, leasedUntil)
 }
 
-func (r *turnRepository) MarkApplied(ctx context.Context, messageID, intent, replyID, replyText string) error {
-	res := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
-		Where("message_id = ? AND status = ? AND deleted_at IS NULL", messageID, models.TurnReceived).
+func (r *turnRepository) MarkApplied(
+	ctx context.Context,
+	messageID string,
+	leasedUntil time.Time,
+	intent, replyID, replyText string,
+) error {
+	res := r.underLease(ctx, messageID, leasedUntil).
 		Updates(map[string]any{
 			columnStatus:       models.TurnApplied,
 			"intent":           intent,
@@ -295,13 +323,7 @@ func (r *turnRepository) MarkApplied(ctx context.Context, messageID, intent, rep
 			"reply_text":       replyText,
 			columnModifiedAt:   time.Now(),
 		})
-	if res.Error != nil {
-		return fmt.Errorf("mark turn applied: %w", res.Error)
-	}
-	if res.RowsAffected == 0 {
-		return fmt.Errorf("mark turn applied: %w", ErrConflict)
-	}
-	return nil
+	return held("mark turn applied", res)
 }
 
 func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status string) error {
@@ -338,6 +360,37 @@ func (r *turnRepository) CountUpTo(ctx context.Context, t *models.Turn, window t
 	return n, nil
 }
 
+func (r *turnRepository) UnfinishedBefore(
+	ctx context.Context,
+	t *models.Turn,
+	window time.Duration,
+) ([]*models.Turn, error) {
+	var turns []*models.Turn
+	err := r.Pool().DB(ctx, false).
+		Where("user_id = ? AND id < ? AND created_at >= ? AND deleted_at IS NULL",
+			t.UserID, t.GetID(), t.CreatedAt.Add(-window)).
+		Where("status = ? AND plan IS NOT NULL", models.TurnReceived).
+		Order("id").Find(&turns).Error
+	if err != nil {
+		return nil, fmt.Errorf("find unfinished turns: %w", err)
+	}
+	return turns, nil
+}
+
+func (r *turnRepository) NewerApplied(ctx context.Context, t *models.Turn, idle ...string) (bool, error) {
+	db := r.Pool().DB(ctx, false).Table(models.Turn{}.TableName()).
+		Where("user_id = ? AND id > ? AND deleted_at IS NULL", t.UserID, t.GetID()).
+		Where("status IN ?", []string{models.TurnApplied, models.TurnReplied})
+	if len(idle) > 0 {
+		db = db.Where("intent NOT IN ?", idle)
+	}
+	var n int64
+	if err := db.Count(&n).Error; err != nil {
+		return false, fmt.Errorf("look for newer turns: %w", err)
+	}
+	return n > 0, nil
+}
+
 // StateRepository stores each conversation's working state.
 type StateRepository interface {
 	// Get returns the user's state or a not-found error.
@@ -346,6 +399,19 @@ type StateRepository interface {
 	// one provided s still carries the version it was read at. It returns
 	// ErrConflict when another writer got there first, and advances s.Version on success.
 	Save(ctx context.Context, s *models.ConversationState) error
+
+	// Claim gives messageID the person until the given time, so that one message
+	// of theirs is worked on at a time. It reports false while another claim
+	// runs. The state is created when there is none yet.
+	Claim(ctx context.Context, userID, messageID string, now, until time.Time) (bool, error)
+	// RenewClaim moves the end of messageID's claim from claimedUntil to until.
+	// It returns ErrLeaseLost when that claim is no longer the current one.
+	RenewClaim(ctx context.Context, userID, messageID string, claimedUntil, until time.Time) error
+	// ReleaseClaim ends messageID's claim. Any other claim is left alone.
+	ReleaseClaim(ctx context.Context, userID, messageID string, claimedUntil time.Time) error
+	// SaveClaimed is Save for the holder of the claim s carries: without the
+	// claim it writes nothing and returns ErrLeaseLost.
+	SaveClaimed(ctx context.Context, s *models.ConversationState) error
 }
 
 type stateRepository struct {
@@ -384,17 +450,7 @@ func (r *stateRepository) Save(ctx context.Context, s *models.ConversationState)
 		return nil
 	}
 
-	next := s.Version + 1
-	res := db.Table(models.ConversationState{}.TableName()).
-		Where("user_id = ? AND version = ? AND deleted_at IS NULL", s.UserID, s.Version).
-		Updates(map[string]any{
-			"focus_goal_id":  s.FocusGoalID,
-			"awaiting":       s.Awaiting,
-			"offered_at":     s.OfferedAt,
-			"turns":          s.Turns,
-			"version":        next,
-			columnModifiedAt: time.Now(),
-		})
+	res, next := update(db.Where("user_id = ?", s.UserID), s)
 	if res.Error != nil {
 		return fmt.Errorf("save conversation state: %w", res.Error)
 	}
@@ -403,6 +459,101 @@ func (r *stateRepository) Save(ctx context.Context, s *models.ConversationState)
 	}
 	s.Version = next
 	return nil
+}
+
+// update writes s to the row db selects, provided it still has s's version.
+func update(db *gorm.DB, s *models.ConversationState) (*gorm.DB, uint) {
+	next := s.Version + 1
+	return db.Table(models.ConversationState{}.TableName()).
+		Where("version = ? AND deleted_at IS NULL", s.Version).
+		Updates(map[string]any{
+			"focus_goal_id":   s.FocusGoalID,
+			"awaiting":        s.Awaiting,
+			"offered_task_id": s.OfferedTaskID,
+			"offered_at":      s.OfferedAt,
+			"turns":           s.Turns,
+			"version":         next,
+			columnModifiedAt:  time.Now(),
+		}), next
+}
+
+func (r *stateRepository) Claim(
+	ctx context.Context,
+	userID, messageID string,
+	now, until time.Time,
+) (bool, error) {
+	res := r.Pool().DB(ctx, false).Table(models.ConversationState{}.TableName()).
+		Where("user_id = ? AND claimed_until < ? AND deleted_at IS NULL", userID, now).
+		Updates(map[string]any{"claimed_by": messageID, columnClaimedUntil: until, columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return false, fmt.Errorf("claim conversation: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		return true, nil
+	}
+	_, err := r.Get(ctx, userID)
+	if !IsNotFound(err) {
+		return false, err
+	}
+	err = r.Save(ctx, &models.ConversationState{UserID: userID, ClaimedBy: messageID, ClaimedUntil: until})
+	if errors.Is(err, ErrConflict) {
+		return false, nil // created by someone else just now
+	}
+	return err == nil, err
+}
+
+func (r *stateRepository) RenewClaim(
+	ctx context.Context,
+	userID, messageID string,
+	claimedUntil, until time.Time,
+) error {
+	res := r.underClaim(ctx, userID, messageID, claimedUntil).
+		Updates(map[string]any{columnClaimedUntil: until, columnModifiedAt: time.Now()})
+	return held("renew conversation claim", res)
+}
+
+func (r *stateRepository) ReleaseClaim(
+	ctx context.Context,
+	userID, messageID string,
+	claimedUntil time.Time,
+) error {
+	err := r.underClaim(ctx, userID, messageID, claimedUntil).Updates(map[string]any{
+		"claimed_by": "", columnClaimedUntil: time.Unix(0, 0), columnModifiedAt: time.Now(),
+	}).Error
+	if err != nil {
+		return fmt.Errorf("release conversation claim: %w", err)
+	}
+	return nil
+}
+
+// underClaim selects the state while messageID's claim until claimedUntil is the current one.
+func (r *stateRepository) underClaim(
+	ctx context.Context,
+	userID, messageID string,
+	claimedUntil time.Time,
+) *gorm.DB {
+	return r.Pool().DB(ctx, false).Table(models.ConversationState{}.TableName()).
+		Where("user_id = ? AND claimed_by = ? AND claimed_until = ? AND deleted_at IS NULL",
+			userID, messageID, claimedUntil)
+}
+
+func (r *stateRepository) SaveClaimed(ctx context.Context, s *models.ConversationState) error {
+	res, next := update(r.underClaim(ctx, s.UserID, s.ClaimedBy, s.ClaimedUntil), s)
+	if res.Error != nil {
+		return fmt.Errorf("save conversation state: %w", res.Error)
+	}
+	if res.RowsAffected == 1 {
+		s.Version = next
+		return nil
+	}
+	current, err := r.Get(ctx, s.UserID)
+	if err != nil {
+		return err
+	}
+	if current.ClaimedBy != s.ClaimedBy || !current.ClaimedUntil.Equal(s.ClaimedUntil) {
+		return fmt.Errorf("save conversation state: %w", ErrLeaseLost)
+	}
+	return fmt.Errorf("save conversation state: %w", ErrConflict)
 }
 
 // LLMUsageRepository counts LLM calls per user per day.

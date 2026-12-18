@@ -1,0 +1,315 @@
+package conversation_test
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/conversation"
+	"stawi.org/overdo/apps/default/service/models"
+)
+
+// retrying gives deliveries d to get past a short problem.
+func (e *inboundEnv) retrying(d time.Duration) {
+	e.deps.RetryFor = d
+	e.handler = conversation.NewInboundHandler(e.deps)
+}
+
+// go delivers in the background.
+func (e *inboundEnv) background(id, text string) <-chan error {
+	e.t.Helper()
+	done := make(chan error, 1)
+	raw := body(e.t, message(id, "alice", text))
+	go func() { done <- e.handler.Handle(e.ctx, headers(), raw) }()
+	return done
+}
+
+// blockProposals makes the first proposal wait: started closes once it is being
+// worked on, and it finishes when release is closed.
+func (e *inboundEnv) blockProposals() (<-chan struct{}, chan<- struct{}) {
+	started, release := make(chan struct{}), make(chan struct{})
+	first := true
+	e.llm.proposing = func() {
+		e.llm.mu.Lock()
+		mine := first
+		first = false
+		e.llm.mu.Unlock()
+		if mine {
+			close(started)
+			<-release
+		}
+	}
+	return started, release
+}
+
+func (s *InboundSuite) TestSecondMessageWaitsForTheFirst() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.messenger.sent = nil
+		e.retrying(20 * time.Second)
+		started, release := e.blockProposals()
+
+		first := e.background("m1", "next")
+		<-started
+		second := e.background("m2", "yes")
+		select {
+		case err := <-second:
+			t.Fatalf("the second message did not wait: %v", err)
+		case <-time.After(700 * time.Millisecond):
+		}
+		close(release)
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+
+		sent := e.messenger.Sent()
+		require.Len(t, sent, 2)
+		require.Contains(t, sent[0].text, "shall I hold it?")
+		require.Contains(t, sent[1].text, "Great, it's a plan for tomorrow 9:00", "the yes is to what was just offered")
+		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventTaskAccepted])
+	})
+}
+
+// A message that has to wait too long goes back to the queue, unharmed.
+func (s *InboundSuite) TestWaitingForTheFirstMessageEnds() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.retrying(600 * time.Millisecond)
+		started, release := e.blockProposals()
+		first := e.background("m1", "next")
+		<-started
+
+		require.Error(t, e.deliver("m2", "alice", "done 20"))
+		require.Zero(t, e.countEvents(goal.GetID())[models.EventSessionCompleted])
+		close(release)
+		require.NoError(t, <-first)
+		require.Contains(t, e.say("alice", "yes"), "it's a plan")
+		require.NoError(t, e.deliver("m2", "alice", "done 20"))
+	})
+}
+
+// An attempt that stalls past its lease is replaced. When it wakes up, it must
+// not write over what happened since.
+func (s *InboundSuite) TestAttemptThatLostItsLeaseWritesNothing() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.messenger.sent = nil
+		started, release := e.blockProposals()
+		stalled := e.background("m1", "next")
+		<-started
+
+		e.now = e.now.Add(4 * time.Minute)
+		require.NoError(t, e.deliver("m1", "alice", "next"))
+		require.Contains(t, e.say("alice", "yes"), "it's a plan")
+		state, turn := e.state(), e.turn("m1")
+
+		close(release)
+		require.Error(t, <-stalled)
+		require.Equal(t, state, e.state())
+		require.Equal(t, turn, e.turn("m1"))
+		require.Len(t, e.messenger.Sent(), 2)
+		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventTaskProposed])
+	})
+}
+
+// Two slow model calls in one turn outlast one lease.
+func (s *InboundSuite) TestSlowTurnKeepsItsLease() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.messenger.sent = nil
+		e.llm.interpret = func(context.Context, *business.InterpretInput) (*business.Intent, error) {
+			e.now = e.now.Add(2 * time.Minute)
+			return &business.Intent{Kind: "create_goal", Title: "Learn Spanish"}, nil
+		}
+		started, release := e.blockProposals()
+		first := e.background("m1", "I want to learn Spanish")
+		<-started
+		e.now = e.now.Add(2 * time.Minute)
+		require.Error(t, e.deliver("m1", "alice", "I want to learn Spanish"), "still being worked on")
+		require.Error(t, e.deliver("m2", "alice", "yes"))
+		close(release)
+		require.NoError(t, <-first)
+		require.Len(t, e.messenger.Sent(), 1)
+	})
+}
+
+func (s *InboundSuite) TestYesIsOnlyToTheStepThatWasOffered() {
+	for _, answer := range []string{"yes", "no"} {
+		s.Run(answer, func() {
+			s.run(func(t *testing.T, e *inboundEnv) {
+				e.llm.steps = []string{"Outline chapter 2", "Email the supervisor"}
+				e.start()
+				goal := e.goal("Thesis")
+				require.Contains(t, e.say("alice", "next"), "outline chapter 2")
+				_, err := e.coach.ProposeNextAction(e.rest(), "alice", goal.GetID(), "")
+				require.NoError(t, err)
+				before := e.countEvents(goal.GetID())
+
+				reply := e.say("alice", answer)
+				require.Contains(
+					t,
+					reply,
+					"email the supervisor, about 45 min.\nTomorrow 9:00 works — shall I hold it?",
+				)
+				require.Equal(t, before, e.countEvents(goal.GetID()), "nothing changed")
+
+				e.say("alice", answer)
+				after := e.countEvents(goal.GetID())
+				require.Equal(t, 1, after[models.EventTaskAccepted]+after[models.EventTaskRejected])
+			})
+		})
+	}
+}
+
+// A "yes" before anything was offered here shows what it would be a yes to.
+func (s *InboundSuite) TestYesWithoutAnOfferShowsTheStep() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Thesis")
+		_, err := e.coach.ProposeNextAction(e.rest(), "alice", goal.GetID(), "")
+		require.NoError(t, err)
+		require.Contains(t, e.say("alice", "yes"), "do the next thing, about 45 min.")
+		require.Zero(t, e.countEvents(goal.GetID())[models.EventTaskAccepted])
+		require.Contains(t, e.say("alice", "yes"), "it's a plan for tomorrow 9:00")
+	})
+}
+
+// Whatever write a turn dies at, its redelivery completes it exactly once.
+func (s *InboundSuite) TestEveryEffectIsReplayed() {
+	e0 := business.Intent{Kind: "pause", GoalRef: "Run"}
+	tests := []struct {
+		name   string
+		fail   string
+		intent business.Intent
+		check  func(t *testing.T, e *inboundEnv)
+	}{
+		{"goal created", "append goal.created", business.Intent{Kind: "create_goal", Title: "Swim"},
+			func(t *testing.T, e *inboundEnv) {
+				goals, err := e.goals.ListGoals(e.rest(), "alice", "")
+				require.NoError(t, err)
+				require.Len(t, goals, 2)
+				for _, g := range goals {
+					require.Equal(t, 1, e.countEvents(g.GetID())[models.EventGoalCreated], g.Title)
+				}
+				require.Contains(t, e.messenger.Sent()[0].text, "Let's start small")
+			}},
+		{"goal paused", "append goal.paused", e0, checkPausedOnce},
+		{"state saved", "save state", e0, checkPausedOnce},
+		{"turn applied", "mark applied", e0, checkPausedOnce},
+		{"conversation stopped", "set status", business.Intent{Kind: "stop"},
+			func(t *testing.T, e *inboundEnv) {
+				conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+				require.NoError(t, err)
+				require.Equal(t, models.ConversationStopped, conv.Status)
+			}},
+	}
+	for _, tt := range tests {
+		s.Run(tt.name, func() {
+			s.run(func(t *testing.T, e *inboundEnv) {
+				e.start()
+				e.goal("Run")
+				e.messenger.sent = nil
+				e.llm.answers(map[string]business.Intent{"my words": tt.intent})
+				e.fail.next(tt.fail)
+				require.ErrorIs(t, e.deliver("m1", "alice", "my words"), errDatabase)
+				require.NoError(t, e.deliver("m1", "alice", "my words"))
+				require.NoError(t, e.deliver("m1", "alice", "my words"))
+				require.Len(t, e.messenger.Sent(), 1)
+				require.Len(t, e.llm.Inputs(), 1, "understood once")
+				tt.check(t, e)
+			})
+		})
+	}
+}
+
+func checkPausedOnce(t *testing.T, e *inboundEnv) {
+	t.Helper()
+	goal := e.onlyGoal()
+	require.Equal(t, models.GoalStatusPaused, goal.Status)
+	require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventGoalPaused])
+	require.Contains(t, e.messenger.Sent()[0].text, "Paused “Run”")
+}
+
+// crashedPause leaves a "pause" that was understood but not finished.
+func (e *inboundEnv) crashedPause() {
+	e.t.Helper()
+	e.llm.answers(map[string]business.Intent{
+		"pause running":  {Kind: "pause", GoalRef: "Run"},
+		"resume running": {Kind: "resume", GoalRef: "Run"},
+	})
+	e.fail.next("append goal.paused")
+	require.ErrorIs(e.t, e.deliver("m1", "alice", "pause running"), errDatabase)
+}
+
+func (s *InboundSuite) TestCrashedPauseThenResumeEndsActive() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.messenger.sent = nil
+		e.crashedPause()
+
+		require.NoError(t, e.deliver("m2", "alice", "resume running"))
+		require.NoError(t, e.deliver("m1", "alice", "pause running"))
+
+		goal := e.onlyGoal()
+		require.Equal(t, models.GoalStatusActive, goal.Status)
+		events := e.countEvents(goal.GetID())
+		require.Equal(t, 1, events[models.EventGoalPaused])
+		require.Equal(t, 1, events[models.EventGoalResumed])
+		sent := e.messenger.Sent()
+		require.Len(t, sent, 2, "each message is answered once")
+		require.Contains(t, sent[0].text, "Paused “Run”")
+		require.Contains(t, sent[1].text, "“Run” is active again")
+	})
+}
+
+// Coming back after something newer was done, an old message would undo it.
+func (s *InboundSuite) TestOldMessageDoesNotUndoANewerOne() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.messenger.sent = nil
+		e.crashedPause()
+		require.NoError(t, e.db.DB(e.ctx, false).Exec(
+			"UPDATE conversation_turns SET created_at = created_at - INTERVAL '11 minutes' WHERE message_id = 'm1'").
+			Error)
+
+		require.NoError(t, e.deliver("m2", "alice", "resume running"))
+		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
+		require.NoError(t, e.deliver("m1", "alice", "pause running"))
+		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
+		require.Equal(t, models.TurnDeferred, e.turn("m1").Status)
+		sent := e.messenger.Sent()
+		require.Len(t, sent, 2)
+		require.Equal(t, deferredText, sent[1].text)
+	})
+}
+
+func (s *InboundSuite) TestShortOutagesAreRiddenOut() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.messenger.sent = nil
+		e.retrying(20 * time.Second)
+
+		e.fail.next("append session.completed")
+		e.messenger.failures = 2
+		require.NoError(t, e.deliver("m1", "alice", "done 30"))
+		require.Equal(t, models.TurnReplied, e.turn("m1").Status)
+		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventSessionCompleted])
+		sent := e.messenger.Sent()
+		require.Len(t, sent, 3)
+		require.Equal(t, sent[0], sent[2], "the same reply each time")
+
+		ctx, cancel := context.WithCancel(e.ctx)
+		cancel()
+		started := time.Now()
+		require.Error(t, e.handler.Handle(ctx, headers(), body(t, message("m2", "alice", "done 30"))))
+		require.Less(t, time.Since(started), 5*time.Second, "a stopping service does not wait")
+	})
+}

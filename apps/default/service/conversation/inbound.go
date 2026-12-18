@@ -29,9 +29,9 @@ const (
 )
 
 const (
-	// turnLease is how long one delivery may work on a turn before another may
-	// take it over. The queue's ack_wait (5 min) is longer.
-	turnLease = 3 * time.Minute
+	// catchUpWindow is how far behind a message an earlier one may be to still
+	// be finished before it.
+	catchUpWindow = 10 * time.Minute
 	// contextTurns is how many earlier exchanges the interpreter is shown.
 	contextTurns     = 8
 	maxRecentChars   = 500
@@ -44,10 +44,7 @@ const (
 	intentSlowDown  = "slow_down"
 )
 
-var (
-	errTenancySkipped = errors.New("tenancy checks are disabled on this delivery")
-	errTurnLeased     = errors.New("another delivery is working on this turn")
-)
+var errTenancySkipped = errors.New("tenancy checks are disabled on this delivery")
 
 // Interpreter reads what a message asks for. Its only failure is the model's.
 type Interpreter interface {
@@ -79,6 +76,9 @@ type InboundDeps struct {
 	InboundWindow time.Duration
 	// DailyLLMCalls is the per-person model quota; 0 disables it.
 	DailyLLMCalls int
+	// RetryFor is how long one delivery keeps trying past a short problem before
+	// it goes back to the queue; 0 means 30 seconds.
+	RetryFor time.Duration
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -95,7 +95,13 @@ type inboundHandler struct {
 // message id, leased to one delivery at a time; the understood plan stored
 // before it is applied; business effects keyed by the message id; and the
 // reply stored, with its id, before it is sent.
+//
+// A person's messages are worked on one at a time, each against the result of
+// the one before, including one that a crash left half done.
 func NewInboundHandler(deps InboundDeps) queue.SubscribeWorker {
+	if deps.RetryFor == 0 {
+		deps.RetryFor = defaultRetryFor
+	}
 	if deps.Now == nil {
 		deps.Now = time.Now
 	}
@@ -135,7 +141,16 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 	}
 
 	ctx = actAs(ctx, userID, tenantID, partitionID)
-	return h.handleTurn(ctx, messageID, userID, n.GetType(), cleanText(n.GetData()))
+	m := &inbound{id: messageID, userID: userID, channel: n.GetType(), text: cleanText(n.GetData())}
+	return h.retry(ctx, messageID, func() error { return h.handleTurn(ctx, m) })
+}
+
+// inbound is one delivery of a message.
+type inbound struct {
+	id, userID, channel, text string
+	// redelivered marks that an earlier delivery already had this message. It is
+	// settled by the first attempt, which sets seen.
+	redelivered, seen bool
 }
 
 // actAs makes ctx carry the person as the caller, in the given tenancy and
@@ -147,54 +162,130 @@ func actAs(ctx context.Context, userID, tenantID, partitionID string) context.Co
 	return tenancy.WithClaims(ctx, tenancy.ClaimsFromAuth(ctx, claims, tenancy.WithHonorInternalSkip(false)))
 }
 
-func (h *inboundHandler) handleTurn(ctx context.Context, messageID, userID, channel, text string) error {
-	// The database keeps microseconds, and the lease is matched exactly.
-	now := h.Now().UTC().Truncate(time.Microsecond)
-	leasedUntil := now.Add(turnLease)
-	turn, created, err := h.Turns.Insert(ctx, &models.Turn{
-		MessageID: messageID, UserID: userID, Channel: knownChannel(h.Routes, channel), LeasedUntil: leasedUntil,
-	})
+// handleTurn is one attempt at m. A later one picks up where it got to.
+func (h *inboundHandler) handleTurn(ctx context.Context, m *inbound) error {
+	turn, hd, err := h.takeTurn(ctx, m)
 	if err != nil {
 		return err
 	}
-
-	if !created {
-		switch turn.Status {
-		case models.TurnApplied:
-			return h.reply(ctx, turn)
-		case models.TurnReceived:
-		default:
-			return nil
-		}
-		taken, takeErr := h.Turns.TakeLease(ctx, messageID, now, turnLease)
-		if takeErr != nil {
-			return takeErr
-		}
-		if !taken {
-			return errTurnLeased
-		}
-		// Read again under the lease: the previous holder may have stored a plan.
-		if turn, err = h.Turns.Get(ctx, messageID); err != nil {
+	if turn.Status == models.TurnReceived {
+		err = h.process(ctx, hd, turn, m)
+		h.release(ctx, hd)
+		if err != nil {
 			return err
 		}
 	}
-
-	if err = h.apply(ctx, turn, leasedUntil, text); err != nil {
-		// Let the redelivery start at once. After a crash the lease runs out instead.
-		if releaseErr := h.Turns.ReleaseLease(ctx, messageID, leasedUntil); releaseErr != nil {
-			util.Log(ctx).WithError(releaseErr).Warn("could not release the turn", "message_id", messageID)
-		}
-		return err
-	}
-	if turn.Status == models.TurnDropped {
-		return nil
+	if turn.Status != models.TurnApplied {
+		return nil // answered before, or dropped
 	}
 	return h.reply(ctx, turn)
 }
 
+// takeTurn finds or creates m's turn and, when it still has to be applied,
+// leases it to this attempt.
+func (h *inboundHandler) takeTurn(ctx context.Context, m *inbound) (*models.Turn, *hold, error) {
+	now := h.clock()
+	until := now.Add(turnLease)
+	created := false
+	turn, err := h.Turns.Get(ctx, m.id)
+	if repository.IsNotFound(err) {
+		turn, created, err = h.Turns.Insert(ctx, &models.Turn{
+			MessageID: m.id, UserID: m.userID, Channel: knownChannel(h.Routes, m.channel), LeasedUntil: until,
+		})
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	if !m.seen {
+		m.seen, m.redelivered = true, !created
+	}
+	if !created && turn.Status == models.TurnReceived {
+		taken, takeErr := h.Turns.TakeLease(ctx, m.id, now, turnLease)
+		if takeErr != nil {
+			return nil, nil, takeErr
+		}
+		if !taken {
+			return nil, nil, errTurnLeased
+		}
+		// Read again under the lease: the previous holder may have stored a plan.
+		if turn, err = h.Turns.Get(ctx, m.id); err != nil {
+			return nil, nil, err
+		}
+	}
+	return turn, &hold{
+		userID: m.userID, messageID: m.id, leases: map[string]time.Time{m.id: until},
+	}, nil
+}
+
+// process applies turn, after anything the person wrote before it that was
+// understood but never finished.
+func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Turn, m *inbound) error {
+	if len(turn.Plan) == 0 {
+		sent, err := h.Turns.CountUpTo(ctx, turn, h.InboundWindow)
+		if err != nil {
+			return err
+		}
+		if sent > int64(h.InboundLimit) {
+			return h.slowDown(ctx, hd, turn)
+		}
+	}
+	if err := h.claimPerson(ctx, hd); err != nil {
+		return err
+	}
+	earlier, err := h.Turns.UnfinishedBefore(ctx, turn, catchUpWindow)
+	if err != nil {
+		return err
+	}
+	for _, e := range earlier {
+		if err = h.finish(ctx, hd, e); err != nil {
+			return err
+		}
+	}
+	return h.apply(ctx, hd, turn, m.text, m.redelivered)
+}
+
+// finish completes an earlier turn whose own delivery was cut short.
+func (h *inboundHandler) finish(ctx context.Context, hd *hold, turn *models.Turn) error {
+	now := h.clock()
+	taken, err := h.Turns.TakeLease(ctx, turn.MessageID, now, turnLease)
+	if err != nil {
+		return err
+	}
+	if !taken {
+		return errTurnLeased
+	}
+	hd.leases[turn.MessageID] = now.Add(turnLease)
+	if err = h.apply(ctx, hd, turn, "", true); err != nil {
+		return err
+	}
+	// Its own redelivery sends the reply if this does not.
+	if err = h.reply(ctx, turn); err != nil {
+		util.Log(ctx).WithError(err).Warn("could not send an earlier reply", "message_id", turn.MessageID)
+	}
+	return nil
+}
+
 // apply works out what the message asks for, does it, and stores the reply on
-// the turn, which it leaves applied (or dropped when there is nothing to say).
-func (h *inboundHandler) apply(ctx context.Context, turn *models.Turn, leasedUntil time.Time, text string) error {
+// the turn, which it leaves applied. It runs with the turn leased and the
+// person claimed.
+func (h *inboundHandler) apply(
+	ctx context.Context,
+	hd *hold,
+	turn *models.Turn,
+	text string,
+	redelivered bool,
+) error {
+	if redelivered {
+		// Doing an old message now could undo what a newer one did.
+		late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota)
+		if err != nil {
+			return err
+		}
+		if late {
+			return h.markApplied(ctx, hd, turn, models.TurnDeferred, deferredText)
+		}
+	}
+
 	conv, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel)
 	if err != nil {
 		return err
@@ -204,50 +295,52 @@ func (h *inboundHandler) apply(ctx context.Context, turn *models.Turn, leasedUnt
 		if err = json.Unmarshal(turn.Plan, &p); err != nil {
 			return fmt.Errorf("decode turn plan: %w", err)
 		}
+		text = p.Text
 	}
-	if p == nil {
-		sent, countErr := h.Turns.CountUpTo(ctx, turn, h.InboundWindow)
-		if countErr != nil {
-			return countErr
-		}
-		if sent > int64(h.InboundLimit) {
-			return h.slowDown(ctx, turn)
-		}
-	}
-
 	r, err := h.newRequest(ctx, conv, text)
 	if err != nil {
 		return err
 	}
 	if p == nil {
-		if p, err = h.understand(ctx, r, turn, leasedUntil); err != nil {
+		if p, err = h.understand(ctx, hd, r, turn); err != nil {
 			return err
 		}
 	}
 	r.plan = p
 
+	// Most intents call the model once; nothing may happen without the hold.
+	if err = h.renew(ctx, hd); err != nil {
+		return err
+	}
 	out, err := h.dispatch(business.WithTurnKey(ctx, turn.MessageID, turn.CreatedAt), r)
 	if err != nil {
 		if out = explain(ctx, err, r.title(p.GoalID)); out == nil {
 			return err
 		}
 	}
-	if err = h.remember(ctx, turn, text, out); err != nil {
+	if err = h.remember(ctx, hd, turn, text, out); err != nil {
 		return err
 	}
 	intent := p.Intent.Kind
 	if out.deferred {
 		intent = models.TurnDeferred
 	}
-	return h.markApplied(ctx, turn, intent, out.text)
+	return h.markApplied(ctx, hd, turn, intent, out.text)
 }
 
 // markApplied stores the reply under a new id, which every send then reuses.
-func (h *inboundHandler) markApplied(ctx context.Context, turn *models.Turn, intent, text string) error {
+func (h *inboundHandler) markApplied(
+	ctx context.Context,
+	hd *hold,
+	turn *models.Turn,
+	intent, text string,
+) error {
 	replyID := util.IDString()
-	if err := h.Turns.MarkApplied(ctx, turn.MessageID, intent, replyID, text); err != nil {
+	err := h.Turns.MarkApplied(ctx, turn.MessageID, hd.leases[turn.MessageID], intent, replyID, text)
+	if err != nil {
 		return err
 	}
+	delete(hd.leases, turn.MessageID)
 	turn.Status, turn.Intent, turn.ReplyMessageID, turn.ReplyText = models.TurnApplied, intent, replyID, text
 	return nil
 }
@@ -273,13 +366,13 @@ func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
 
 // slowDown answers a person over the inbound limit once per window and drops
 // the rest of what they send.
-func (h *inboundHandler) slowDown(ctx context.Context, turn *models.Turn) error {
+func (h *inboundHandler) slowDown(ctx context.Context, hd *hold, turn *models.Turn) error {
 	first, err := h.Conversations.ClaimSlowdown(ctx, turn.UserID, turn.MessageID, h.Now(), h.InboundWindow)
 	if err != nil {
 		return err
 	}
 	if first {
-		return h.markApplied(ctx, turn, intentSlowDown, slowDownText)
+		return h.markApplied(ctx, hd, turn, intentSlowDown, slowDownText)
 	}
 	if err = h.Turns.MarkStatus(ctx, turn.MessageID, models.TurnDropped); err != nil {
 		return err
@@ -344,34 +437,27 @@ func (r *request) title(id string) string {
 }
 
 // understand interprets the message and stores the resulting plan.
-//
-// It first advances the conversation state from the version the message was
-// read against. Losing that race means another message was answered meanwhile,
-// so this one is redelivered and read again in the light of it, before it has
-// had any effect.
 func (h *inboundHandler) understand(
 	ctx context.Context,
+	hd *hold,
 	r *request,
 	turn *models.Turn,
-	leasedUntil time.Time,
 ) (*plan, error) {
-	state, err := h.loadState(ctx, r.userID)
+	state, err := h.States.Get(ctx, r.userID)
 	if err != nil {
 		return nil, err
 	}
-	intent, err := h.interpret(ctx, r, state)
+	intent, err := h.interpret(ctx, hd, r, state)
 	if err != nil {
 		return nil, err
 	}
 	p := resolve(r, state, intent)
+	p.Text = r.text
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("encode turn plan: %w", err)
 	}
-	if err = h.States.Save(ctx, state); err != nil {
-		return nil, err
-	}
-	if err = h.Turns.SavePlan(ctx, turn.MessageID, leasedUntil, raw); err != nil {
+	if err = h.Turns.SavePlan(ctx, turn.MessageID, hd.leases[turn.MessageID], raw); err != nil {
 		return nil, err
 	}
 	return p, nil
@@ -381,6 +467,7 @@ func (h *inboundHandler) understand(
 // model call counted against the person's quota.
 func (h *inboundHandler) interpret(
 	ctx context.Context,
+	hd *hold,
 	r *request,
 	state *models.ConversationState,
 ) (*Intent, error) {
@@ -413,6 +500,9 @@ func (h *inboundHandler) interpret(
 	for _, g := range r.goals {
 		in.Goals = append(in.Goals, GoalRef{ID: g.GetID(), Title: g.Title})
 	}
+	if err := h.renew(ctx, hd); err != nil {
+		return nil, err
+	}
 	intent, err := h.Interpreter.Interpret(ctx, in)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -424,27 +514,28 @@ func (h *inboundHandler) interpret(
 	return intent, nil
 }
 
-func (h *inboundHandler) loadState(ctx context.Context, userID string) (*models.ConversationState, error) {
-	state, err := h.States.Get(ctx, userID)
-	if repository.IsNotFound(err) {
-		return &models.ConversationState{UserID: userID}, nil
-	}
-	return state, err
-}
-
 // remember records the exchange and what the coach now waits for. The turn's
-// effects have already happened, so losing a race to another message is
-// settled here by saving on top of it.
-func (h *inboundHandler) remember(ctx context.Context, turn *models.Turn, text string, out *outcome) error {
+// effects have already happened, so losing a race to Start, which may change
+// the state at any time, is settled here by saving on top of it. An attempt
+// that no longer holds the person saves nothing.
+func (h *inboundHandler) remember(
+	ctx context.Context,
+	hd *hold,
+	turn *models.Turn,
+	text string,
+	out *outcome,
+) error {
 	var err error
 	for range stateSaveTries {
 		var state *models.ConversationState
-		if state, err = h.loadState(ctx, turn.UserID); err != nil {
+		if state, err = h.States.Get(ctx, turn.UserID); err != nil {
 			return err
 		}
+		state.ClaimedBy, state.ClaimedUntil = hd.messageID, hd.claimedUntil
 		if out.next != nil {
 			state.FocusGoalID = out.next.goalID
 			state.Awaiting = out.next.awaiting
+			state.OfferedTaskID = out.next.taskID
 			state.OfferedAt = out.next.offeredAt
 		}
 		if state.Turns, err = addExchange(state.Turns, exchange{
@@ -452,7 +543,8 @@ func (h *inboundHandler) remember(ctx context.Context, turn *models.Turn, text s
 		}); err != nil {
 			return err
 		}
-		if err = h.States.Save(ctx, state); !errors.Is(err, repository.ErrConflict) {
+		err = h.States.SaveClaimed(ctx, state)
+		if !errors.Is(err, repository.ErrConflict) || errors.Is(err, repository.ErrLeaseLost) {
 			return err
 		}
 	}

@@ -59,9 +59,13 @@ CREATE TABLE IF NOT EXISTS conversation_states (
     user_id       VARCHAR(50)  NOT NULL,
     focus_goal_id VARCHAR(50)  NOT NULL DEFAULT '',
     awaiting      VARCHAR(50)  NOT NULL DEFAULT '',
-    -- offered_at is the time a "yes" to the open proposal accepts.
+    -- offered_task_id and offered_at are the step and time a "yes" accepts.
+    offered_task_id VARCHAR(50) NOT NULL DEFAULT '',
     offered_at    TIMESTAMPTZ,
     turns         JSONB        NOT NULL DEFAULT '[]',
+    -- claimed_by is the message being worked on for this person, until claimed_until.
+    claimed_by    VARCHAR(100) NOT NULL DEFAULT '',
+    claimed_until TIMESTAMPTZ  NOT NULL DEFAULT '-infinity',
     created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     created_by    VARCHAR(50)  NOT NULL DEFAULT '',

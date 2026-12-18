@@ -13,6 +13,7 @@ import (
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
@@ -47,6 +48,8 @@ type scriptedCoach struct {
 	steps     []string // what it proposes, in order; the last one repeats
 	proposals int
 	down      bool
+	// proposing, when set, runs in every ProposeNextAction before it answers.
+	proposing func()
 }
 
 var errModelDown = errors.New("model down: secret upstream detail")
@@ -61,6 +64,9 @@ func (c *scriptedCoach) Interpret(
 	if down {
 		return nil, errModelDown
 	}
+	if interpret == nil {
+		interpret = plainAnswers
+	}
 	out, err := interpret(ctx, in)
 	if err != nil {
 		return nil, err
@@ -71,7 +77,19 @@ func (c *scriptedCoach) Interpret(
 	return out.Normalize(in.Goals, in.Now), nil
 }
 
+// plainAnswers reads a bare yes or no, for tests that script nothing else.
+func plainAnswers(_ context.Context, in *business.InterpretInput) (*business.Intent, error) {
+	kind := map[string]string{"yes": "accept", "no": "reject"}[in.Text]
+	return &business.Intent{Kind: kind}, nil
+}
+
 func (c *scriptedCoach) ProposeNextAction(context.Context, *business.CoachInput) (*business.TaskProposal, error) {
+	c.mu.Lock()
+	proposing := c.proposing
+	c.mu.Unlock()
+	if proposing != nil {
+		proposing()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.down {
@@ -134,13 +152,6 @@ func (f *failOnce) next(op string) {
 	f.ops = map[string]int{op: 1}
 }
 
-// skip lets n calls of op through and fails the one after.
-func (f *failOnce) skip(op string, n int) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.ops = map[string]int{op: n + 1}
-}
-
 func (f *failOnce) check(op string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -178,11 +189,13 @@ func (r flakyTurns) SavePlan(ctx context.Context, id string, until time.Time, pl
 	return r.TurnRepository.SavePlan(ctx, id, until, plan)
 }
 
-func (r flakyTurns) MarkApplied(ctx context.Context, id, intent, replyID, text string) error {
+func (r flakyTurns) MarkApplied(
+	ctx context.Context, id string, until time.Time, intent, replyID, text string,
+) error {
 	if err := r.fail.check("mark applied"); err != nil {
 		return err
 	}
-	return r.TurnRepository.MarkApplied(ctx, id, intent, replyID, text)
+	return r.TurnRepository.MarkApplied(ctx, id, until, intent, replyID, text)
 }
 
 func (r flakyTurns) MarkStatus(ctx context.Context, id, status string) error {
@@ -197,14 +210,34 @@ type flakyStates struct {
 	fail *failOnce
 }
 
-func (r flakyStates) Save(ctx context.Context, s *models.ConversationState) error {
+func (r flakyStates) SaveClaimed(ctx context.Context, s *models.ConversationState) error {
 	if err := r.fail.check("save state"); err != nil {
 		return err
 	}
-	return r.StateRepository.Save(ctx, s)
+	return r.StateRepository.SaveClaimed(ctx, s)
+}
+
+func (r flakyStates) RenewClaim(ctx context.Context, userID, id string, from, until time.Time) error {
+	if err := r.fail.check("renew"); err != nil {
+		return err
+	}
+	return r.StateRepository.RenewClaim(ctx, userID, id, from, until)
+}
+
+type flakyConversations struct {
+	repository.ConversationRepository
+	fail *failOnce
+}
+
+func (r flakyConversations) SetStatus(ctx context.Context, userID, status string, until *time.Time) error {
+	if err := r.fail.check("set status"); err != nil {
+		return err
+	}
+	return r.ConversationRepository.SetStatus(ctx, userID, status, until)
 }
 
 type inboundEnv struct {
+	db        pool.Pool
 	t         *testing.T
 	ctx       context.Context // the queue's context: no claims
 	repos     *repository.Repositories
@@ -227,7 +260,7 @@ func (e *inboundEnv) as(userID, tenant, partition string) context.Context {
 	return claims.ClaimsToContext(e.ctx)
 }
 
-func (e *inboundEnv) rest(userID string) context.Context { return e.as(userID, tenantID, partitionID) }
+func (e *inboundEnv) rest() context.Context { return e.as("alice", tenantID, partitionID) }
 
 func headers() map[string]string {
 	return map[string]string{
@@ -282,7 +315,7 @@ func (e *inboundEnv) state() *models.ConversationState {
 
 func (e *inboundEnv) goal(title string) *models.Goal {
 	e.t.Helper()
-	g, err := e.goals.CreateGoal(e.rest("alice"), "alice", title, "")
+	g, err := e.goals.CreateGoal(e.rest(), "alice", title, "")
 	require.NoError(e.t, err)
 	return g
 }
@@ -298,9 +331,9 @@ func (e *inboundEnv) countEvents(goalID string) map[string]int {
 	return n
 }
 
-func (e *inboundEnv) onlyGoal(userID string) *models.Goal {
+func (e *inboundEnv) onlyGoal() *models.Goal {
 	e.t.Helper()
-	goals, err := e.goals.ListGoals(e.rest(userID), userID, "")
+	goals, err := e.goals.ListGoals(e.rest(), "alice", "")
 	require.NoError(e.t, err)
 	require.Len(e.t, goals, 1)
 	return goals[0]
@@ -353,10 +386,11 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 		t.Cleanup(func() { svc.Stop(context.Background()) })
 		require.NoError(t, repository.Migrate(ctx, svc.DatastoreManager(), "../../migrations/0001"))
 
-		repos := repository.NewRepositories(
-			ctx, svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName), svc.WorkManager())
+		dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
+		repos := repository.NewRepositories(ctx, dbPool, svc.WorkManager())
 		e := &inboundEnv{
-			t: t, ctx: ctx, repos: repos, llm: &scriptedCoach{}, messenger: &recordingMessenger{},
+			db: dbPool,
+			t:  t, ctx: ctx, repos: repos, llm: &scriptedCoach{}, messenger: &recordingMessenger{},
 			fail: &failOnce{}, now: nextTuesdayNoon(t),
 		}
 		events := flakyEvents{repos.Event, e.fail}
@@ -366,7 +400,7 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 		e.starter = conversation.NewStarter(
 			repos.Conversation, repos.State, e.prefs, e.messenger, testRoutes, "chat")
 		e.deps = conversation.InboundDeps{
-			Conversations: repos.Conversation,
+			Conversations: flakyConversations{repos.Conversation, e.fail},
 			Turns:         flakyTurns{repos.Turn, e.fail},
 			States:        flakyStates{repos.State, e.fail},
 			Usage:         repos.LLMUsage,
@@ -375,7 +409,8 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 			Interpreter: e.llm, Messenger: e.messenger,
 			Routes: testRoutes, DefaultChannel: "chat", Partitions: []string{tenantID + "/" + partitionID},
 			InboundLimit: 100, InboundWindow: 10 * time.Minute,
-			Now: func() time.Time { return e.now },
+			RetryFor: time.Nanosecond, // a failure is final for its delivery, like a crash
+			Now:      func() time.Time { return e.now },
 		}
 		e.handler = conversation.NewInboundHandler(e.deps)
 		fn(t, e)
@@ -385,7 +420,7 @@ func (s *InboundSuite) run(fn func(t *testing.T, e *inboundEnv)) {
 // start opens alice's conversation from an app in Nairobi.
 func (e *inboundEnv) start() {
 	e.t.Helper()
-	require.NoError(e.t, e.starter.Start(e.rest("alice"), "alice", "Africa/Nairobi", "chat"))
+	require.NoError(e.t, e.starter.Start(e.rest(), "alice", "Africa/Nairobi", "chat"))
 }
 
 func (s *InboundSuite) TestConversationHappyPath() {
@@ -421,7 +456,7 @@ func (s *InboundSuite) TestConversationHappyPath() {
 
 		require.Equal(t, "Let's start small: outline chapter 2, about 45 min.\nTomorrow 9:00 works — shall I hold it?",
 			talk("Finish my thesis by March"))
-		goal := e.onlyGoal("alice")
+		goal := e.onlyGoal()
 		require.Equal(t, "Finish my thesis", goal.Title)
 		require.Equal(t, tenantID, goal.TenantID)
 		require.Equal(t, partitionID, goal.PartitionID)
@@ -443,7 +478,7 @@ func (s *InboundSuite) TestConversationHappyPath() {
 		require.Equal(t, "Nice, 50 min on “Finish my thesis”. Your first session is in.\n"+
 			"Next: draft section 2.1, about 45 min.\nTomorrow 9:00 works — shall I hold it?",
 			talk("done 50, outline drafted"))
-		dash, err := e.coach.GetGoalDashboard(e.rest("alice"), "alice", goal.GetID())
+		dash, err := e.coach.GetGoalDashboard(e.rest(), "alice", goal.GetID())
 		require.NoError(t, err)
 		require.Equal(t, 50, dash.Effort.TotalTimeSpent)
 		require.Equal(t, 1, dash.Progress.CompletedTasks)
@@ -485,16 +520,16 @@ func (s *InboundSuite) TestRedeliveryAfterFailureAtEachStep() {
 	second := business.Intent{Kind: "create_goal", Title: "Something else entirely"}
 	steps := []struct {
 		name string
-		fail func(f *failOnce)
+		fail string
 		// reread is set while the plan was not stored yet, so the message is read again.
 		reread bool
 	}{
-		{"claiming the state", func(f *failOnce) { f.next("save state") }, true},
-		{"storing the plan", func(f *failOnce) { f.next("save plan") }, true},
-		{"recording the proposal", func(f *failOnce) { f.next("append task.proposed") }, false},
-		{"saving the state after the effects", func(f *failOnce) { f.skip("save state", 1) }, false},
-		{"storing the reply", func(f *failOnce) { f.next("mark applied") }, false},
-		{"closing the turn", func(f *failOnce) { f.next("mark status") }, false},
+		{"storing the plan", "save plan", true},
+		{"recording the goal", "append goal.created", false},
+		{"recording the proposal", "append task.proposed", false},
+		{"saving the state after the effects", "save state", false},
+		{"storing the reply", "mark applied", false},
+		{"closing the turn", "mark status", false},
 	}
 	for _, step := range steps {
 		s.Run(step.name, func() {
@@ -509,12 +544,12 @@ func (s *InboundSuite) TestRedeliveryAfterFailureAtEachStep() {
 					}
 					return &business.Intent{Kind: "create_goal", Title: "Learn Spanish"}, nil
 				}
-				step.fail(e.fail)
+				e.fail.next(step.fail)
 				require.ErrorIs(t, e.deliver("m1", "alice", "I want to learn Spanish"), errDatabase)
 				require.NoError(t, e.deliver("m1", "alice", "I want to learn Spanish"),
 					"the lease was released, so the redelivery goes ahead at once")
 
-				goal := e.onlyGoal("alice")
+				goal := e.onlyGoal()
 				want := "Learn Spanish"
 				if step.reread {
 					want = second.Title
@@ -597,7 +632,7 @@ func (s *InboundSuite) TestLeasedTurnIsNotProcessedTwice() {
 func (s *InboundSuite) TestCrashedTurnIsTakenOverAfterTheLease() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.goal("Run")
-		_, _, err := e.repos.Turn.Insert(e.rest("alice"), &models.Turn{
+		_, _, err := e.repos.Turn.Insert(e.rest(), &models.Turn{
 			MessageID: "m1", UserID: "alice", Channel: "chat", LeasedUntil: e.now.Add(3 * time.Minute),
 		})
 		require.NoError(t, err)
@@ -614,50 +649,27 @@ func (s *InboundSuite) TestConcurrentTurnsSameUserBothApply() {
 		e.start()
 		goal := e.goal("Run")
 		e.messenger.sent = nil
+		e.retrying(20 * time.Second)
 
-		var both sync.WaitGroup
-		both.Add(2)
-		var once sync.Map
+		minutes := map[string]int{"ran 10": 10, "ran 20": 20, "ran 30": 30}
 		e.llm.interpret = func(_ context.Context, in *business.InterpretInput) (*business.Intent, error) {
-			if _, again := once.LoadOrStore(in.Text, true); !again {
-				both.Done()
-				both.Wait() // both were read against the same state
-			}
-			minutes := map[string]int{"ran 10": 10, "ran 20": 20}[in.Text]
-			return &business.Intent{Kind: "log_session", Minutes: minutes, Text: in.Text}, nil
+			return &business.Intent{Kind: "log_session", Minutes: minutes[in.Text], Text: in.Text}, nil
 		}
-		texts := map[string]string{"m1": "ran 10", "m2": "ran 20"}
-		type result struct {
-			id  string
-			err error
+		var pending []<-chan error
+		for text := range minutes {
+			pending = append(pending, e.background("m-"+text, text))
 		}
-		results := make(chan result, 2)
-		for id, text := range texts {
-			raw := body(t, message(id, "alice", text))
-			go func() { results <- result{id, e.handler.Handle(e.ctx, headers(), raw)} }()
+		for _, done := range pending {
+			require.NoError(t, <-done)
 		}
-		var failed []string
-		for range 2 {
-			if r := <-results; r.err != nil {
-				require.ErrorIs(t, r.err, repository.ErrConflict)
-				failed = append(failed, r.id)
-			}
+		for i, in := range e.llm.Inputs() {
+			require.Len(t, in.Recent, 2*i, "each is read in the light of the ones before")
 		}
-		require.Len(t, failed, 1, "one of them has to come back")
-		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventSessionCompleted], "with no effect so far")
-
-		later := failed[0]
-		require.NoError(t, e.deliver(later, "alice", texts[later]))
-		inputs := e.llm.Inputs()
-		require.Len(t, inputs, 3)
-		require.Len(t, inputs[2].Recent, 2, "the later message is read in the light of the earlier one")
-
-		events, err := e.repos.Event.ListAllByGoal(e.ctx, goal.GetID())
+		require.Len(t, e.llm.Inputs(), 3, "and only once")
+		dash, err := e.coach.GetGoalDashboard(e.rest(), "alice", goal.GetID())
 		require.NoError(t, err)
-		require.Equal(t, models.EventSessionCompleted, events[len(events)-1].Type)
-		require.Contains(t, string(events[len(events)-1].Payload), texts[later], "applied after the earlier one")
-		require.Equal(t, 2, e.countEvents(goal.GetID())[models.EventSessionCompleted])
-		require.Len(t, e.messenger.Sent(), 2)
+		require.Equal(t, 60, dash.Effort.TotalTimeSpent)
+		require.Len(t, e.messenger.Sent(), 3)
 	})
 }
 
@@ -666,7 +678,7 @@ func (s *InboundSuite) TestRestAndConversationShareGoals() {
 		goal := e.goal("Learn the cello")
 		require.Contains(t, e.say("alice", "status"), "“Learn the cello”: no sessions yet.")
 		e.say("alice", "done 25")
-		dash, err := e.coach.GetGoalDashboard(e.rest("alice"), "alice", goal.GetID())
+		dash, err := e.coach.GetGoalDashboard(e.rest(), "alice", goal.GetID())
 		require.NoError(t, err)
 		require.Equal(t, 25, dash.Effort.TotalTimeSpent)
 	})
@@ -779,7 +791,7 @@ func (s *InboundSuite) TestReplyOnInboundChannel() {
 
 func (s *InboundSuite) TestTimezoneAnswer() {
 	s.run(func(t *testing.T, e *inboundEnv) {
-		require.NoError(t, e.starter.Start(e.rest("alice"), "alice", "", "chat"))
+		require.NoError(t, e.starter.Start(e.rest(), "alice", "", "chat"))
 		require.Equal(t, "timezone", e.state().Awaiting)
 		e.llm.interpret = func(_ context.Context, in *business.InterpretInput) (*business.Intent, error) {
 			if in.Text == "Nairobi" && in.Awaiting == "timezone" {
@@ -790,7 +802,7 @@ func (s *InboundSuite) TestTimezoneAnswer() {
 
 		require.Equal(t, "Got it, I'll go by Nairobi time. What's one goal you want real progress on?",
 			e.say("alice", "Nairobi"))
-		prefs, err := e.prefs.GetOrCreate(e.rest("alice"), "alice")
+		prefs, err := e.prefs.GetOrCreate(e.rest(), "alice")
 		require.NoError(t, err)
 		require.Equal(t, "Africa/Nairobi", prefs.Timezone)
 		conv, err := e.repos.Conversation.Get(e.ctx, "alice")
@@ -867,7 +879,7 @@ func (s *InboundSuite) TestStopAndPauseTouchOnlyTheConversation() {
 		e.say("alice", "resume")
 		require.Nil(t, conv().PausedUntil)
 
-		got, err := e.goals.GetGoal(e.rest("alice"), "alice", goal.GetID())
+		got, err := e.goals.GetGoal(e.rest(), "alice", goal.GetID())
 		require.NoError(t, err)
 		require.Equal(t, models.GoalStatusActive, got.Status)
 	})

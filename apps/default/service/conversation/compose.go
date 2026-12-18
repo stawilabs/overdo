@@ -27,6 +27,10 @@ const (
 	askNextText    = "Say “next” when you want the next step."
 	askMinutesText = "Nice! About how many minutes did you put in?"
 	rejectedText   = "No problem, I've set that aside. Say “next” for another idea, or tell me what would fit better."
+	tellMeText     = "Tell me how it went afterwards."
+	// sameStepLead opens a question about a step when the answer given was not
+	// clearly about that one.
+	sameStepLead   = "Just to be sure we mean the same step: "
 	noProposalText = "There's nothing waiting for a yes right now. Say “next” and I'll suggest a step."
 	titleTakenText = "You already have a goal with that name. Say “status” to see your goals."
 	goalGoneText   = "That goal isn't open any more. Say “status” to see the ones that are."
@@ -74,7 +78,7 @@ func (r *request) acceptedText(task *business.CurrentTaskView, result *business.
 	case result.ScheduleError != "":
 		text += " I couldn't add it to your calendar, though."
 	}
-	return text + "\nTell me how it went afterwards."
+	return text + "\n" + tellMeText
 }
 
 func loggedText(minutes int, d *business.GoalDashboard) string {
