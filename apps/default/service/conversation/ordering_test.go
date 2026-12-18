@@ -268,6 +268,21 @@ func (s *InboundSuite) TestCrashedPauseThenResumeEndsActive() {
 	})
 }
 
+// An unfinished message is only finished as the tenancy it was written in.
+func (s *InboundSuite) TestUnfinishedMessageStaysInItsPartition() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.deps.Partitions = append(e.deps.Partitions, "tenant-b/partition-b")
+		e.handler = conversation.NewInboundHandler(e.deps)
+		e.start()
+		e.goal("Run")
+		e.crashedPause()
+		elsewhere := headers()
+		elsewhere["X-TENANT_ID"], elsewhere["X-PARTITION_ID"] = "tenant-b", "partition-b"
+		require.NoError(t, e.handler.Handle(e.ctx, elsewhere, body(t, message("m2", "alice", "stop"))))
+		require.Equal(t, models.TurnReceived, e.turn("m1").Status)
+	})
+}
+
 // Coming back after something newer was done, an old message would undo it.
 func (s *InboundSuite) TestOldMessageDoesNotUndoANewerOne() {
 	s.run(func(t *testing.T, e *inboundEnv) {

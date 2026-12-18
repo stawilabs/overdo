@@ -203,7 +203,8 @@ type TurnRepository interface {
 	// included. Later turns do not count, so a redelivery gets the same answer.
 	CountUpTo(ctx context.Context, t *models.Turn, window time.Duration) (int64, error)
 	// UnfinishedBefore returns the user's turns from the window before t that
-	// were understood but not applied, oldest first.
+	// were understood but not applied, oldest first. Only turns of t's tenancy
+	// count, as the caller acts in that one.
 	UnfinishedBefore(ctx context.Context, t *models.Turn, window time.Duration) ([]*models.Turn, error)
 	// NewerApplied reports whether a turn of the user's that came after t has
 	// been applied. Turns with one of the idle intents did nothing and do not count.
@@ -370,6 +371,7 @@ func (r *turnRepository) UnfinishedBefore(
 		Where("user_id = ? AND id < ? AND created_at >= ? AND deleted_at IS NULL",
 			t.UserID, t.GetID(), t.CreatedAt.Add(-window)).
 		Where("status = ? AND plan IS NOT NULL", models.TurnReceived).
+		Where("tenant_id = ? AND partition_id = ?", t.TenantID, t.PartitionID).
 		Order("id").Find(&turns).Error
 	if err != nil {
 		return nil, fmt.Errorf("find unfinished turns: %w", err)
