@@ -89,7 +89,7 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 	if !known {
 		text += askTimezoneText
 	}
-	if err = s.messenger.Send(ctx, userID, conv.Channel, welcomeID, text); err != nil {
+	if err = s.messenger.Send(ctx, userID, conv.Channel, welcomeID, "", text); err != nil {
 		return fmt.Errorf("send welcome: %w", err)
 	}
 	if err = s.convs.MarkWelcomeSent(ctx, userID); err != nil {

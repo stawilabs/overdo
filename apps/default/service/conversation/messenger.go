@@ -24,8 +24,10 @@ import (
 type Messenger interface {
 	// Send queues text for userID on channel. messageID must be a valid xid
 	// (ErrInvalidMessageID otherwise); the notification service dedupes on it.
-	// ErrRefused means that sending the message again is pointless.
-	Send(ctx context.Context, userID, channel, messageID, text string) error
+	// parentID is the message this one answers, or empty; one that is not a
+	// valid xid is left out. ErrRefused means that sending the message again is
+	// pointless.
+	Send(ctx context.Context, userID, channel, messageID, parentID, text string) error
 }
 
 // ErrInvalidMessageID means a message id is not a valid xid. The notification
@@ -54,9 +56,12 @@ func NewMessenger(
 	return &messenger{client: notifier, routes: routes, defaultChannel: defaultChannel}
 }
 
-func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text string) error {
+func (m *messenger) Send(ctx context.Context, userID, channel, messageID, parentID, text string) error {
 	if _, err := xid.FromString(messageID); err != nil {
 		return fmt.Errorf("%w: %q", ErrInvalidMessageID, messageID)
+	}
+	if _, err := xid.FromString(parentID); err != nil {
+		parentID = ""
 	}
 	if _, ok := m.routes[channel]; !ok {
 		channel = m.defaultChannel
@@ -65,6 +70,7 @@ func (m *messenger) Send(ctx context.Context, userID, channel, messageID, text s
 	stream, err := m.client.Send(ctx, &notificationv1.SendRequest{
 		Data: []*notificationv1.Notification{{
 			Id:          messageID,
+			ParentId:    parentID,
 			Recipient:   &commonv1.ContactLink{ProfileId: userID},
 			Type:        channel,
 			Data:        text,

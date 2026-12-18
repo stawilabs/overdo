@@ -34,12 +34,12 @@ type recordingMessenger struct {
 	sent     []sentMessage
 }
 
-type sentMessage struct{ userID, channel, id, text string }
+type sentMessage struct{ userID, channel, id, parent, text string }
 
-func (m *recordingMessenger) Send(_ context.Context, userID, channel, messageID, text string) error {
+func (m *recordingMessenger) Send(_ context.Context, userID, channel, messageID, parentID, text string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.sent = append(m.sent, sentMessage{userID, channel, messageID, text})
+	m.sent = append(m.sent, sentMessage{userID, channel, messageID, parentID, text})
 	if m.failures > 0 {
 		m.failures--
 		if m.failure != nil {

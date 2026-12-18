@@ -587,6 +587,8 @@ func (s *InboundSuite) TestRedeliveredTurnAppliesOnce() {
 		sent := e.messenger.Sent()[welcome+1:]
 		require.Len(t, sent, 2)
 		require.Equal(t, sent[0], sent[1], "the resend has the same id and text")
+		require.Equal(t, "m2", sent[0].parent, "both name the message they answer")
+		require.Empty(t, e.messenger.Sent()[0].parent, "a welcome answers none")
 		require.Equal(t, 2, e.countEvents(goal.GetID())[models.EventSessionCompleted])
 	})
 }

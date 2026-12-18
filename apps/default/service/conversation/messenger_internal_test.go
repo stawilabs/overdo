@@ -29,7 +29,7 @@ func TestMessengerBuildsNotification(t *testing.T) {
 	fake, client := newFakeNotifier(t)
 	m := conversation.NewMessenger(client, testRoutes, "chat")
 
-	require.NoError(t, m.Send(t.Context(), "user-1", "sms", msgOne, "hello there"))
+	require.NoError(t, m.Send(t.Context(), "user-1", "sms", msgOne, "", "hello there"))
 
 	sent := fake.Sent()
 	require.Len(t, sent, 1)
@@ -47,7 +47,7 @@ func TestUnknownChannelUsesDefault(t *testing.T) {
 	fake, client := newFakeNotifier(t)
 	m := conversation.NewMessenger(client, testRoutes, "chat")
 
-	require.NoError(t, m.Send(t.Context(), "user-1", "carrier-pigeon", msgTwo, "hi"))
+	require.NoError(t, m.Send(t.Context(), "user-1", "carrier-pigeon", msgTwo, "", "hi"))
 
 	sent := fake.Sent()
 	require.Len(t, sent, 1)
@@ -55,12 +55,22 @@ func TestUnknownChannelUsesDefault(t *testing.T) {
 	require.Equal(t, "chat", sent[0].GetType())
 }
 
+func TestReplyNamesTheMessageItAnswers(t *testing.T) {
+	fake, client := newFakeNotifier(t)
+	m := conversation.NewMessenger(client, testRoutes, "chat")
+	for _, tt := range []struct{ parent, want string }{{msgTwo, msgTwo}, {"", ""}, {"not-an-xid", ""}} {
+		require.NoError(t, m.Send(t.Context(), "user-1", "chat", msgOne, tt.parent, "hi"))
+		sent := fake.Sent()
+		require.Equal(t, tt.want, sent[len(sent)-1].GetParentId())
+	}
+}
+
 func TestSendRejectsInvalidMessageID(t *testing.T) {
 	fake, client := newFakeNotifier(t)
 	m := conversation.NewMessenger(client, testRoutes, "chat")
 
 	for _, id := range []string{"", "msg-1", "not-an-xid", "zzzzzzzzzzzzzzzzzzzz"} {
-		err := m.Send(t.Context(), "user-1", "chat", id, "hi")
+		err := m.Send(t.Context(), "user-1", "chat", id, "", "hi")
 		require.ErrorIs(t, err, conversation.ErrInvalidMessageID, id)
 	}
 	require.Empty(t, fake.Sent(), "nothing reaches the notification service")
@@ -73,7 +83,7 @@ func TestSendTellsRefusalsFromOutages(t *testing.T) {
 	// ours to fix, after which the send works.
 	for code := connect.CodeCanceled; code <= connect.CodeUnauthenticated; code++ {
 		fake.code = code
-		err := m.Send(t.Context(), "user-1", "chat", msgOne, "hi")
+		err := m.Send(t.Context(), "user-1", "chat", msgOne, "", "hi")
 		require.Error(t, err)
 		require.Equal(t, code == connect.CodeInvalidArgument, errors.Is(err, conversation.ErrRefused), code.String())
 	}
@@ -123,8 +133,8 @@ func TestNotificationClientAuthenticatesOnceForNotification(t *testing.T) {
 	client, err := conversation.NewNotificationClient(ctx, &cfg, srv.URL, 5*time.Second)
 	require.NoError(t, err)
 	m := conversation.NewMessenger(client, testRoutes, "chat")
-	require.NoError(t, m.Send(ctx, "user-1", "chat", msgOne, "hello"))
-	require.NoError(t, m.Send(ctx, "user-1", "chat", msgTwo, "again"))
+	require.NoError(t, m.Send(ctx, "user-1", "chat", msgOne, "", "hello"))
+	require.NoError(t, m.Send(ctx, "user-1", "chat", msgTwo, "", "again"))
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -176,6 +186,6 @@ func TestNotificationClientTimesOut(t *testing.T) {
 	require.NoError(t, err)
 	started := time.Now()
 	require.Error(t, conversation.NewMessenger(client, testRoutes, "chat").
-		Send(t.Context(), "user-1", "chat", msgOne, "hello"))
+		Send(t.Context(), "user-1", "chat", msgOne, "", "hello"))
 	require.Less(t, time.Since(started), 5*time.Second)
 }
