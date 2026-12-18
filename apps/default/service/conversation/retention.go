@@ -80,7 +80,7 @@ func NewMaintainer(deps MaintainerDeps) *Maintainer {
 		deps.StepBudget = maintenanceStepBudget
 	}
 	return &Maintainer{MaintainerDeps: deps, backlog: telemetry.NewBusinessMetrics("overdo").
-		Gauge("overdo_maintenance_backlog", "Rows that the last maintenance pass did not get to, by step")}
+		Gauge("overdo_retention_backlog", "Rows that the last maintenance pass did not get to, by step")}
 }
 
 // maintenanceStep takes one batch. run returns how many rows it dealt with and

@@ -258,8 +258,8 @@ func (p *Planner) reminds(ctx context.Context, userID, goalID, task string) bool
 }
 
 // nextOfBlock returns what the agreed block still needs planned: its start until
-// it ends, and once that was announced or missed the question how it went. An empty kind
-// means nothing.
+// it ends, and once that was announced or missed the question how it went. An
+// empty kind means nothing.
 func nextOfBlock(rows []*models.Checkin, events []*models.Event, now time.Time) (
 	*models.Checkin, string, string, time.Time,
 ) {
@@ -342,9 +342,10 @@ func (p *Planner) cancel(ctx context.Context, rows ...*models.Checkin) error {
 }
 
 // dropResume cancels the end of a pause that the person ended before its time.
-// When the time has come it stays, for it is yet to tell them. The goal is read again
-// after resume was: if it is not paused now, the pause that version belongs to
-// has ended. One planned meanwhile for a new pause has another version and stays.
+// When the time has come it stays, for it is yet to tell them. The goal is read
+// again after resume was: if it is not paused now, the pause that version belongs
+// to has ended. One planned meanwhile for a new pause has another version and
+// stays.
 func (p *Planner) dropResume(ctx context.Context, resume *models.Checkin) error {
 	if !live(resume) || !p.Now().Before(resume.AgreedAt.Add(-clockGrace)) {
 		return nil

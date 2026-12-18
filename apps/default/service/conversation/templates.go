@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/util"
 )
 
@@ -84,21 +86,32 @@ func renderTemplate(name string, vars map[string]string) (string, error) {
 	return "", fmt.Errorf("no template %q", name)
 }
 
-// SyncTemplates registers the check-in templates with the notification service.
-// Repeating it updates them. They go to this service's own partition, the
-// platform's root: a template that the partition of a message does not have is
-// taken from there.
-func SyncTemplates(ctx context.Context, notifier notificationv1connect.NotificationServiceClient) error {
+// SyncTemplates registers the check-in templates with the notification service in
+// each of the partitions, given as "<tenant>/<partition>": the ones messages are
+// sent in, so that no other service shares them. Repeating it updates them. What
+// fails in one partition does not keep the others from being done.
+func SyncTemplates(
+	ctx context.Context,
+	notifier notificationv1connect.NotificationServiceClient,
+	partitions []string,
+) error {
 	all, err := checkinTemplates()
 	if err != nil {
 		return err
 	}
-	ctx = util.SetTenancy(ctx, nil)
-	for _, t := range all {
-		req := &notificationv1.TemplateSaveRequest{Name: t.Name, LanguageCode: t.Language, Data: textStruct(t.Data)}
-		if _, err = notifier.TemplateSave(ctx, req); err != nil {
-			return fmt.Errorf("register template %s: %w", t.Name, err)
+	var errs []error
+	for _, served := range partitions {
+		tenant, partition, _ := strings.Cut(served, "/")
+		in := util.SetTenancy(ctx, &security.AuthenticationClaims{TenantID: tenant, PartitionID: partition})
+		for _, t := range all {
+			req := &notificationv1.TemplateSaveRequest{
+				Name: t.Name, LanguageCode: t.Language, Data: textStruct(t.Data),
+			}
+			if _, err = notifier.TemplateSave(in, req); err != nil {
+				errs = append(errs, fmt.Errorf("register template %s in %s: %w", t.Name, served, err))
+				break // most likely it is the partition, not the template
+			}
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }

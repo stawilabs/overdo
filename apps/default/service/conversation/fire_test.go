@@ -821,6 +821,15 @@ func (s *InboundSuite) TestRefusedCheckinEnds() {
 		e.fires(c, resultCancelled)
 		e.fires(c, resultStale)
 		require.Len(t, e.checkins(), 1)
+
+		// The person never saw it, so "30" or "yes" is no answer to it.
+		state, err := e.repos.State.Get(e.ctx, "alice")
+		require.NoError(t, err)
+		require.Empty(t, state.Awaiting)
+		require.Empty(t, state.OfferedTaskID)
+		e.llm.answers(map[string]business.Intent{"hello": {Kind: "smalltalk"}})
+		e.say("alice", "hello")
+		require.Empty(t, e.llm.Inputs()[0].Recent)
 	})
 }
 

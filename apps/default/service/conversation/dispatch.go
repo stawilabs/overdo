@@ -574,8 +574,8 @@ func smalltalk(r *request) *outcome {
 }
 
 // suggestTime is the time offered with a proposal of that many minutes: the
-// next at which it fits the person's working hours. It is nil when their timezone is unknown, since any
-// time would then be a guess.
+// next at which it fits the person's working hours. It is nil when their
+// timezone is unknown, since any time would then be a guess.
 func (r *request) suggestTime(minutes int) *time.Time {
 	if !timezoneKnown(r.conv, r.prefs) {
 		return nil

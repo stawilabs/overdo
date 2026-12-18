@@ -124,16 +124,18 @@ From there Overdo sends the message, sets a later timer, or drops it:
 
 Once an hour Trustage calls `POST /internal/jobs/maintenance`, which queues maintenance: it hands on check-ins that got
 lost, plans those that could not be planned, and deletes messages, finished check-ins and usage counts older than 30 days.
-Each job does one batch of each and queues the next one while there is more. The metric `overdo_maintenance_backlog` is
+Each job does one batch of each and queues the next one while there is more. The metric `overdo_retention_backlog` is
 what the last batch left, by `step`.
 
 The setup process (argument `setup`, not `migrate`) registers the message templates
-(`apps/default/service/conversation/templates`) with the notification service, then the workflows
-(`apps/default/workflows`) with Trustage. It needs the same `CONVERSATIONS_ENABLED`, service addresses and OAuth2 client
-as the service. Templates, workflows and events all belong to the partition of Overdo's own service account, which has
-to be the platform's root partition: that is where the notification service looks for a template the person's partition
-does not have. The account needs `event_ingest`, `workflow_view` and `workflow_manage` in Trustage, and
-`template_manage` and the permission to send in the notification service.
+(`apps/default/service/conversation/templates`) with the notification service and the workflows
+(`apps/default/workflows`) with Trustage; if one of them fails, the other is still done, and the process reports the error. It needs the same `CONVERSATIONS_ENABLED`, service addresses and OAuth2 client
+as the service.
+
+- Templates are registered in each partition of `CONVERSATION_PARTITIONS`, which is where messages are sent, and nowhere
+  else: Overdo's account needs `template_manage` in those partitions only. Run setup again after adding a partition.
+- Workflows and check-in events belong to the partition of Overdo's own account, which needs `event_ingest`,
+  `workflow_view` and `workflow_manage` in Trustage there.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

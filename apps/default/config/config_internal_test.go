@@ -40,7 +40,7 @@ func TestValidateConversations(t *testing.T) {
 		QueueConversationInboundURI: "mem://x", ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
 		TrustageServiceURI:     "https://trustage", TrustageHTTPTimeout: 1, QueueCheckinIngestURI: durableURI,
-		QueueJobsURI: durableURI,
+		QueueJobsURI: durableURI, JobCallers: []string{"service_trustage"},
 	}
 	require.NoError(t, cfg.ValidateRuntime())
 
@@ -199,8 +199,25 @@ func conversationsConfig() Config {
 		QueueConversationInboundURI: durableURI, ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
 		TrustageServiceURI:     "https://trustage", TrustageHTTPTimeout: 1, QueueCheckinIngestURI: durableURI,
-		QueueJobsURI: durableURI,
+		QueueJobsURI: durableURI, JobCallers: []string{"service_trustage"},
 	}
+}
+
+func TestListsAreTrimmed(t *testing.T) {
+	cfg := conversationsConfig()
+	cfg.JobCallers = []string{" service_trustage", "", "ops "}
+	cfg.ConversationPartitions = []string{"t/p ", " t/q"}
+	require.NoError(t, cfg.ValidateRuntime())
+	require.Equal(t, []string{"service_trustage", "ops"}, cfg.JobCallerNames())
+	require.Equal(t, []string{"t/p", "t/q"}, cfg.Partitions())
+
+	cfg.JobCallers = []string{" "}
+	require.ErrorContains(t, cfg.ValidateRuntime(), "JOB_CALLERS", "or no check-in would ever fire")
+	cfg.ConversationPartitions = []string{""}
+	require.ErrorContains(t, cfg.ValidateRuntime(), "CONVERSATION_PARTITIONS")
+	require.ErrorContains(t, cfg.ValidateSetup(), "CONVERSATION_PARTITIONS")
+	cfg.ConversationsEnabled = false
+	require.NoError(t, cfg.ValidateRuntime())
 }
 
 func TestConversationsRequireNotificationURI(t *testing.T) {
@@ -288,10 +305,10 @@ func TestValidateSetup(t *testing.T) {
 	require.Equal(t, "http://overdo.stawi.svc:80", cfg.CallbackEndpoint())
 
 	cfg.LLMAPIKey = ""
-	require.NoError(t, cfg.ValidateSetup(), "setup needs no model")
+	require.NoError(t, cfg.ValidateSetup(), "it needs no model")
 	cfg.TrustageServiceURI, cfg.NotificationServiceURI = "", ""
 	require.ErrorContains(t, cfg.ValidateSetup(), "TRUSTAGE_SERVICE_URI")
 	require.ErrorContains(t, cfg.ValidateSetup(), "NOTIFICATION_SERVICE_URI")
 	cfg.ConversationsEnabled = false
-	require.NoError(t, cfg.ValidateSetup(), "only migrations")
+	require.NoError(t, cfg.ValidateSetup(), "nothing to set up")
 }

@@ -72,7 +72,8 @@ type Config struct {
 	// ConversationInboundLimit caps inbound messages per user per ConversationInboundWindow.
 	ConversationInboundLimit  int           `env:"CONVERSATION_INBOUND_LIMIT"  envDefault:"20"`
 	ConversationInboundWindow time.Duration `env:"CONVERSATION_INBOUND_WINDOW" envDefault:"10m"`
-	// ConversationPartitions lists the "<tenant>/<partition>" pairs conversations run in.
+	// ConversationPartitions lists the "<tenant>/<partition>" pairs conversations
+	// run in; read it through Partitions.
 	ConversationPartitions []string `env:"CONVERSATION_PARTITIONS" envDefault:"9bsv0s0hijjg02z5lbjg/9bsv0s0hijjg02qk7l1g" envSeparator:","`
 
 	// TrustageServiceURI is the address of Trustage, which keeps the time of check-ins.
@@ -88,7 +89,8 @@ type Config struct {
 	// QueueJobsURI is the queue of Overdo's own work, such as check-ins to fire.
 	// Overdo both publishes to it and consumes it.
 	QueueJobsURI string `env:"QUEUE_JOBS_URI" envDefault:"mem://overdo.jobs"`
-	// JobCallers lists the service names that may call the job routes.
+	// JobCallers lists the service names that may call the job routes; read it
+	// through JobCallerNames.
 	JobCallers []string `env:"JOB_CALLERS" envDefault:"service_trustage" envSeparator:","`
 
 	// CalendarHTTPTimeout bounds every call to Google/Microsoft.
@@ -220,8 +222,8 @@ func (c *Config) ValidateRuntime() error {
 	return errors.Join(errs...)
 }
 
-// ValidateSetup checks what the setup process needs beside the database: with
-// conversations on, it registers templates and workflows with other services.
+// ValidateSetup checks what setting up conversations needs: it registers
+// templates and workflows with other services. Migrations need none of it.
 func (c *Config) ValidateSetup() error {
 	if !c.ConversationsEnabled {
 		return nil
@@ -236,7 +238,39 @@ func (c *Config) ValidateSetup() error {
 			errs = append(errs, fmt.Errorf("%s is required to set up conversations", name))
 		}
 	}
-	return errors.Join(errs...)
+	return errors.Join(append(errs, c.validatePartitions()...)...)
+}
+
+// Partitions returns the entries of CONVERSATION_PARTITIONS.
+func (c *Config) Partitions() []string { return entries(c.ConversationPartitions) }
+
+// JobCallerNames returns the entries of JOB_CALLERS.
+func (c *Config) JobCallerNames() []string { return entries(c.JobCallers) }
+
+// entries returns a list as it was meant: without spaces and empty entries.
+func entries(list []string) []string {
+	var out []string
+	for _, entry := range list {
+		if entry = strings.TrimSpace(entry); entry != "" {
+			out = append(out, entry)
+		}
+	}
+	return out
+}
+
+func (c *Config) validatePartitions() []error {
+	partitions := c.Partitions()
+	if len(partitions) == 0 {
+		return []error{errors.New("CONVERSATION_PARTITIONS is required when conversations are enabled")}
+	}
+	var errs []error
+	for _, p := range partitions {
+		tenant, partition, ok := strings.Cut(p, "/")
+		if !ok || tenant == "" || partition == "" {
+			errs = append(errs, fmt.Errorf("CONVERSATION_PARTITIONS entry %q must be tenant/partition", p))
+		}
+	}
+	return errs
 }
 
 // CallbackEndpoint is the address Trustage calls this service at: the configured
@@ -274,14 +308,9 @@ func (c *Config) validateConversations() []error {
 	if c.ConversationInboundLimit <= 0 || c.ConversationInboundWindow <= 0 {
 		errs = append(errs, errors.New("CONVERSATION_INBOUND_LIMIT and CONVERSATION_INBOUND_WINDOW must be positive"))
 	}
-	if len(c.ConversationPartitions) == 0 {
-		errs = append(errs, errors.New("CONVERSATION_PARTITIONS is required when conversations are enabled"))
-	}
-	for _, p := range c.ConversationPartitions {
-		tenant, partition, ok := strings.Cut(p, "/")
-		if !ok || tenant == "" || partition == "" {
-			errs = append(errs, fmt.Errorf("CONVERSATION_PARTITIONS entry %q must be tenant/partition", p))
-		}
+	errs = append(errs, c.validatePartitions()...)
+	if len(c.JobCallerNames()) == 0 {
+		errs = append(errs, errors.New("JOB_CALLERS is required when conversations are enabled"))
 	}
 	for _, q := range []struct {
 		name, uri  string

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -34,11 +35,8 @@ const (
 	workflowsDir  = "workflows"
 )
 
-// Setup steps beside Frame's own.
-const (
-	stepTemplates = "templates"
-	stepWorkflows = "workflows"
-)
+// stepConversations is the setup step beside Frame's own.
+const stepConversations = "conversations"
 
 func main() {
 	ctx := context.Background()
@@ -63,9 +61,6 @@ func main() {
 	// deployment, then exit. "migrate" and DO_MIGRATION only migrate.
 	registerSetup(svc.Setup(), svc, &cfg)
 	if frame.ShouldRunSetup(&cfg) {
-		if validateErr := cfg.ValidateSetup(); validateErr != nil {
-			util.Log(ctx).WithError(validateErr).Fatal("invalid configuration")
-		}
 		if setupErr := svc.RunSetupForProcess(ctx, &cfg); setupErr != nil {
 			util.Log(ctx).WithError(setupErr).Fatal("setup failed")
 		}
@@ -146,21 +141,26 @@ func registerSetup(steps *setup.Registry, svc *frame.Service, cfg *appconfig.Con
 	if !cfg.ConversationsEnabled {
 		return
 	}
-	steps.RegisterFunc(stepTemplates, func(ctx context.Context) error {
-		notifier, err := conversation.NewNotificationClient(
-			ctx, cfg, cfg.NotificationServiceURI, cfg.NotificationHTTPTimeout)
-		if err != nil {
-			return fmt.Errorf("notification client: %w", err)
-		}
-		return conversation.SyncTemplates(ctx, notifier)
-	})
-	// Last, so that Trustage being away keeps nothing else from being set up.
-	steps.RegisterFunc(stepWorkflows, func(ctx context.Context) error {
-		return trustage.SyncWorkflows(ctx, cfg, cfg.TrustageServiceURI, cfg.TrustageHTTPTimeout,
-			os.DirFS(workflowsDir), cfg.CallbackEndpoint())
-	})
-	steps.RunAfter(stepWorkflows, setup.NameMigrate)
-	steps.RunAfter(stepWorkflows, stepTemplates)
+	steps.RegisterFunc(stepConversations, func(ctx context.Context) error { return setUpConversations(ctx, cfg) })
+	steps.RunAfter(stepConversations, setup.NameMigrate)
+}
+
+// setUpConversations registers the message templates and the workflows. It is one
+// step, as Frame stops at the first that fails and neither should wait for the
+// other's service.
+func setUpConversations(ctx context.Context, cfg *appconfig.Config) error {
+	if err := cfg.ValidateSetup(); err != nil {
+		return fmt.Errorf("invalid configuration: %w", err)
+	}
+	notifier, err := conversation.NewNotificationClient(
+		ctx, cfg, cfg.NotificationServiceURI, cfg.NotificationHTTPTimeout)
+	if err != nil {
+		err = fmt.Errorf("notification client: %w", err)
+	} else {
+		err = conversation.SyncTemplates(ctx, notifier, cfg.Partitions())
+	}
+	return errors.Join(err, trustage.SyncWorkflows(ctx, cfg, cfg.TrustageServiceURI, cfg.TrustageHTTPTimeout,
+		os.DirFS(workflowsDir), cfg.CallbackEndpoint()))
 }
 
 // planCheckins has check-ins planned from every event and timezone that repos
@@ -270,7 +270,7 @@ func serveConversations(
 		Planner: deps.Planner, Retention: repos.Retention, Workers: svc.WorkManager(),
 	})
 	jobs := conversation.NewJobs(svc.QueueManager())
-	handlers.NewJobsHandler(jobs, cfg.JobCallers).RegisterRoutes(mux)
+	handlers.NewJobsHandler(jobs, cfg.JobCallerNames()).RegisterRoutes(mux)
 	return slices.Concat(
 		conversation.SubscriberOptions(cfg.QueueConversationInboundURI, conversation.NewInboundHandler(deps)),
 		conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, cfg, repos)),
@@ -302,7 +302,7 @@ func buildConversations(
 	deps.Messenger = conversation.NewMessenger(notifier, routes, cfg.DefaultChannel)
 	deps.Routes = routes
 	deps.DefaultChannel = cfg.DefaultChannel
-	deps.Partitions = cfg.ConversationPartitions
+	deps.Partitions = cfg.Partitions()
 	deps.InboundLimit = cfg.ConversationInboundLimit
 	deps.InboundWindow = cfg.ConversationInboundWindow
 	deps.DailyLLMCalls = cfg.DailyLLMCalls()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/pitabwire/util"
@@ -178,6 +179,9 @@ func (f *Firer) fire(ctx context.Context, c *models.Checkin) (string, error) {
 	err = f.send(ctx, r, v)
 	if errors.Is(err, ErrRefused) {
 		util.Log(ctx).WithError(err).Error("a check-in was refused", "checkin_id", c.GetID(), "kind", c.Kind)
+		if err = f.forget(ctx, c); err != nil {
+			return "", err
+		}
 		return f.cancel(ctx, c)
 	}
 	if err != nil {
@@ -357,6 +361,53 @@ func templateOf(kind string) string {
 
 // remember turns the conversation to what was said, once for each message.
 func (f *Firer) remember(ctx context.Context, userID string, said exchange, next focus) error {
+	said.Overdo = truncate(said.Overdo, maxRecentChars)
+	return f.changeState(ctx, userID, func(state *models.ConversationState) (bool, error) {
+		known, err := hasExchange(state.Turns, said.MessageID)
+		if err != nil || known {
+			return false, err
+		}
+		if state.Turns, err = addExchange(state.Turns, said); err != nil {
+			return false, err
+		}
+		state.FocusGoalID, state.Awaiting = next.goalID, next.awaiting
+		state.OfferedTaskID, state.OfferedAt = next.taskID, next.offeredAt
+		return true, nil
+	})
+}
+
+// forget takes back what remember noted of a check-in that the person never got.
+// If nothing was said after it, nothing waits for an answer to it either.
+func (f *Firer) forget(ctx context.Context, c *models.Checkin) error {
+	stored, err := f.Planner.Checkins.Get(ctx, c.GetID())
+	if err != nil {
+		return err
+	}
+	return f.changeState(ctx, c.UserID, func(state *models.ConversationState) (bool, error) {
+		all, decodeErr := decodeExchanges(state.Turns)
+		at := slices.IndexFunc(all, func(e exchange) bool { return e.MessageID == stored.MessageID })
+		if decodeErr != nil || at < 0 {
+			return false, decodeErr
+		}
+		if at == len(all)-1 {
+			state.Awaiting, state.OfferedTaskID, state.OfferedAt = "", "", nil
+		}
+		raw, encodeErr := json.Marshal(slices.Delete(all, at, at+1))
+		if encodeErr != nil {
+			return false, fmt.Errorf("encode recent turns: %w", encodeErr)
+		}
+		state.Turns = raw
+		return true, nil
+	})
+}
+
+// changeState saves the person's conversation state if change reports that it
+// changed it, again when someone else was faster.
+func (f *Firer) changeState(
+	ctx context.Context,
+	userID string,
+	change func(state *models.ConversationState) (bool, error),
+) error {
 	var err error
 	for range stateSaveTries {
 		var state *models.ConversationState
@@ -367,16 +418,10 @@ func (f *Firer) remember(ctx context.Context, userID string, said exchange, next
 		if err != nil {
 			return err
 		}
-		known, knownErr := hasExchange(state.Turns, said.MessageID)
-		if knownErr != nil || known {
-			return knownErr
+		changed, changeErr := change(state)
+		if changeErr != nil || !changed {
+			return changeErr
 		}
-		said.Overdo = truncate(said.Overdo, maxRecentChars)
-		if state.Turns, err = addExchange(state.Turns, said); err != nil {
-			return err
-		}
-		state.FocusGoalID, state.Awaiting = next.goalID, next.awaiting
-		state.OfferedTaskID, state.OfferedAt = next.taskID, next.offeredAt
 		if err = f.States.Save(ctx, state); !errors.Is(err, repository.ErrConflict) {
 			return err
 		}
