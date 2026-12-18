@@ -17,6 +17,10 @@ import (
 // eventCheckinScheduled triggers the workflow that waits for a check-in's time.
 const eventCheckinScheduled = "overdo.checkin.scheduled"
 
+// ingestRetryFor outlasts the minute over which Trustage counts events, so one
+// that was over its limit gets through without going back to the queue.
+const ingestRetryFor = 70 * time.Second
+
 // EventIngester hands events to the workflow service. Repeating one with the
 // same idempotency key has no further effect.
 type EventIngester interface {
@@ -30,7 +34,7 @@ type checkinIngester struct {
 }
 
 // NewCheckinIngester returns the queue worker that gives each scheduled version
-// of a check-in its timer. One delivery keeps trying for retryFor (0 means 30
+// of a check-in its timer. One delivery keeps trying for retryFor (0 means 70
 // seconds) before it goes back to the queue.
 func NewCheckinIngester(
 	checkins repository.CheckinRepository,
@@ -38,7 +42,7 @@ func NewCheckinIngester(
 	retryFor time.Duration,
 ) queue.SubscribeWorker {
 	if retryFor == 0 {
-		retryFor = defaultRetryFor
+		retryFor = ingestRetryFor
 	}
 	return &checkinIngester{checkins: checkins, events: events, retryFor: retryFor}
 }

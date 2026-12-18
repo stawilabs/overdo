@@ -6,6 +6,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pitabwire/frame/v3"
@@ -155,5 +156,47 @@ func TestCheckinQueueCarriesTimers(t *testing.T) {
 		require.Equal(t, want, timer)
 	case <-time.After(15 * time.Second):
 		t.Fatal("nothing arrived")
+	}
+}
+
+type oneCheckin struct {
+	repository.CheckinRepository
+	c *models.Checkin
+}
+
+func (r oneCheckin) Get(context.Context, string) (*models.Checkin, error) { return r.c, nil }
+
+func (r oneCheckin) MarkIngested(context.Context, string, uint) error {
+	r.c.IngestStatus = models.IngestDone
+	return nil
+}
+
+// limitedIngester refuses everything until its minute is over.
+type limitedIngester struct{ openAt time.Time }
+
+func (l limitedIngester) Ingest(context.Context, string, string, map[string]any) error {
+	if time.Now().Before(l.openAt) {
+		return errTrustageDown
+	}
+	return nil
+}
+
+// Trustage counts events per minute. One delivery outlasts that, and an outage
+// that goes on is left to the queue long before it would deliver again.
+func TestIngestOutlastsTheRateWindow(t *testing.T) {
+	for _, tt := range []struct {
+		limited time.Duration
+		want    error
+	}{{time.Minute, nil}, {time.Hour, errTrustageDown}} {
+		synctest.Test(t, func(t *testing.T) {
+			c := &models.Checkin{Status: models.CheckinScheduled}
+			c.ID, c.Version = "c1", 1
+			start := time.Now()
+			err := conversation.NewCheckinIngester(oneCheckin{c: c}, limitedIngester{start.Add(tt.limited)}, 0).
+				Handle(t.Context(), nil, []byte(`{"checkin_id":"c1","version":1}`))
+			require.ErrorIs(t, err, tt.want)
+			require.Equal(t, tt.want == nil, c.IngestStatus == models.IngestDone)
+			require.Less(t, time.Since(start), 75*time.Second)
+		})
 	}
 }
