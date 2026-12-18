@@ -145,7 +145,7 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 	m := &inbound{id: messageID, userID: userID, channel: n.GetType(), text: cleanText(n.GetData())}
 	hd := &hold{userID: userID, messageID: messageID, leases: map[string]time.Time{}}
 	defer h.release(ctx, hd, true)
-	return h.retry(ctx, messageID, func() error { return h.handleTurn(ctx, hd, m) })
+	return retry(ctx, h.RetryFor, messageID, func() error { return h.handleTurn(ctx, hd, m) })
 }
 
 // inbound is one delivery of a message.

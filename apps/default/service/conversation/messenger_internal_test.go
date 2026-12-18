@@ -16,6 +16,7 @@ import (
 
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/conversation"
+	"stawi.org/overdo/pkg/peer"
 )
 
 var (
@@ -89,8 +90,8 @@ func TestSendTellsRefusalsFromOutages(t *testing.T) {
 	}
 }
 
-// The service config must satisfy what the notification client needs.
-var _ conversation.NotificationConfig = (*appconfig.Config)(nil)
+// The service config must satisfy what the clients of other services need.
+var _ peer.Config = (*appconfig.Config)(nil)
 
 // Notification only accepts tokens issued for it, so the one token asked for
 // must name its audience, and it must be the one the call carries.

@@ -13,11 +13,10 @@ import (
 	"buf.build/gen/go/antinvestor/notification/connectrpc/go/v2/notification/v1/notificationv1connect"
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"connectrpc.com/connect/v2"
-	"github.com/antinvestor/common/v3"
-	"github.com/antinvestor/common/v3/connection"
-	"github.com/antinvestor/common/v3/connection/options"
 	"github.com/antinvestor/common/v3/servicecatalog"
 	"github.com/rs/xid"
+
+	"stawi.org/overdo/pkg/peer"
 )
 
 // Messenger delivers a reply to a user over one of their channels.
@@ -105,34 +104,14 @@ func sendError(err error) error {
 	return fmt.Errorf("send notification: %w", err)
 }
 
-// NotificationConfig is the configuration NewNotificationClient needs: the
-// service address and timeout plus the OAuth2 client-credential settings that
-// Frame's OIDC configuration already carries.
-type NotificationConfig interface {
-	common.OAuth2ClientConfig
-	common.OAuth2AudienceBaseURLConfig
-}
-
-// NewNotificationClient builds the notification service client. It
-// authenticates with the service's OAuth2 client credentials; timeout bounds
-// every call and is set once, on the HTTP client.
+// NewNotificationClient builds the notification service client. timeout bounds
+// every call.
 func NewNotificationClient(
 	ctx context.Context,
-	cfg NotificationConfig,
+	cfg peer.Config,
 	endpoint string,
 	timeout time.Duration,
 ) (notificationv1connect.NotificationServiceClient, error) {
-	return connection.NewServiceClient(ctx, cfg, common.ServiceTarget{
-		Endpoint:  endpoint,
-		ServiceID: servicecatalog.ServiceNotification,
-	}, notificationv1connect.NewNotificationServiceClient, httpTimeout(timeout))
-}
-
-// httpTimeout sets the timeout of the HTTP client the service client builds.
-// Passing a ready-made Frame client instead would have it attach a second
-// token, without notification's audience, over the right one.
-type httpTimeout time.Duration
-
-func (h httpTimeout) Apply(o *common.DialSettings) {
-	o.HTTPDialOpts = append(o.HTTPDialOpts, options.WithHTTPTimeout(time.Duration(h)))
+	return peer.NewClient(ctx, cfg, servicecatalog.ServiceNotification, endpoint, timeout,
+		notificationv1connect.NewNotificationServiceClient)
 }

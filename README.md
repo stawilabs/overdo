@@ -64,6 +64,9 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 | `NOTIFICATION_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
 | `CHANNEL_ROUTES`, `DEFAULT_CHANNEL` | Notification route per channel (`chat=overdo-chat`), and the fallback channel (`chat`) |
 | `QUEUE_CONVERSATION_INBOUND_URI` | Queue that the `overdo-in` route publishes to; see below; `mem://` is refused in staging and production |
+| `TRUSTAGE_SERVICE_URI` | Address of Trustage, which keeps the time of check-ins (required) |
+| `TRUSTAGE_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
+| `QUEUE_CHECKIN_INGEST_URI` | Overdo's own queue of check-ins to hand to Trustage, which it publishes to and consumes; same rules as the inbound queue |
 | `CONVERSATION_PARTITIONS` | `<tenant>/<partition>` pairs messages are accepted from; others are dropped |
 | `CONVERSATION_INBOUND_LIMIT`, `CONVERSATION_INBOUND_WINDOW` | Messages per person per window (`20` per `10m`) |
 | `LLM_DAILY_CALLS_PER_USER` | Model calls per person per day, shared with the API (`30` when conversations are on) |
@@ -87,6 +90,17 @@ that wait are taken in the order they arrived. Three of a person's messages may 
 
 A reply that the notification service refuses as invalid is logged as an error and not sent again. Every other failure,
 a missing route or permission included, is retried.
+
+Overdo plans check-ins from what happens to a goal: the start of an agreed work block, the next review, a goal gone
+quiet, the end of a pause. Each one is a row, and its time is kept by Trustage, which gets it as the event
+`overdo.checkin.scheduled` through this queue:
+
+```text
+nats://nats:4222?jetstream=true&subject=overdo.checkins.ingest&stream_name=OVERDO_CHECKINS&stream_subjects=overdo.checkins.ingest&stream_retention=workqueue&consumer_durable_name=overdo_checkins_ingest&consumer_filter_subject=overdo.checkins.ingest&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1
+```
+
+The events carry Overdo's own identity, not the person's, so its service account needs `event_ingest` in Trustage, and
+the workflow must be registered under that same account.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

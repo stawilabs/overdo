@@ -75,6 +75,10 @@ type Config struct {
 	// ConversationPartitions lists the "<tenant>/<partition>" pairs conversations run in.
 	ConversationPartitions []string `env:"CONVERSATION_PARTITIONS" envDefault:"9bsv0s0hijjg02z5lbjg/9bsv0s0hijjg02qk7l1g" envSeparator:","`
 
+	// TrustageServiceURI is the address of Trustage, which keeps the time of check-ins.
+	TrustageServiceURI string `env:"TRUSTAGE_SERVICE_URI"`
+	// TrustageHTTPTimeout is the client-level timeout of every Trustage call.
+	TrustageHTTPTimeout time.Duration `env:"TRUSTAGE_HTTP_TIMEOUT" envDefault:"10s"`
 	// QueueCheckinIngestURI is the queue that hands planned check-ins to Trustage.
 	// Overdo both publishes to it and consumes it.
 	QueueCheckinIngestURI string `env:"QUEUE_CHECKIN_INGEST_URI" envDefault:"mem://overdo.checkins.ingest"`
@@ -235,13 +239,13 @@ func (c *Config) validateConversations() []error {
 			errs = append(errs, fmt.Errorf("CONVERSATION_PARTITIONS entry %q must be tenant/partition", p))
 		}
 	}
-	switch uri := strings.TrimSpace(c.QueueConversationInboundURI); {
-	case uri == "":
-		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI is required when conversations are enabled"))
-	case strings.HasPrefix(uri, "mem://") && c.inDeployedEnvironment():
-		errs = append(errs, errors.New("QUEUE_CONVERSATION_INBOUND_URI must not be mem:// in staging or production"))
-	case strings.HasPrefix(uri, "nats://") && c.inDeployedEnvironment():
-		errs = append(errs, validateInboundNATS(uri)...)
+	errs = append(errs, c.validateQueue("QUEUE_CONVERSATION_INBOUND_URI", c.QueueConversationInboundURI)...)
+	errs = append(errs, c.validateQueue("QUEUE_CHECKIN_INGEST_URI", c.QueueCheckinIngestURI)...)
+	if strings.TrimSpace(c.TrustageServiceURI) == "" {
+		errs = append(errs, errors.New("TRUSTAGE_SERVICE_URI is required when conversations are enabled"))
+	}
+	if c.TrustageHTTPTimeout <= 0 {
+		errs = append(errs, errors.New("TRUSTAGE_HTTP_TIMEOUT must be positive"))
 	}
 	if c.LLMMaxRetries < 0 ||
 		c.LLMRequestTimeout > (ConversationTurnLease-turnLeaseMargin)/time.Duration(c.LLMMaxRetries+1) {
@@ -261,17 +265,29 @@ const ConversationTurnLease = 3 * time.Minute
 // turnLeaseMargin is what the work around a model call may take.
 const turnLeaseMargin = 15 * time.Second
 
-// minInboundBackoff is how long the inbound queue has to wait before it
+// minQueueBackoff is how long a queue has to wait before it
 // delivers a message again. It is also the consumer's ack_wait, so it must be
 // longer than ConversationTurnLease.
-const minInboundBackoff = 5 * time.Minute
+const minQueueBackoff = 5 * time.Minute
 
-// validateInboundNATS checks that the consumer uri describes loses no message:
+// validateQueue checks the queue that the variable name configures as uri.
+func (c *Config) validateQueue(name, uri string) []error {
+	switch uri = strings.TrimSpace(uri); {
+	case uri == "":
+		return []error{errors.New(name + " is required when conversations are enabled")}
+	case strings.HasPrefix(uri, "mem://") && c.inDeployedEnvironment():
+		return []error{errors.New(name + " must not be mem:// in staging or production")}
+	case strings.HasPrefix(uri, "nats://") && c.inDeployedEnvironment():
+		return validateNATS(name, uri)
+	}
+	return nil
+}
+
+// validateNATS checks that the consumer uri describes loses no message:
 // it outlives a restart, waits between deliveries, and never gives up. NATS
 // defaults to none of the first two. Errors leave out the URI, which may hold a
 // password.
-func validateInboundNATS(uri string) []error {
-	const name = "QUEUE_CONVERSATION_INBOUND_URI"
+func validateNATS(name, uri string) []error {
 	u, err := url.Parse(uri)
 	if err != nil {
 		return []error{errors.New(name + " is not a valid URI")}
@@ -291,9 +307,9 @@ func validateInboundNATS(uri string) []error {
 		)
 	}
 	for _, wait := range strings.Split(q.Get("consumer_backoff"), ",") {
-		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minInboundBackoff {
+		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minQueueBackoff {
 			errs = append(errs, fmt.Errorf(
-				"%s needs a consumer_backoff of at least %s at every step, such as 5m,15m,1h", name, minInboundBackoff))
+				"%s needs a consumer_backoff of at least %s at every step, such as 5m,15m,1h", name, minQueueBackoff))
 			break
 		}
 	}

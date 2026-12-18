@@ -123,11 +123,11 @@ func (h *inboundHandler) awaitTurn(ctx context.Context, turn *models.Turn) error
 	return nil
 }
 
-// retry runs attempt until it succeeds, for up to RetryFor after it first
+// retry runs attempt until it succeeds, for up to retryFor after it first
 // failed. That rides out what passes quickly: the person's previous message
-// still being worked on, a lost race, a dropped connection, a notification
-// service that is restarting. Anything longer is left to the queue.
-func (h *inboundHandler) retry(ctx context.Context, messageID string, attempt func() error) error {
+// still being worked on, a lost race, a dropped connection, a service that is
+// restarting. Anything longer is left to the queue.
+func retry(ctx context.Context, retryFor time.Duration, id string, attempt func() error) error {
 	var giveUpAt time.Time
 	for pause := firstRetryPause; ; pause = min(pause+pause, maxRetryPause) {
 		err := attempt()
@@ -135,13 +135,13 @@ func (h *inboundHandler) retry(ctx context.Context, messageID string, attempt fu
 			return err
 		}
 		if giveUpAt.IsZero() {
-			giveUpAt = time.Now().Add(h.RetryFor)
+			giveUpAt = time.Now().Add(retryFor)
 		}
 		wait := firstRetryPause + rand.N(pause) //nolint:gosec // retry jitter, not security
 		if time.Now().Add(wait).After(giveUpAt) {
 			return err
 		}
-		util.Log(ctx).WithError(err).Debug("trying a message again", "message_id", messageID)
+		util.Log(ctx).WithError(err).Debug("trying a message again", "id", id)
 		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():

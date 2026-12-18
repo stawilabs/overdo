@@ -22,6 +22,7 @@ import (
 	"stawi.org/overdo/apps/default/service/repository"
 	"stawi.org/overdo/pkg/calendar"
 	"stawi.org/overdo/pkg/llm"
+	"stawi.org/overdo/pkg/trustage"
 )
 
 const migrationsDir = "migrations/0001"
@@ -114,7 +115,7 @@ func main() {
 		runtimeOpts = append(runtimeOpts,
 			conversation.SubscriberOptions(cfg.QueueConversationInboundURI, inbound)...)
 		runtimeOpts = append(runtimeOpts,
-			frame.WithRegisterPublisher(conversation.CheckinQueue, cfg.QueueCheckinIngestURI))
+			conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, &cfg, repos))...)
 	}
 	svc.Init(ctx, runtimeOpts...)
 
@@ -141,6 +142,19 @@ func planCheckins(
 	})
 	repos.Event = repository.NewObservedEventRepository(repos.Event, planner)
 	return planner
+}
+
+// buildCheckinIngester wires the worker that hands planned check-ins to Trustage.
+func buildCheckinIngester(
+	ctx context.Context,
+	cfg *appconfig.Config,
+	repos *repository.Repositories,
+) queue.SubscribeWorker {
+	events, err := trustage.NewEvents(ctx, cfg, cfg.TrustageServiceURI, cfg.TrustageHTTPTimeout)
+	if err != nil {
+		util.Log(ctx).WithError(err).Fatal("failed to create trustage client")
+	}
+	return conversation.NewCheckinIngester(repos.Checkin, events, 0)
 }
 
 // requireAuthentication verifies the bearer JWT on every application route.

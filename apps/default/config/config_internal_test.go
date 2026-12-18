@@ -39,6 +39,7 @@ func TestValidateConversations(t *testing.T) {
 		ChannelRoutes: "chat=overdo-chat, sms=overdo-sms", DefaultChannel: "chat",
 		QueueConversationInboundURI: "mem://x", ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
+		TrustageServiceURI:     "https://trustage", TrustageHTTPTimeout: 1, QueueCheckinIngestURI: durableURI,
 	}
 	require.NoError(t, cfg.ValidateRuntime())
 
@@ -67,15 +68,19 @@ func TestValidateConversations(t *testing.T) {
 const durableURI = "nats://svc:secret@nats:4222?jetstream=true&subject=in&stream_name=IN" +
 	"&consumer_durable_name=overdo&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1"
 
-// A reply must survive an outage of any length, so the queue has to keep the
-// message and wait between deliveries.
-func TestDeployedInboundQueueKeepsMessages(t *testing.T) {
+// Replies and check-ins must survive an outage of any length, so a queue has to
+// keep the message and wait between deliveries.
+func TestDeployedQueuesKeepMessages(t *testing.T) {
 	cfg := conversationsConfig()
 	cfg.ServiceEnvironment = "production"
 	require.NoError(t, cfg.ValidateRuntime())
 	cfg.QueueConversationInboundURI = "gcppubsub://projects/p/subscriptions/s"
 	require.NoError(t, cfg.ValidateRuntime(), "other brokers are configured elsewhere")
 
+	set := map[string]func(*Config, string){
+		"QUEUE_CONVERSATION_INBOUND_URI": func(c *Config, uri string) { c.QueueConversationInboundURI = uri },
+		"QUEUE_CHECKIN_INGEST_URI":       func(c *Config, uri string) { c.QueueCheckinIngestURI = uri },
+	}
 	for name, tt := range map[string]struct{ old, new, want string }{
 		"plain nats":       {"jetstream=true&", "", "jetstream=true"},
 		"jetstream off":    {"jetstream=true", "jetstream=false", "jetstream=true"},
@@ -92,25 +97,47 @@ func TestDeployedInboundQueueKeepsMessages(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			require.Contains(t, durableURI, tt.old)
-			bad := conversationsConfig()
-			bad.QueueConversationInboundURI = strings.Replace(durableURI, tt.old, tt.new, 1)
-			require.NoError(t, bad.ValidateRuntime(), "anything goes in development")
-			bad.ServiceEnvironment = "staging"
-			err := bad.ValidateRuntime()
-			require.ErrorContains(t, err, tt.want)
-			require.NotContains(t, err.Error(), "secret")
+			for variable, setURI := range set {
+				bad := conversationsConfig()
+				setURI(&bad, strings.Replace(durableURI, tt.old, tt.new, 1))
+				require.NoError(t, bad.ValidateRuntime(), "anything goes in development")
+				bad.ServiceEnvironment = "staging"
+				err := bad.ValidateRuntime()
+				require.ErrorContains(t, err, variable)
+				require.ErrorContains(t, err, tt.want)
+				require.NotContains(t, err.Error(), "secret")
+			}
 		})
 	}
 }
 
-// The URI people copy from the README must be one the service accepts.
-func TestDocumentedInboundURIIsAccepted(t *testing.T) {
+func TestCheckinsRequireTrustage(t *testing.T) {
+	for want, spoil := range map[string]func(*Config){
+		"TRUSTAGE_SERVICE_URI is required":     func(c *Config) { c.TrustageServiceURI = " " },
+		"TRUSTAGE_HTTP_TIMEOUT":                func(c *Config) { c.TrustageHTTPTimeout = 0 },
+		"QUEUE_CHECKIN_INGEST_URI is required": func(c *Config) { c.QueueCheckinIngestURI = " " },
+		"QUEUE_CHECKIN_INGEST_URI must not be mem://": func(c *Config) {
+			c.QueueCheckinIngestURI, c.ServiceEnvironment = "mem://overdo.checkins.ingest", "production"
+		},
+	} {
+		cfg := conversationsConfig()
+		spoil(&cfg)
+		require.ErrorContains(t, cfg.ValidateRuntime(), want)
+		cfg.ConversationsEnabled = false
+		require.NoError(t, cfg.ValidateRuntime(), "not needed while conversations are off")
+	}
+}
+
+// The URIs people copy from the README must be ones the service accepts.
+func TestDocumentedQueueURIsAreAccepted(t *testing.T) {
 	readme, err := os.ReadFile("../../../README.md")
 	require.NoError(t, err)
 	cfg := conversationsConfig()
 	cfg.ServiceEnvironment = "production"
-	cfg.QueueConversationInboundURI = regexp.MustCompile(`nats://\S+`).FindString(string(readme))
-	require.NotEmpty(t, cfg.QueueConversationInboundURI)
+	uris := regexp.MustCompile(`nats://\w\S+`).FindAllString(string(readme), -1)
+	require.Len(t, uris, 2)
+	cfg.QueueConversationInboundURI, cfg.QueueCheckinIngestURI = uris[0], uris[1]
+	require.Contains(t, uris[1], "subject=overdo.checkins.ingest&")
 	require.NoError(t, cfg.ValidateRuntime())
 }
 
@@ -150,6 +177,7 @@ func conversationsConfig() Config {
 		ChannelRoutes: "chat=overdo-chat", DefaultChannel: "chat",
 		QueueConversationInboundURI: durableURI, ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
+		TrustageServiceURI:     "https://trustage", TrustageHTTPTimeout: 1, QueueCheckinIngestURI: durableURI,
 	}
 }
 
