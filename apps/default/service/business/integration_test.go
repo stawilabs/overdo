@@ -14,9 +14,11 @@ import (
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/datastore"
+	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
+	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,7 +81,12 @@ func (f *fakeCoach) Interpret(context.Context, *business.InterpretInput) (*busin
 	return &business.Intent{Kind: business.IntentSmalltalk, Confidence: 1}, f.err
 }
 
+// turnStart is when every turn of these tests began.
+var turnStart = time.Now()
+
 type env struct {
+	pool   pool.Pool
+	work   workerpool.Manager
 	repos  *repository.Repositories
 	goals  *business.GoalService
 	coach  *business.CoachService
@@ -127,10 +134,12 @@ func (s *Suite) run(quota int, fn func(t *testing.T, ctx context.Context, e *env
 
 		require.NoError(t, repository.Migrate(ctx, svc.DatastoreManager(), "../../migrations/0001"))
 
-		pool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
-		repos := repository.NewRepositories(ctx, pool, svc.WorkManager())
+		dbPool := svc.DatastoreManager().GetPool(ctx, datastore.DefaultPoolName)
+		repos := repository.NewRepositories(ctx, dbPool, svc.WorkManager())
 		llm := &fakeCoach{}
 		fn(t, ctx, &env{
+			pool:   dbPool,
+			work:   svc.WorkManager(),
 			repos:  repos,
 			goals:  business.NewGoalService(repos.Goal, repos.Event),
 			coach:  business.NewCoachService(repos.Event, repos.Goal, repos.LLMUsage, llm, nil, quota),
@@ -152,11 +161,11 @@ func (s *Suite) TestCoachingLoop() {
 		require.Equal(t, 120, proposal.EstimatedMinutes, "estimate is clamped")
 		require.NotEmpty(t, proposal.TaskEventID)
 
-		accepted, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, nil)
+		accepted, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 0, nil)
 		require.NoError(t, err)
 		require.Equal(t, proposal.TaskEventID, accepted.TaskEventID)
 
-		again, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, nil)
+		again, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 0, nil)
 		require.NoError(t, err, "accepting twice is idempotent")
 		require.Equal(t, accepted.TaskEventID, again.TaskEventID)
 
@@ -175,7 +184,7 @@ func (s *Suite) TestCoachingLoop() {
 		require.Equal(t, "rising", dash.Signals.Momentum)
 		require.Nil(t, dash.CurrentTask)
 
-		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, nil)
+		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 0, nil)
 		require.ErrorIs(t, err, business.ErrConflict, "nothing left to accept")
 
 		improvement, err := e.review.SubmitReview(ctx, "alice", goal.GetID(), &business.ReviewAnswers{
@@ -187,7 +196,7 @@ func (s *Suite) TestCoachingLoop() {
 		require.NotNil(t, dash.CurrentTask)
 		require.Equal(t, improvement.TaskEventID, dash.CurrentTask.TaskEventID)
 
-		require.NoError(t, e.coach.RejectProposal(ctx, "alice", goal.GetID(), "not now"))
+		require.NoError(t, e.coach.RejectProposal(ctx, "alice", goal.GetID(), "", "not now"))
 		dash, err = e.coach.GetGoalDashboard(ctx, "alice", goal.GetID())
 		require.NoError(t, err)
 		require.Nil(t, dash.CurrentTask)
@@ -436,7 +445,7 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 		require.NoError(t, err)
 		_, err = coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
 		require.NoError(t, err)
-		accepted, err := coach.AcceptProposal(ctx, "alice", goal.GetID(), 30, nil)
+		accepted, err := coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 30, nil)
 		require.NoError(t, err)
 		require.Empty(t, accepted.ScheduleError)
 		require.NotNil(t, accepted.Scheduled)
@@ -447,7 +456,7 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 		require.NoError(t, err)
 		require.Len(t, upcoming, 1)
 
-		require.NoError(t, coach.RejectProposal(ctx, "alice", goal.GetID(), "plans changed"))
+		require.NoError(t, coach.RejectProposal(ctx, "alice", goal.GetID(), "", "plans changed"))
 		require.Empty(t, fake.created, "the calendar block is removed")
 		upcoming, err = cal.ListUpcoming(ctx, "alice", 10)
 		require.NoError(t, err)
@@ -465,7 +474,7 @@ func (s *Suite) TestTurnKeyMakesAppendsIdempotent() {
 		require.NoError(t, err)
 
 		for range 2 {
-			turn := business.WithTurnKey(ctx, "turn-1")
+			turn := business.WithTurnKey(ctx, "turn-1", turnStart)
 			require.NoError(t, e.coach.CompleteSession(turn, "alice", goal.GetID(), 30, "x", true))
 		}
 		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
@@ -474,7 +483,7 @@ func (s *Suite) TestTurnKeyMakesAppendsIdempotent() {
 		require.Equal(t, 1, countType(events, models.EventTaskCompleted))
 
 		// A different turn is new work; no key at all is never deduplicated.
-		turn2 := business.WithTurnKey(ctx, "turn-2")
+		turn2 := business.WithTurnKey(ctx, "turn-2", turnStart)
 		require.NoError(t, e.coach.CompleteSession(turn2, "alice", goal.GetID(), 30, "x", true))
 		for range 2 {
 			require.NoError(t, e.coach.CompleteSession(ctx, "alice", goal.GetID(), 30, "x", true))
@@ -490,7 +499,7 @@ func (s *Suite) TestTurnKeyCountsRepeatedTypesWithinATurn() {
 		goal, err := e.goals.CreateGoal(ctx, "alice", "Run", "")
 		require.NoError(t, err)
 
-		first := business.WithTurnKey(ctx, "turn-1")
+		first := business.WithTurnKey(ctx, "turn-1", turnStart)
 		next, ok := business.NextTurnKey(first, models.EventSessionCompleted)
 		require.True(t, ok)
 		require.Equal(t, "turn-1:session.completed:1", next)
@@ -503,7 +512,7 @@ func (s *Suite) TestTurnKeyCountsRepeatedTypesWithinATurn() {
 		require.Equal(t, "turn-1:session.completed:3", next)
 
 		// A redelivery starts a fresh context and replays both appends.
-		redelivered := business.WithTurnKey(ctx, "turn-1")
+		redelivered := business.WithTurnKey(ctx, "turn-1", turnStart)
 		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), 10, "", false))
 		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), 10, "", false))
 		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
@@ -517,9 +526,9 @@ func (s *Suite) TestTurnKeyCountsRepeatedTypesWithinATurn() {
 
 func (s *Suite) TestCreateGoalReplaysUnderTurnKey() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
-		first, err := e.goals.CreateGoal(business.WithTurnKey(ctx, "turn-1"), "alice", "Write", "book")
+		first, err := e.goals.CreateGoal(business.WithTurnKey(ctx, "turn-1", turnStart), "alice", "Write", "book")
 		require.NoError(t, err)
-		again, err := e.goals.CreateGoal(business.WithTurnKey(ctx, "turn-1"), "alice", "Write", "book")
+		again, err := e.goals.CreateGoal(business.WithTurnKey(ctx, "turn-1", turnStart), "alice", "Write", "book")
 		require.NoError(t, err, "a redelivered turn is not a title conflict")
 		require.Equal(t, first.GetID(), again.GetID())
 		require.Equal(t, "Write", again.Title)
@@ -535,9 +544,19 @@ func (s *Suite) TestProposeReplaysWithoutLLM() {
 		goal, err := e.goals.CreateGoal(ctx, "alice", "Write", "")
 		require.NoError(t, err)
 
-		first, err := e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", goal.GetID(), "go")
+		first, err := e.coach.ProposeNextAction(
+			business.WithTurnKey(ctx, "turn-1", turnStart),
+			"alice",
+			goal.GetID(),
+			"go",
+		)
 		require.NoError(t, err)
-		again, err := e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", goal.GetID(), "go")
+		again, err := e.coach.ProposeNextAction(
+			business.WithTurnKey(ctx, "turn-1", turnStart),
+			"alice",
+			goal.GetID(),
+			"go",
+		)
 		require.NoError(t, err)
 
 		require.Equal(t, 1, e.llm.calls, "the redelivery must not call the LLM")
@@ -553,9 +572,9 @@ func (s *Suite) TestProposeReplayForAnotherGoalConflicts() {
 		b, err := e.goals.CreateGoal(ctx, "alice", "Run", "")
 		require.NoError(t, err)
 
-		_, err = e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", a.GetID(), "")
+		_, err = e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1", turnStart), "alice", a.GetID(), "")
 		require.NoError(t, err)
-		_, err = e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", b.GetID(), "")
+		_, err = e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1", turnStart), "alice", b.GetID(), "")
 		require.ErrorIs(t, err, business.ErrConflict)
 		require.Equal(t, 1, e.llm.calls)
 	})
@@ -579,11 +598,11 @@ func (s *Suite) TestAcceptStoresScheduledAt() {
 		require.NoError(t, err)
 
 		past := time.Now().Add(-time.Hour)
-		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, &past)
+		_, err = e.coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 0, &past)
 		require.ErrorIs(t, err, business.ErrInvalidArgument)
 
 		at := time.Now().Add(2 * time.Hour).UTC().Truncate(time.Second)
-		result, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), 0, &at)
+		result, err := e.coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 0, &at)
 		require.NoError(t, err)
 		require.NotNil(t, result.ScheduledAt)
 		require.True(t, at.Equal(*result.ScheduledAt))
@@ -874,19 +893,42 @@ func (s *Suite) TestAcceptAndRejectReplayUnderTurnKey() {
 		require.NoError(t, err)
 
 		at := time.Now().Add(300 * time.Millisecond).UTC().Truncate(time.Millisecond)
-		first, err := e.coach.AcceptProposal(business.WithTurnKey(ctx, "t1"), "alice", goal.GetID(), 0, &at)
+		first, err := e.coach.AcceptProposal(
+			business.WithTurnKey(ctx, "t1", turnStart),
+			"alice",
+			goal.GetID(),
+			"",
+			0,
+			&at,
+		)
 		require.NoError(t, err)
 		time.Sleep(time.Until(at) + 10*time.Millisecond)
-		again, err := e.coach.AcceptProposal(business.WithTurnKey(ctx, "t1"), "alice", goal.GetID(), 0, &at)
+		again, err := e.coach.AcceptProposal(
+			business.WithTurnKey(ctx, "t1", turnStart),
+			"alice",
+			goal.GetID(),
+			"",
+			0,
+			&at,
+		)
 		require.NoError(t, err, "a replay succeeds even once the agreed time has passed")
 		require.Equal(t, first, again)
-		_, err = e.coach.AcceptProposal(business.WithTurnKey(ctx, "t2"), "alice", goal.GetID(), 0, &at)
+		_, err = e.coach.AcceptProposal(business.WithTurnKey(ctx, "t2", turnStart), "alice", goal.GetID(), "", 0, &at)
 		require.ErrorIs(t, err, business.ErrTimePassed)
 
-		require.NoError(t, e.coach.RejectProposal(business.WithTurnKey(ctx, "t3"), "alice", goal.GetID(), ""))
-		require.NoError(t, e.coach.RejectProposal(business.WithTurnKey(ctx, "t3"), "alice", goal.GetID(), ""))
-		require.ErrorIs(t, e.coach.RejectProposal(business.WithTurnKey(ctx, "t4"), "alice", goal.GetID(), ""),
-			business.ErrNoOpenProposal)
+		require.NoError(
+			t,
+			e.coach.RejectProposal(business.WithTurnKey(ctx, "t3", turnStart), "alice", goal.GetID(), "", ""),
+		)
+		require.NoError(
+			t,
+			e.coach.RejectProposal(business.WithTurnKey(ctx, "t3", turnStart), "alice", goal.GetID(), "", ""),
+		)
+		require.ErrorIs(
+			t,
+			e.coach.RejectProposal(business.WithTurnKey(ctx, "t4", turnStart), "alice", goal.GetID(), "", ""),
+			business.ErrNoOpenProposal,
+		)
 	})
 }
 
@@ -895,7 +937,7 @@ func (s *Suite) TestReviewReplaysWithoutLLM() {
 		goal, err := e.goals.CreateGoal(ctx, "alice", "Book", "")
 		require.NoError(t, err)
 		submit := func() *business.ReviewImprovement {
-			got, submitErr := e.review.SubmitReview(business.WithTurnKey(ctx, "t1"), "alice", goal.GetID(),
+			got, submitErr := e.review.SubmitReview(business.WithTurnKey(ctx, "t1", turnStart), "alice", goal.GetID(),
 				&business.ReviewAnswers{WhatToChange: "mornings", Confidence: 3})
 			require.NoError(t, submitErr)
 			return got

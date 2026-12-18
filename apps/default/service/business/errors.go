@@ -20,6 +20,8 @@ var (
 	ErrGoalNotActive = fmt.Errorf("%w: goal is not active", ErrConflict)
 	// ErrNoOpenProposal means nothing is proposed for the goal right now.
 	ErrNoOpenProposal = fmt.Errorf("%w: there is no open proposal", ErrConflict)
+	// ErrProposalChanged means the open proposal is not the one that was answered.
+	ErrProposalChanged = fmt.Errorf("%w: a different step is proposed now", ErrConflict)
 	// ErrTitleTaken means another open goal of the user has the same title.
 	ErrTitleTaken = fmt.Errorf("%w: a goal with this title already exists", ErrConflict)
 	// ErrTooManyGoals means the user already has MaxActiveGoalsPerUser open goals.
@@ -32,6 +34,9 @@ var (
 	ErrRateLimited = errors.New("rate limited")
 	// ErrUnavailable means a dependency (LLM, calendar) failed.
 	ErrUnavailable = errors.New("dependency unavailable")
+	// ErrReviewSaved means the review was recorded but the coach could not
+	// suggest anything from it. Submitting it again would record a second one.
+	ErrReviewSaved = fmt.Errorf("%w: the review is saved, without a suggestion", ErrUnavailable)
 )
 
 func invalidf(format string, args ...any) error {

@@ -226,7 +226,7 @@ func (h *inboundHandler) apply(ctx context.Context, turn *models.Turn, leasedUnt
 	}
 	r.plan = p
 
-	out, err := h.dispatch(business.WithTurnKey(ctx, turn.MessageID), r)
+	out, err := h.dispatch(business.WithTurnKey(ctx, turn.MessageID, turn.CreatedAt), r)
 	if err != nil {
 		if out = explain(ctx, err, r.title(p.GoalID)); out == nil {
 			return err

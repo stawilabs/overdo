@@ -2,6 +2,7 @@ package repository
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/pitabwire/frame/v3/datastore"
 	"github.com/pitabwire/frame/v3/datastore/pool"
@@ -39,7 +40,14 @@ func (r *userPreferencesRepository) Create(ctx context.Context, prefs *models.Us
 }
 
 func (r *userPreferencesRepository) GetByUserID(ctx context.Context, userID string) (*models.UserPreferences, error) {
-	return r.BaseRepository.GetLastestBy(ctx, map[string]any{columnUserID: userID})
+	prefs := &models.UserPreferences{}
+	// Primary: an update starts from what this returns.
+	err := r.Pool().DB(ctx, false).Where("user_id = ? AND deleted_at IS NULL", userID).
+		Order("created_at DESC").First(prefs).Error
+	if err != nil {
+		return nil, fmt.Errorf("get preferences: %w", err)
+	}
+	return prefs, nil
 }
 
 func (r *userPreferencesRepository) Update(

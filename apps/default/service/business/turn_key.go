@@ -2,8 +2,13 @@ package business
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"sync"
+	"time"
+
+	"github.com/rs/xid"
 )
 
 type turnKeyCtx struct{}
@@ -12,6 +17,7 @@ type turnKeyCtx struct{}
 // and how many events of each type the turn has already appended.
 type turnState struct {
 	key    string
+	at     time.Time
 	mu     sync.Mutex
 	counts map[string]int
 }
@@ -21,8 +27,27 @@ type turnState struct {
 // <turn>:<eventType>:<n>, so a redelivered turn (which starts a fresh context)
 // regenerates the same keys and its events take effect once. A turn context
 // must be used sequentially: counters are ordered by call order.
-func WithTurnKey(ctx context.Context, key string) context.Context {
-	return context.WithValue(ctx, turnKeyCtx{}, &turnState{key: key, counts: map[string]int{}})
+//
+// startedAt is when the turn was first seen. It dates what the turn creates,
+// so a redelivery has to pass the same time.
+func WithTurnKey(ctx context.Context, key string, startedAt time.Time) context.Context {
+	return context.WithValue(ctx, turnKeyCtx{}, &turnState{key: key, at: startedAt, counts: map[string]int{}})
+}
+
+// turnEntityID returns the id of the one entity of the given kind that ctx's
+// turn creates, or "" without a turn. Every delivery of the turn gets the same
+// id, so it recognises what an earlier one stored. The id is a valid xid, dated
+// when the turn started, with a hash of the turn key in place of the random part.
+func turnEntityID(ctx context.Context, kind string) string {
+	st := turnStateFrom(ctx)
+	if st == nil {
+		return ""
+	}
+	var id xid.ID
+	sum := sha256.Sum256([]byte(kind + ":" + st.key))
+	binary.BigEndian.PutUint32(id[:4], uint32(st.at.Unix())) //nolint:gosec // an xid holds 32-bit seconds
+	copy(id[4:], sum[:])
+	return id.String()
 }
 
 // TurnKeyFrom returns the turn key bound to ctx.

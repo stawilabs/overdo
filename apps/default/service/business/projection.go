@@ -85,22 +85,37 @@ func BuildProjections(
 	return progress, effort
 }
 
-// CurrentTask folds the event log to the goal's current open task.
+// CurrentTask folds the event log to the goal's current open task. An answer
+// that names another task, proposed earlier, does not touch it.
 func CurrentTask(events []*models.Event) TaskState {
 	var task TaskState
 	for _, e := range events {
-		switch e.Type {
-		case models.EventTaskProposed:
+		if e.Type == models.EventTaskProposed {
 			task = TaskState{Proposal: e}
+			continue
+		}
+		if task.Proposal == nil || !answers(e, task.Proposal) {
+			continue
+		}
+		switch e.Type {
 		case models.EventTaskAccepted:
-			if task.Proposal != nil {
-				task.Accepted = true
-			}
+			task.Accepted = true
 		case models.EventTaskRejected, models.EventTaskSkipped, models.EventTaskCompleted:
 			task = TaskState{}
 		}
 	}
 	return task
+}
+
+// answers reports whether e is about proposal: it names it, or names no task.
+func answers(e, proposal *models.Event) bool {
+	var about struct {
+		TaskEventID string `json:"task_event_id"`
+	}
+	if len(e.Payload) == 0 || json.Unmarshal(e.Payload, &about) != nil {
+		return true
+	}
+	return about.TaskEventID == "" || about.TaskEventID == proposal.GetID()
 }
 
 func timePtr(t time.Time) *time.Time { return &t }

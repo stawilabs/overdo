@@ -2,6 +2,7 @@ package business
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"unicode/utf8"
@@ -51,6 +52,9 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 	if replayed, replayErr := s.replayedGoal(ctx, userID); replayErr != nil || replayed != nil {
 		return replayed, replayErr
 	}
+	if goal, resumeErr := s.resumeCreate(ctx, userID); resumeErr != nil || goal != nil {
+		return goal, resumeErr
+	}
 
 	open, err := s.goalRepo.ListByUser(ctx, userID, "")
 	if err != nil {
@@ -72,6 +76,7 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 		Description: description,
 		Status:      models.GoalStatusActive,
 	}
+	goal.ID = turnEntityID(ctx, goalEntity)
 	if createErr := s.goalRepo.Create(ctx, goal); createErr != nil {
 		if repository.IsUniqueViolation(createErr) {
 			return nil, ErrTitleTaken
@@ -79,11 +84,35 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 		return nil, fmt.Errorf("create goal: %w", createErr)
 	}
 
-	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goal.GetID(), models.EventGoalCreated,
-		map[string]string{"title": title, "description": description}); appendErr != nil {
-		return nil, appendErr
-	}
+	return s.recordCreated(ctx, goal)
+}
 
+// goalEntity is the kind a turn's goal id is derived for.
+const goalEntity = "goal"
+
+// resumeCreate finishes a creation that an earlier delivery of the turn began:
+// the goal is stored under the turn's id but its event is missing. It returns
+// nil when there is none.
+func (s *GoalService) resumeCreate(ctx context.Context, userID string) (*models.Goal, error) {
+	id := turnEntityID(ctx, goalEntity)
+	if id == "" {
+		return nil, nil //nolint:nilnil // nil means "nothing to resume"
+	}
+	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, id)
+	if errors.Is(err, ErrNotFound) {
+		return nil, nil //nolint:nilnil // nil means "nothing to resume"
+	}
+	if err != nil {
+		return nil, err
+	}
+	return s.recordCreated(ctx, goal)
+}
+
+func (s *GoalService) recordCreated(ctx context.Context, goal *models.Goal) (*models.Goal, error) {
+	if _, err := appendGoalEvent(ctx, s.eventRepo, goal.UserID, goal.GetID(), models.EventGoalCreated,
+		map[string]string{"title": goal.Title, "description": goal.Description}); err != nil {
+		return nil, err
+	}
 	util.Log(ctx).Info("goal created", "goal_id", goal.GetID())
 	return goal, nil
 }
@@ -132,11 +161,11 @@ func (s *GoalService) UpdateGoal(ctx context.Context, userID, goalID, title, des
 		goal.Description = description
 	}
 
-	if _, updateErr := s.goalRepo.Update(ctx, goal, "title", "description"); updateErr != nil {
+	if updateErr := s.save(ctx, goal, "title", "description"); updateErr != nil {
 		if repository.IsUniqueViolation(updateErr) {
 			return nil, ErrTitleTaken
 		}
-		return nil, fmt.Errorf("update goal: %w", updateErr)
+		return nil, updateErr
 	}
 
 	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventGoalUpdated,
@@ -147,7 +176,22 @@ func (s *GoalService) UpdateGoal(ctx context.Context, userID, goalID, title, des
 	return goal, nil
 }
 
+// save writes fields of goal, provided nobody changed it since it was read.
+func (s *GoalService) save(ctx context.Context, goal *models.Goal, fields ...string) error {
+	updated, err := s.goalRepo.Update(ctx, goal, fields...)
+	if err != nil {
+		return fmt.Errorf("update goal: %w", err)
+	}
+	if updated == 0 {
+		return fmt.Errorf("%w: the goal was changed meanwhile", ErrConflict)
+	}
+	return nil
+}
+
 // TransitionGoal changes goal status and records the corresponding event.
+//
+// A redelivered turn that already did this does nothing, whatever the status
+// is by now; one that stored the status but not the event adds the event.
 func (s *GoalService) TransitionGoal(
 	ctx context.Context,
 	userID, goalID string,
@@ -163,25 +207,64 @@ func (s *GoalService) TransitionGoal(
 	if err != nil {
 		return nil, err
 	}
-	if goal.Status == newStatus {
+	replayed, err := replayedEvent(ctx, s.eventRepo, userID, statusToEventType(newStatus))
+	if err != nil {
+		return nil, err
+	}
+	if replayed != nil {
 		return goal, nil
+	}
+	if goal.Status == newStatus {
+		return goal, s.recordMissedTransition(ctx, goal, reason)
 	}
 	if !transitionAllowed(goal.Status, newStatus) {
 		return nil, fmt.Errorf("%w from %s to %s", ErrTransition, goal.Status, newStatus)
 	}
 
 	goal.Status = newStatus
-	if _, updateErr := s.goalRepo.Update(ctx, goal, "status"); updateErr != nil {
-		return nil, fmt.Errorf("update goal status: %w", updateErr)
+	if updateErr := s.save(ctx, goal, "status"); updateErr != nil {
+		return nil, updateErr
 	}
-
-	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID,
-		statusToEventType(newStatus), map[string]string{"reason": reason}); appendErr != nil {
-		return nil, appendErr
+	if recordErr := s.recordTransition(ctx, goal, reason); recordErr != nil {
+		return nil, recordErr
 	}
-
-	util.Log(ctx).Info("goal transitioned", "goal_id", goalID, "new_status", string(newStatus))
 	return goal, nil
+}
+
+// recordMissedTransition adds the event of the goal's current status when ctx
+// is a turn and the goal's history does not lead to that status: an earlier
+// delivery died between the two writes.
+func (s *GoalService) recordMissedTransition(ctx context.Context, goal *models.Goal, reason string) error {
+	if _, ok := TurnKeyFrom(ctx); !ok {
+		return nil
+	}
+	events, err := s.eventRepo.ListAllByGoal(ctx, goal.GetID())
+	if err != nil {
+		return fmt.Errorf("load goal events: %w", err)
+	}
+	recorded := models.GoalStatusActive // a goal starts active
+	for _, e := range events {
+		for _, status := range []models.GoalStatus{
+			models.GoalStatusActive, models.GoalStatusPaused, models.GoalStatusCompleted, models.GoalStatusAbandoned,
+		} {
+			if e.Type == statusToEventType(status) {
+				recorded = status
+			}
+		}
+	}
+	if recorded == goal.Status {
+		return nil
+	}
+	return s.recordTransition(ctx, goal, reason)
+}
+
+func (s *GoalService) recordTransition(ctx context.Context, goal *models.Goal, reason string) error {
+	if _, err := appendGoalEvent(ctx, s.eventRepo, goal.UserID, goal.GetID(),
+		statusToEventType(goal.Status), map[string]string{"reason": reason}); err != nil {
+		return err
+	}
+	util.Log(ctx).Info("goal transitioned", "goal_id", goal.GetID(), "new_status", string(goal.Status))
+	return nil
 }
 
 func validateGoalText(title, description string, titleRequired bool) (string, string, error) {

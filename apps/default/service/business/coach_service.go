@@ -226,12 +226,14 @@ func (s *CoachService) replayedProposal(ctx context.Context, userID, goalID stri
 	}, nil
 }
 
-// AcceptProposal accepts the goal's open proposal and, when the user has a
+// AcceptProposal accepts the goal's open proposal. A taskEventID names the one
+// that was answered: if another is open by now it returns ErrProposalChanged
+// and changes nothing. When the user has a
 // calendar connected, schedules it. Accepting an already accepted proposal is
 // a no-op that returns the existing schedule state.
 func (s *CoachService) AcceptProposal(
 	ctx context.Context,
-	userID, goalID string,
+	userID, goalID, taskEventID string,
 	durationMinutes int,
 	scheduledAt *time.Time,
 ) (*AcceptResult, error) {
@@ -262,7 +264,10 @@ func (s *CoachService) AcceptProposal(
 	if task.Proposal == nil {
 		return nil, fmt.Errorf("%w to accept", ErrNoOpenProposal)
 	}
-	taskEventID := task.Proposal.GetID()
+	if taskEventID != "" && taskEventID != task.Proposal.GetID() {
+		return nil, ErrProposalChanged
+	}
+	taskEventID = task.Proposal.GetID()
 	result := &AcceptResult{TaskEventID: taskEventID}
 	if task.Accepted {
 		return result, nil
@@ -332,8 +337,9 @@ func (s *CoachService) replayedAccept(ctx context.Context, userID, goalID string
 	return &AcceptResult{TaskEventID: payload.TaskEventID, ScheduledAt: payload.ScheduledAt}, nil
 }
 
-// RejectProposal rejects the goal's open proposal.
-func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reason string) error {
+// RejectProposal rejects the goal's open proposal, provided it is taskEventID
+// when that is given (ErrProposalChanged otherwise).
+func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, taskEventID, reason string) error {
 	reason = strings.TrimSpace(reason)
 	if utf8.RuneCountInString(reason) > MaxMessageChars {
 		return invalidf("reason must be at most %d characters", MaxMessageChars)
@@ -360,7 +366,10 @@ func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reaso
 	if task.Proposal == nil {
 		return fmt.Errorf("%w to reject", ErrNoOpenProposal)
 	}
-	taskEventID := task.Proposal.GetID()
+	if taskEventID != "" && taskEventID != task.Proposal.GetID() {
+		return ErrProposalChanged
+	}
+	taskEventID = task.Proposal.GetID()
 
 	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskRejected,
 		map[string]string{"reason": reason, "task_event_id": taskEventID}); appendErr != nil {

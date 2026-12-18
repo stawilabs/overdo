@@ -250,7 +250,7 @@ func (h *inboundHandler) propose(ctx context.Context, r *request) (*outcome, err
 
 func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, error) {
 	goalID := r.plan.GoalID
-	result, err := h.Coach.AcceptProposal(ctx, r.userID, goalID, 0, r.plan.At)
+	result, err := h.Coach.AcceptProposal(ctx, r.userID, goalID, "", 0, r.plan.At)
 	tooLate := errors.Is(err, business.ErrTimePassed)
 	if err != nil && !tooLate {
 		return nil, err
@@ -275,7 +275,7 @@ func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, erro
 }
 
 func (h *inboundHandler) reject(ctx context.Context, r *request) (*outcome, error) {
-	if err := h.Coach.RejectProposal(ctx, r.userID, r.plan.GoalID, r.plan.Intent.Reason); err != nil {
+	if err := h.Coach.RejectProposal(ctx, r.userID, r.plan.GoalID, "", r.plan.Intent.Reason); err != nil {
 		return nil, err
 	}
 	return sayAbout(r.plan.GoalID, "", rejectedText), nil

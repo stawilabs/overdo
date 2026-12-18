@@ -50,7 +50,8 @@ func (s *ReviewService) StartReview(ctx context.Context, userID, goalID string) 
 }
 
 // SubmitReview stores the answers, asks the coach for one improvement, and
-// records the improvement and its next action as the goal's open proposal.
+// records the improvement and its next action as the goal's open proposal. It
+// returns ErrReviewSaved when only the first of these worked.
 func (s *ReviewService) SubmitReview(
 	ctx context.Context,
 	userID, goalID string,
@@ -91,7 +92,8 @@ func (s *ReviewService) SubmitReview(
 
 	improvement, err := s.coach.ReviewAndImprove(ctx, input, answers)
 	if err != nil {
-		return nil, llmFailed(ctx, s.eventRepo, userID, goalID, "review and improve", err)
+		return nil, fmt.Errorf("%w: %w", ErrReviewSaved,
+			llmFailed(ctx, s.eventRepo, userID, goalID, "review and improve", err))
 	}
 	improvement.EstimatedMinutes = clampEstimate(improvement.EstimatedMinutes)
 

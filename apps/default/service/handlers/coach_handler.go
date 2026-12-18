@@ -65,7 +65,7 @@ func (h *CoachHandler) AcceptProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	result, err := h.coachSvc.AcceptProposal(
-		r.Context(), uid, r.PathValue("id"), req.DurationMinutes, req.ScheduledAt)
+		r.Context(), uid, r.PathValue("id"), "", req.DurationMinutes, req.ScheduledAt)
 	if err != nil {
 		writeServiceError(w, r, err)
 		return
@@ -85,7 +85,7 @@ func (h *CoachHandler) RejectProposal(w http.ResponseWriter, r *http.Request) {
 	if !decodeBody(w, r, &req, true) {
 		return
 	}
-	if err := h.coachSvc.RejectProposal(r.Context(), uid, r.PathValue("id"), req.Reason); err != nil {
+	if err := h.coachSvc.RejectProposal(r.Context(), uid, r.PathValue("id"), "", req.Reason); err != nil {
 		writeServiceError(w, r, err)
 		return
 	}
