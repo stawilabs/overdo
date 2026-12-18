@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/pitabwire/frame/v3/datastore"
@@ -586,12 +588,19 @@ func (r *stateRepository) SaveClaimed(ctx context.Context, s *models.Conversatio
 	return fmt.Errorf("save conversation state: %w", ErrConflict)
 }
 
-// LLMUsageRepository counts LLM calls per user per day.
+// LLMUsageRepository counts what a user gets a limited number of per day: LLM
+// calls and check-ins.
 type LLMUsageRepository interface {
 	// Reserve takes one call of the user's quota for day (a UTC date) and
 	// reports whether there was one left. Concurrent reservations never
 	// exceed quota.
 	Reserve(ctx context.Context, userID string, day time.Time, quota int) (bool, error)
+	// ClaimCheckin takes one of the limit check-ins that c's user may get on the
+	// calendar date of now, which is in the user's timezone, and reports whether
+	// there was one. Claim before sending. A version of a check-in has one claim a
+	// day however often it asks, and concurrent claims never exceed limit. A
+	// check-in at a time the person agreed to needs none.
+	ClaimCheckin(ctx context.Context, c *models.Checkin, now time.Time, limit int) (bool, error)
 }
 
 type llmUsageRepository struct {
@@ -611,7 +620,7 @@ func (r *llmUsageRepository) Reserve(ctx context.Context, userID string, day tim
 	if quota < 1 {
 		return false, nil
 	}
-	day = time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.UTC)
+	day = dateOf(day)
 	db := r.Pool().DB(ctx, false)
 
 	// First call of the day: the unique (user_id, day) row admits one inserter.
@@ -631,4 +640,61 @@ func (r *llmUsageRepository) Reserve(ctx context.Context, userID string, day tim
 		return false, fmt.Errorf("reserve llm call: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
+}
+
+func (r *llmUsageRepository) ClaimCheckin(
+	ctx context.Context,
+	c *models.Checkin,
+	now time.Time,
+	limit int,
+) (bool, error) {
+	if c.Kind == models.CheckinBlockStart || c.Kind == models.CheckinResumeGoal {
+		return true, nil
+	}
+	day, claim := dateOf(now), fmt.Sprintf("%s:%d", c.GetID(), c.Version)
+	db := r.Pool().DB(ctx, false)
+	// A pass that loses reads again. It can lose to limit claims and to one model
+	// call that starts the day's row.
+	for range limit + 2 {
+		row := &models.LLMUsage{}
+		err := db.Where("user_id = ? AND day = ? AND deleted_at IS NULL", c.UserID, day).First(row).Error
+		if err != nil && !IsNotFound(err) {
+			return false, fmt.Errorf("claim check-in: %w", err)
+		}
+		claims := strings.Fields(row.CheckinClaims)
+		if slices.Contains(claims, claim) {
+			return true, nil
+		}
+		if len(claims) >= limit {
+			return false, nil
+		}
+		next := strings.Join(append(claims, claim), " ")
+
+		if IsNotFound(err) {
+			row = &models.LLMUsage{UserID: c.UserID, Day: day, CheckinClaims: next}
+			row.CopyPartitionInfo(&c.BaseModel)
+			if err = db.Create(row).Error; err == nil {
+				return true, nil
+			}
+			if !IsUniqueViolation(err) {
+				return false, fmt.Errorf("claim check-in: %w", err)
+			}
+			continue
+		}
+		res := db.Table(models.LLMUsage{}.TableName()).
+			Where("id = ? AND checkin_claims = ?", row.GetID(), row.CheckinClaims).
+			Updates(map[string]any{"checkin_claims": next, columnModifiedAt: time.Now()})
+		if res.Error != nil {
+			return false, fmt.Errorf("claim check-in: %w", res.Error)
+		}
+		if res.RowsAffected == 1 {
+			return true, nil
+		}
+	}
+	return false, fmt.Errorf("claim check-in: %w", ErrConflict)
+}
+
+// dateOf is the calendar date of t, as the day column keeps it.
+func dateOf(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
 }

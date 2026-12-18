@@ -1,5 +1,5 @@
 -- Conversations: one per user, the turns they exchange, the coach's working
--- state for the conversation, and per-user daily LLM usage.
+-- state for the conversation, and what each user used up per day.
 
 CREATE TABLE IF NOT EXISTS conversations (
     id                 VARCHAR(50)  PRIMARY KEY,
@@ -87,6 +87,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     user_id      VARCHAR(50) NOT NULL,
     day          DATE        NOT NULL,
     calls        INTEGER     NOT NULL DEFAULT 0,
+    -- checkin_claims names the check-ins sent on this day, so that they stay under the daily cap.
+    checkin_claims TEXT      NOT NULL DEFAULT '',
     created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     modified_at  TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     created_by   VARCHAR(50) NOT NULL DEFAULT '',

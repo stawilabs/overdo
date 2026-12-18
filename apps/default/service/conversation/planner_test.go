@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -594,7 +595,6 @@ func (s *InboundSuite) TestFailedPublishStaysPending() {
 
 func (s *InboundSuite) TestOnlyTheCurrentVersionIsSent() {
 	s.run(func(t *testing.T, e *inboundEnv) {
-		started := time.Now()
 		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
 		mark := func(version uint) bool {
 			ok, err := e.repos.Checkin.MarkSent(e.ctx, c.GetID(), version, "m")
@@ -611,15 +611,6 @@ func (s *InboundSuite) TestOnlyTheCurrentVersionIsSent() {
 		require.Equal(t, models.CheckinSent, stored.Status, "what was sent stays sent")
 		require.Equal(t, "m", stored.MessageID)
 
-		count := func(userID string, since time.Time) int64 {
-			n, countErr := e.repos.Checkin.SentSince(e.ctx, userID, since)
-			require.NoError(t, countErr)
-			return n
-		}
-		e.work(c.GoalID) // schedules it again
-		require.EqualValues(t, 1, count("alice", started), "it was still sent today")
-		require.Zero(t, count("alice", time.Now().Add(time.Minute)))
-		require.Zero(t, count("bob", started))
 		_, err = e.repos.Checkin.Get(e.ctx, "nope")
 		require.True(t, repository.IsNotFound(err))
 	})
@@ -658,5 +649,105 @@ func (s *InboundSuite) TestRacingSchedulesLeaveOneTimer() {
 		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, c.GetID(), 2))
 		_, err = e.repos.Checkin.Schedule(e.ctx, moved)
 		require.ErrorIs(t, err, repository.ErrConflict, "nor one that was cancelled meanwhile be moved")
+	})
+}
+
+// claim asks for one of alice's three check-ins of the day.
+func (e *inboundEnv) claim(c *models.Checkin, at time.Time) bool {
+	e.t.Helper()
+	ok, err := e.repos.LLMUsage.ClaimCheckin(e.ctx, c, at, 3)
+	require.NoError(e.t, err)
+	return ok
+}
+
+func (s *InboundSuite) TestDailyCapCountsEverySend() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		goalID := e.goal("Run").GetID()
+		c := e.planned(goalID, models.CheckinStalled)
+		for range 3 {
+			require.True(t, e.claim(c, e.now))
+			sent, err := e.repos.Checkin.MarkSent(e.ctx, c.GetID(), c.Version, util.IDString())
+			require.NoError(t, err)
+			require.True(t, sent)
+			require.NoError(t, e.planner.PlanGoal(e.ctx, goalID)) // the same row again
+			c = e.planned(goalID, models.CheckinStalled)
+		}
+		require.False(t, e.claim(c, e.now), "three were sent from one row")
+		require.False(t, e.claim(e.planned(goalID, models.CheckinReviewDue), e.now))
+
+		// The person agreed to these times.
+		agreed := *c
+		for _, kind := range []string{models.CheckinBlockStart, models.CheckinResumeGoal} {
+			agreed.Kind = kind
+			require.True(t, e.claim(&agreed, e.now))
+			require.True(t, e.claim(&agreed, e.now.Add(day)))
+		}
+
+		// The day is the one where the person is, and model calls are counted apart.
+		midnight := time.Date(e.now.Year(), e.now.Month(), e.now.Day()+1, 0, 0, 0, 0, e.now.Location())
+		require.False(t, e.claim(c, midnight.Add(-time.Second)))
+		ok, err := e.repos.LLMUsage.Reserve(e.rest(), "alice", midnight, 1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		for range 3 {
+			require.True(t, e.claim(c, midnight))
+			c.Version++
+		}
+		require.False(t, e.claim(c, midnight))
+		ok, err = e.repos.LLMUsage.Reserve(e.rest(), "alice", e.now, 1)
+		require.NoError(t, err)
+		require.True(t, ok)
+
+		other := *c
+		other.UserID = "bob"
+		require.True(t, e.claim(&other, midnight))
+		ok, err = e.repos.LLMUsage.ClaimCheckin(e.ctx, &other, midnight.Add(day), 0)
+		require.NoError(t, err)
+		require.False(t, ok)
+	})
+}
+
+func (s *InboundSuite) TestConcurrentFiresRespectCap() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
+		var wg sync.WaitGroup
+		var allowed atomic.Int32
+		errs := make([]error, 8)
+		for i := range errs {
+			wg.Go(func() {
+				mine := *c
+				mine.ID = util.IDString()
+				ok, err := e.repos.LLMUsage.ClaimCheckin(e.ctx, &mine, e.now, 3)
+				errs[i] = err
+				if ok {
+					allowed.Add(1)
+				}
+			})
+		}
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...))
+		require.EqualValues(t, 3, allowed.Load())
+	})
+}
+
+func (s *InboundSuite) TestRetriedFireUsesOneSlot() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		c := e.planned(e.goal("Run").GetID(), models.CheckinStalled)
+		var wg sync.WaitGroup
+		oks, errs := make([]bool, 8), make([]error, 8)
+		for i := range errs {
+			wg.Go(func() { oks[i], errs[i] = e.repos.LLMUsage.ClaimCheckin(e.ctx, c, e.now, 3) })
+		}
+		wg.Wait()
+		require.NoError(t, errors.Join(errs...))
+		require.NotContains(t, oks, false)
+		for range 2 {
+			c.Version++
+			require.True(t, e.claim(c, e.now))
+		}
+		c.Version++
+		require.False(t, e.claim(c, e.now))
+		c.Version--
+		require.True(t, e.claim(c, e.now), "it has its slot, also when the day is full")
 	})
 }

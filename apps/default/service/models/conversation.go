@@ -94,13 +94,17 @@ type ConversationState struct {
 // TableName returns the database table name.
 func (ConversationState) TableName() string { return "conversation_states" }
 
-// LLMUsage counts a user's LLM calls on one UTC day.
+// LLMUsage is what a user used up on one day: LLM calls on that UTC date, and
+// check-ins on that date where the user is.
 type LLMUsage struct {
 	data.BaseModel `gorm:"embedded"`
 
 	UserID string    `gorm:"column:user_id;not null;uniqueIndex:llm_usage_user_day_uq,priority:1"`
 	Day    time.Time `gorm:"column:day;type:date;not null;uniqueIndex:llm_usage_user_day_uq,priority:2"`
 	Calls  int       `gorm:"column:calls;not null;default:0"`
+	// CheckinClaims names the check-ins of the day, as "<id>:<version>" with
+	// spaces between them.
+	CheckinClaims string `gorm:"column:checkin_claims;not null;default:''"`
 }
 
 // TableName returns the database table name.

@@ -34,8 +34,6 @@ type CheckinRepository interface {
 	// MarkSent records that version was sent as messageID. It reports false
 	// when the check-in is not scheduled at that version.
 	MarkSent(ctx context.Context, id string, version uint, messageID string) (bool, error)
-	// SentSince counts the user's check-ins sent at or after since.
-	SentSince(ctx context.Context, userID string, since time.Time) (int64, error)
 	// StuckIngests returns scheduled check-ins of any user that have been
 	// waiting to reach Trustage since before olderThan, oldest first.
 	StuckIngests(ctx context.Context, olderThan time.Time, limit int) ([]*models.Checkin, error)
@@ -147,16 +145,6 @@ func (r *checkinRepository) MarkSent(
 		return false, fmt.Errorf("mark check-in sent: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
-}
-
-func (r *checkinRepository) SentSince(ctx context.Context, userID string, since time.Time) (int64, error) {
-	var n int64
-	err := r.Pool().DB(ctx, false).Table(models.Checkin{}.TableName()).
-		Where("user_id = ? AND sent_at >= ? AND deleted_at IS NULL", userID, since).Count(&n).Error
-	if err != nil {
-		return 0, fmt.Errorf("count sent check-ins: %w", err)
-	}
-	return n, nil
 }
 
 func (r *checkinRepository) StuckIngests(
