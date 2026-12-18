@@ -72,7 +72,7 @@ func main() {
 		Timeout:    cfg.LLMRequestTimeout,
 		MaxRetries: cfg.LLMMaxRetries,
 		JSONMode:   cfg.LLMJSONMode,
-		HTTPClient: client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.LLMRequestTimeout)),
+		HTTPClient: newLLMHTTPClient(ctx, &cfg),
 	})
 
 	var calSvc *business.CalendarService
@@ -129,6 +129,18 @@ func requireAuthentication(authenticator security.Authenticator) func(http.Handl
 	}
 }
 
+// newLLMHTTPClient builds the client for the model endpoint. Without
+// WithHTTPNoAuth Frame would replace its API key with this service's token.
+func newLLMHTTPClient(ctx context.Context, cfg *appconfig.Config) *http.Client {
+	return client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.LLMRequestTimeout), client.WithHTTPNoAuth())
+}
+
+// newCalendarHTTPClient builds the client for Google and Microsoft, which must
+// see the person's own token and never this service's.
+func newCalendarHTTPClient(ctx context.Context, cfg *appconfig.Config) *http.Client {
+	return client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.CalendarHTTPTimeout), client.WithHTTPNoAuth())
+}
+
 func buildCalendarService(
 	ctx context.Context,
 	cfg *appconfig.Config,
@@ -143,7 +155,7 @@ func buildCalendarService(
 		util.Log(ctx).WithError(err).Fatal("invalid oauth state secret")
 	}
 
-	httpClient := client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.CalendarHTTPTimeout))
+	httpClient := newCalendarHTTPClient(ctx, cfg)
 	providers := make(map[models.CalendarProvider]calendar.Provider)
 	if cfg.GoogleClientID != "" {
 		providers[models.CalendarProviderGoogle] = calendar.NewGoogleProvider(
