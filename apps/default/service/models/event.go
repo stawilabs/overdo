@@ -56,6 +56,8 @@ type Event struct {
 	Type    string          `gorm:"column:type;not null"`
 	Payload json.RawMessage `gorm:"column:payload;type:jsonb;not null;default:'{}'"`
 	Seq     int64           `gorm:"column:seq;not null"`
+	// IdempotencyKey is set for events appended under a conversation turn key.
+	IdempotencyKey *string `gorm:"column:idempotency_key"`
 }
 
 // TableName returns the database table name.

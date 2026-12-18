@@ -48,6 +48,10 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 		return nil, err
 	}
 
+	if replayed, replayErr := s.replayedGoal(ctx, userID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
+
 	open, err := s.goalRepo.ListByUser(ctx, userID, "")
 	if err != nil {
 		return nil, fmt.Errorf("list goals: %w", err)
@@ -82,6 +86,23 @@ func (s *GoalService) CreateGoal(ctx context.Context, userID, title, description
 
 	util.Log(ctx).Info("goal created", "goal_id", goal.GetID())
 	return goal, nil
+}
+
+// replayedGoal returns the goal a redelivered turn already created, or nil
+// when this turn has not created one.
+func (s *GoalService) replayedGoal(ctx context.Context, userID string) (*models.Goal, error) {
+	key, ok := NextTurnKey(ctx, models.EventGoalCreated)
+	if !ok {
+		return nil, nil //nolint:nilnil // nil means "no replay"
+	}
+	stored, err := s.eventRepo.GetByIdempotencyKey(ctx, userID, key)
+	if err != nil {
+		if repository.IsNotFound(err) {
+			return nil, nil //nolint:nilnil // nil means "no replay"
+		}
+		return nil, fmt.Errorf("check replayed goal: %w", err)
+	}
+	return loadOwnedGoal(ctx, s.goalRepo, userID, stored.GoalID)
 }
 
 // GetGoal returns a goal the user owns.

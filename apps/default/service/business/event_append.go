@@ -16,12 +16,19 @@ import (
 const (
 	maxSeqAttempts = 12
 	seqRetryJitter = 5 * time.Millisecond
+
+	// idempotencyIndex is the unique index on (user_id, idempotency_key).
+	idempotencyIndex = "events_user_idempotency_key_uq"
 )
 
 // appendGoalEvent stores an event with the next per-goal sequence number.
 //
 // Sequence allocation is optimistic: the (goal_id, seq) unique index rejects
 // a concurrent writer, which then retries with a fresh sequence number.
+//
+// Under a turn key (WithTurnKey) the event also carries the idempotency key
+// <turn>:<eventType>:<n>; if that key is already stored the earlier event is
+// returned instead and nothing is written.
 func appendGoalEvent(
 	ctx context.Context,
 	eventRepo repository.EventRepository,
@@ -31,6 +38,11 @@ func appendGoalEvent(
 	raw, err := repository.MarshalPayload(payload)
 	if err != nil {
 		return nil, err
+	}
+
+	var idemKey *string
+	if k, ok := NextTurnKey(ctx, eventType); ok {
+		idemKey = &k
 	}
 
 	for attempt := 1; ; attempt++ {
@@ -45,11 +57,22 @@ func appendGoalEvent(
 			Type:    eventType,
 			Payload: raw,
 			Seq:     seq,
+
+			IdempotencyKey: idemKey,
 		}
 
 		appendErr := eventRepo.Append(ctx, event)
 		if appendErr == nil {
+			consumeTurnKey(ctx, eventType)
 			return event, nil
+		}
+		if idemKey != nil && repository.IsUniqueViolationOn(appendErr, idempotencyIndex) {
+			stored, getErr := eventRepo.GetByIdempotencyKey(ctx, userID, *idemKey)
+			if getErr != nil {
+				return nil, fmt.Errorf("load replayed %s event: %w", eventType, getErr)
+			}
+			consumeTurnKey(ctx, eventType)
+			return stored, nil
 		}
 		if !repository.IsUniqueViolation(appendErr) {
 			return nil, fmt.Errorf("append %s event: %w", eventType, appendErr)

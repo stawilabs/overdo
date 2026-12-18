@@ -164,6 +164,10 @@ func (s *CoachService) ProposeNextAction(
 		return nil, invalidf("message must be at most %d characters", MaxMessageChars)
 	}
 
+	if replayed, replayErr := s.replayedProposal(ctx, userID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
+
 	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
 		return nil, err
@@ -199,6 +203,32 @@ func (s *CoachService) ProposeNextAction(
 
 	util.Log(ctx).Info("task proposed", "goal_id", goalID, "minutes", proposal.EstimatedMinutes)
 	return proposal, nil
+}
+
+// replayedProposal returns the proposal a redelivered turn already stored, or
+// nil when this turn has not proposed yet. It never calls the LLM.
+func (s *CoachService) replayedProposal(ctx context.Context, userID string) (*TaskProposal, error) {
+	key, ok := NextTurnKey(ctx, models.EventTaskProposed)
+	if !ok {
+		return nil, nil //nolint:nilnil // nil means "no replay"
+	}
+	stored, err := s.eventRepo.GetByIdempotencyKey(ctx, userID, key)
+	if err != nil {
+		if repository.IsNotFound(err) {
+			return nil, nil //nolint:nilnil // nil means "no replay"
+		}
+		return nil, fmt.Errorf("check replayed proposal: %w", err)
+	}
+	var payload models.TaskProposedPayload
+	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
+		return nil, fmt.Errorf("decode replayed proposal: %w", unmarshalErr)
+	}
+	return &TaskProposal{
+		TaskEventID:      stored.GetID(),
+		NextAction:       payload.Description,
+		EstimatedMinutes: payload.EstimatedMinutes,
+		Rationale:        payload.Rationale,
+	}, nil
 }
 
 // AcceptProposal accepts the goal's open proposal and, when the user has a

@@ -446,3 +446,99 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 		require.True(t, repository.IsNotFound(err))
 	})
 }
+
+func (s *Suite) TestTurnKeyMakesAppendsIdempotent() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		goal, err := e.goals.CreateGoal(ctx, "alice", "Run", "")
+		require.NoError(t, err)
+
+		for range 2 {
+			turn := business.WithTurnKey(ctx, "turn-1")
+			require.NoError(t, e.coach.CompleteSession(turn, "alice", goal.GetID(), 30, "x", true))
+		}
+		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
+		require.NoError(t, err)
+		require.Equal(t, 1, countType(events, models.EventSessionCompleted))
+
+		// A different turn is new work; no key at all is never deduplicated.
+		turn2 := business.WithTurnKey(ctx, "turn-2")
+		require.NoError(t, e.coach.CompleteSession(turn2, "alice", goal.GetID(), 30, "x", true))
+		for range 2 {
+			require.NoError(t, e.coach.CompleteSession(ctx, "alice", goal.GetID(), 30, "x", true))
+		}
+		events, err = e.repos.Event.ListAllByGoal(ctx, goal.GetID())
+		require.NoError(t, err)
+		require.Equal(t, 4, countType(events, models.EventSessionCompleted))
+	})
+}
+
+func (s *Suite) TestTurnKeyCountsRepeatedTypesWithinATurn() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		goal, err := e.goals.CreateGoal(ctx, "alice", "Run", "")
+		require.NoError(t, err)
+
+		first := business.WithTurnKey(ctx, "turn-1")
+		next, ok := business.NextTurnKey(first, models.EventSessionCompleted)
+		require.True(t, ok)
+		require.Equal(t, "turn-1:session.completed:1", next)
+		again, _ := business.NextTurnKey(first, models.EventSessionCompleted)
+		require.Equal(t, next, again, "peeking does not consume")
+
+		require.NoError(t, e.coach.CompleteSession(first, "alice", goal.GetID(), 10, "", false))
+		require.NoError(t, e.coach.CompleteSession(first, "alice", goal.GetID(), 10, "", false))
+		next, _ = business.NextTurnKey(first, models.EventSessionCompleted)
+		require.Equal(t, "turn-1:session.completed:3", next)
+
+		// A redelivery starts a fresh context and replays both appends.
+		redelivered := business.WithTurnKey(ctx, "turn-1")
+		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), 10, "", false))
+		require.NoError(t, e.coach.CompleteSession(redelivered, "alice", goal.GetID(), 10, "", false))
+		events, err := e.repos.Event.ListAllByGoal(ctx, goal.GetID())
+		require.NoError(t, err)
+		require.Equal(t, 2, countType(events, models.EventSessionCompleted))
+
+		_, ok = business.TurnKeyFrom(ctx)
+		require.False(t, ok)
+	})
+}
+
+func (s *Suite) TestCreateGoalReplaysUnderTurnKey() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		first, err := e.goals.CreateGoal(business.WithTurnKey(ctx, "turn-1"), "alice", "Write", "book")
+		require.NoError(t, err)
+		again, err := e.goals.CreateGoal(business.WithTurnKey(ctx, "turn-1"), "alice", "Write", "book")
+		require.NoError(t, err, "a redelivered turn is not a title conflict")
+		require.Equal(t, first.GetID(), again.GetID())
+		require.Equal(t, "Write", again.Title)
+
+		list, err := e.goals.ListGoals(ctx, "alice", "")
+		require.NoError(t, err)
+		require.Len(t, list, 1)
+	})
+}
+
+func (s *Suite) TestProposeReplaysWithoutLLM() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		goal, err := e.goals.CreateGoal(ctx, "alice", "Write", "")
+		require.NoError(t, err)
+
+		first, err := e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", goal.GetID(), "go")
+		require.NoError(t, err)
+		again, err := e.coach.ProposeNextAction(business.WithTurnKey(ctx, "turn-1"), "alice", goal.GetID(), "go")
+		require.NoError(t, err)
+
+		require.Equal(t, 1, e.llm.calls, "the redelivery must not call the LLM")
+		require.Equal(t, first, again)
+		require.NotEmpty(t, again.TaskEventID)
+	})
+}
+
+func countType(events []*models.Event, eventType string) int {
+	n := 0
+	for _, ev := range events {
+		if ev.Type == eventType {
+			n++
+		}
+	}
+	return n
+}

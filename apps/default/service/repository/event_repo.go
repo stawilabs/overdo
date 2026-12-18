@@ -20,7 +20,8 @@ import (
 // checks) go to the primary so they never observe replica lag.
 type EventRepository interface {
 	// Append inserts the event. A concurrent writer that took the same
-	// (goal_id, seq) yields an error for which IsUniqueViolation is true.
+	// (goal_id, seq), or a repeated idempotency key, yields an error for which
+	// IsUniqueViolation is true.
 	Append(ctx context.Context, event *models.Event) error
 	// ListRecentByGoal returns the newest `limit` events in ascending seq order.
 	ListRecentByGoal(ctx context.Context, goalID string, limit int) ([]*models.Event, error)
@@ -29,6 +30,8 @@ type EventRepository interface {
 	// LatestByGoalAndType returns the newest event of the given type, or a not-found error.
 	LatestByGoalAndType(ctx context.Context, goalID, eventType string) (*models.Event, error)
 	NextSeq(ctx context.Context, goalID string) (int64, error)
+	// GetByIdempotencyKey returns the user's event stored under key, or a not-found error.
+	GetByIdempotencyKey(ctx context.Context, userID, key string) (*models.Event, error)
 	// CountByUserTypesSince counts a user's events of the given types created at or after since.
 	CountByUserTypesSince(ctx context.Context, userID string, types []string, since time.Time) (int64, error)
 }
@@ -89,6 +92,19 @@ func (r *eventRepository) LatestByGoalAndType(ctx context.Context, goalID, event
 		First(event)
 	if result.Error != nil {
 		return nil, fmt.Errorf("latest %s event: %w", eventType, result.Error)
+	}
+
+	return event, nil
+}
+
+func (r *eventRepository) GetByIdempotencyKey(ctx context.Context, userID, key string) (*models.Event, error) {
+	// Primary: a replay decision must not observe replica lag.
+	db := r.Pool().DB(ctx, false)
+
+	event := &models.Event{}
+	result := db.Where("user_id = ? AND idempotency_key = ? AND deleted_at IS NULL", userID, key).First(event)
+	if result.Error != nil {
+		return nil, fmt.Errorf("event by idempotency key: %w", result.Error)
 	}
 
 	return event, nil

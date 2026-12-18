@@ -2,6 +2,7 @@ package repository
 
 import (
 	"errors"
+	"strings"
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"gorm.io/gorm"
@@ -24,4 +25,17 @@ func IsUniqueViolation(err error) bool {
 	}
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == pgUniqueViolation
+}
+
+// IsUniqueViolationOn reports whether err violates the named unique constraint
+// or index, so callers can tell one unique index from another.
+func IsUniqueViolationOn(err error, constraint string) bool {
+	if err == nil {
+		return false
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code == pgUniqueViolation && pgErr.ConstraintName == constraint
+	}
+	return IsUniqueViolation(err) && strings.Contains(err.Error(), constraint)
 }
