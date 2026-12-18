@@ -1,8 +1,14 @@
 package conversation_test
 
 import (
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/pitabwire/frame/v3/config"
 	"github.com/pitabwire/util"
 	"github.com/stretchr/testify/require"
 
@@ -60,3 +66,101 @@ func TestSendRejectsInvalidMessageID(t *testing.T) {
 
 // The service config must satisfy what the notification client needs.
 var _ conversation.NotificationConfig = (*appconfig.Config)(nil)
+
+// Notification only accepts tokens issued for it, so the one token asked for
+// must name its audience, and it must be the one the call carries.
+func TestNotificationClientAuthenticatesOnceForNotification(t *testing.T) {
+	var (
+		mu            sync.Mutex
+		tokenRequests []url.Values
+		authHeaders   [][]string
+	)
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		_ = r.ParseForm()
+		tokenRequests = append(tokenRequests, r.PostForm)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"for ` + r.PostForm.Get("audience") +
+			`","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(tokens.Close)
+
+	fake := &fakeNotifier{}
+	inner := notifierHandler(fake)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Values("Authorization"))
+		mu.Unlock()
+		inner.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("OAUTH2_TOKEN_ENDPOINT_AUTH_METHOD", "client_secret_post")
+	t.Setenv("OAUTH2_SERVICE_CLIENT_ID", "overdo")
+	t.Setenv("OAUTH2_SERVICE_CLIENT_SECRET", "secret")
+	t.Setenv("OAUTH2_AUDIENCE_BASE_URL", "https://api.example.org")
+	cfg, err := config.FromEnv[appconfig.Config]()
+	require.NoError(t, err)
+	cfg.SetOIDCValue("token_endpoint", tokens.URL)
+	ctx := config.ToContext(t.Context(), &cfg)
+
+	client, err := conversation.NewNotificationClient(ctx, &cfg, srv.URL, 5*time.Second)
+	require.NoError(t, err)
+	m := conversation.NewMessenger(client, testRoutes, "chat")
+	require.NoError(t, m.Send(ctx, "user-1", "chat", msgOne, "hello"))
+	require.NoError(t, m.Send(ctx, "user-1", "chat", msgTwo, "again"))
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, fake.Sent(), 2)
+	require.Len(t, tokenRequests, 1, "one token, reused")
+	require.Equal(t, "https://api.example.org/notification", tokenRequests[0].Get("audience"))
+	require.Equal(t, "overdo", tokenRequests[0].Get("client_id"))
+	require.Equal(t, [][]string{
+		{"Bearer for https://api.example.org/notification"},
+		{"Bearer for https://api.example.org/notification"},
+	}, authHeaders)
+}
+
+// Production authenticates with a signed assertion and has no client secret.
+func TestNotificationClientNeedsNoSecretWithPrivateKeyJWT(t *testing.T) {
+	t.Setenv("OAUTH2_TOKEN_ENDPOINT_AUTH_METHOD", "private_key_jwt")
+	t.Setenv("OAUTH2_PRIVATE_JWT_KEY", `{"source":"url","signer_url":"https://signer.example.org/sign"}`)
+	t.Setenv("OAUTH2_SIGNER_API_KEY", "signer-key")
+	t.Setenv("OAUTH2_SERVICE_CLIENT_ID", "overdo")
+	t.Setenv("OAUTH2_SERVICE_CLIENT_SECRET", "")
+	t.Setenv("OAUTH2_AUDIENCE_BASE_URL", "https://api.example.org")
+	cfg, err := config.FromEnv[appconfig.Config]()
+	require.NoError(t, err)
+	cfg.SetOIDCValue("token_endpoint", "https://auth.example.org/token")
+
+	_, err = conversation.NewNotificationClient(t.Context(), &cfg, "https://notification.example.org", time.Second)
+	require.NoError(t, err)
+}
+
+func TestNotificationClientTimesOut(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-release }))
+	t.Cleanup(srv.Close)
+	t.Cleanup(func() { close(release) })
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"t","token_type":"Bearer","expires_in":3600}`))
+	}))
+	t.Cleanup(tokens.Close)
+
+	t.Setenv("OAUTH2_SERVICE_CLIENT_ID", "overdo")
+	t.Setenv("OAUTH2_SERVICE_CLIENT_SECRET", "secret")
+	t.Setenv("OAUTH2_AUDIENCE_BASE_URL", "https://api.example.org")
+	cfg, err := config.FromEnv[appconfig.Config]()
+	require.NoError(t, err)
+	cfg.SetOIDCValue("token_endpoint", tokens.URL)
+
+	client, err := conversation.NewNotificationClient(t.Context(), &cfg, srv.URL, 200*time.Millisecond)
+	require.NoError(t, err)
+	started := time.Now()
+	require.Error(t, conversation.NewMessenger(client, testRoutes, "chat").
+		Send(t.Context(), "user-1", "chat", msgOne, "hello"))
+	require.Less(t, time.Since(started), 5*time.Second)
+}

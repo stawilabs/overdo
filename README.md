@@ -57,7 +57,10 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 | Variable | Purpose |
 |---|---|
 | `NOTIFICATION_SERVICE_URI` | Notification service address (required) |
-| `OAUTH2_SERVICE_CLIENT_ID`, `OAUTH2_SERVICE_CLIENT_SECRET`, `OAUTH2_AUDIENCE_BASE_URL` | Client credentials for that service (required) |
+| `OAUTH2_SERVICE_CLIENT_ID`, `OAUTH2_AUDIENCE_BASE_URL` | Overdo's own client id, and the base URL of the audience it asks for (required) |
+| `OAUTH2_TOKEN_ENDPOINT_AUTH_METHOD` | How Overdo proves who it is: `private_key_jwt` in production; `client_secret_basic` (default) or `client_secret_post` elsewhere |
+| `OAUTH2_PRIVATE_JWT_KEY` | With `private_key_jwt`: where the signing key is, as JSON, such as `{"source":"workload_api"}`. No secret is needed |
+| `OAUTH2_SERVICE_CLIENT_SECRET` | Only with the two `client_secret` methods |
 | `NOTIFICATION_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
 | `CHANNEL_ROUTES`, `DEFAULT_CHANNEL` | Notification route per channel (`chat=overdo-chat`), and the fallback channel (`chat`) |
 | `QUEUE_CONVERSATION_INBOUND_URI` | Queue that the `overdo-in` route publishes to; `mem://` is refused in staging and production |

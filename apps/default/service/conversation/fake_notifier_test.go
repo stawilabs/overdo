@@ -38,15 +38,19 @@ func (f *fakeNotifier) Sent() []*notificationv1.Notification {
 	return append([]*notificationv1.Notification(nil), f.sent...)
 }
 
-// newFakeNotifier serves a fakeNotifier over HTTP and returns it with a client for it.
-func newFakeNotifier(t *testing.T) (*fakeNotifier, notificationv1connect.NotificationServiceClient) {
-	t.Helper()
-	fake := &fakeNotifier{}
+func notifierHandler(fake *fakeNotifier) http.Handler {
 	mux := http.NewServeMux()
 	server := connect.NewServer()
 	notificationv1connect.RegisterNotificationServiceHandler(server, fake)
 	connecthttp.Mount(mux, server)
-	srv := httptest.NewServer(mux)
+	return mux
+}
+
+// newFakeNotifier serves a fakeNotifier over HTTP and returns it with a client for it.
+func newFakeNotifier(t *testing.T) (*fakeNotifier, notificationv1connect.NotificationServiceClient) {
+	t.Helper()
+	fake := &fakeNotifier{}
+	srv := httptest.NewServer(notifierHandler(fake))
 	t.Cleanup(srv.Close)
 	client := notificationv1connect.NewNotificationServiceClient(
 		connect.NewClient(connecthttp.NewTransport(srv.Client(), srv.URL)))

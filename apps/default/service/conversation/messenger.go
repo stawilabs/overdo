@@ -14,8 +14,8 @@ import (
 	notificationv1 "buf.build/gen/go/antinvestor/notification/protocolbuffers/go/notification/v1"
 	"github.com/antinvestor/common/v3"
 	"github.com/antinvestor/common/v3/connection"
+	"github.com/antinvestor/common/v3/connection/options"
 	"github.com/antinvestor/common/v3/servicecatalog"
-	"github.com/pitabwire/frame/v3/client"
 	"github.com/rs/xid"
 )
 
@@ -100,9 +100,17 @@ func NewNotificationClient(
 	endpoint string,
 	timeout time.Duration,
 ) (notificationv1connect.NotificationServiceClient, error) {
-	httpClient := client.NewHTTPClient(ctx, client.WithHTTPTimeout(timeout))
 	return connection.NewServiceClient(ctx, cfg, common.ServiceTarget{
 		Endpoint:  endpoint,
 		ServiceID: servicecatalog.ServiceNotification,
-	}, notificationv1connect.NewNotificationServiceClient, common.WithHTTPClient(httpClient))
+	}, notificationv1connect.NewNotificationServiceClient, httpTimeout(timeout))
+}
+
+// httpTimeout sets the timeout of the HTTP client the service client builds.
+// Passing a ready-made Frame client instead would have it attach a second
+// token, without notification's audience, over the right one.
+type httpTimeout time.Duration
+
+func (h httpTimeout) Apply(o *common.DialSettings) {
+	o.HTTPDialOpts = append(o.HTTPDialOpts, options.WithHTTPTimeout(time.Duration(h)))
 }
