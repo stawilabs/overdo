@@ -15,7 +15,7 @@ import (
 
 const (
 	welcomeText      = "Hi! I'm Overdo. What's one goal you want real progress on?"
-	askTimezoneText  = " Where are you? I'll keep reminders to your daytime."
+	askTimezoneText  = " Where are you? I'll use it to suggest good times."
 	awaitingTimezone = "timezone"
 	// defaultTimezone is what preferences hold until a person sets one. It
 	// cannot be told apart from a chosen UTC there, so the conversation's

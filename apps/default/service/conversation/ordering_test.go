@@ -328,3 +328,59 @@ func (s *InboundSuite) TestShortOutagesAreRiddenOut() {
 		require.Less(t, time.Since(started), 5*time.Second, "a stopping service does not wait")
 	})
 }
+
+// On a channel Overdo cannot send on, the answer goes where the person was before.
+func (s *InboundSuite) TestUnknownChannelAnswersOnTheStoredOne() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		require.NoError(t, e.starter.Start(e.rest(), "alice", "Africa/Nairobi", "sms"))
+		n := message("m1", "alice", "help")
+		n.Type = "telegraph"
+		require.NoError(t, e.handler.Handle(e.ctx, headers(), body(t, n)))
+		sent := e.messenger.Sent()
+		require.Equal(t, "sms", sent[len(sent)-1].channel)
+	})
+}
+
+func (s *InboundSuite) TestResumingAGoalKeepsTheSilence() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.llm.answers(map[string]business.Intent{
+			"pause running":  {Kind: "pause", GoalRef: "Run"},
+			"resume running": {Kind: "resume", GoalRef: "Run"},
+		})
+		status := func() string {
+			conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+			require.NoError(t, err)
+			return conv.Status
+		}
+		e.say("alice", "pause running")
+		e.say("alice", "stop")
+		reply := e.say("alice", "resume running")
+		require.Contains(t, reply, "“Run” is active again.")
+		require.Contains(t, reply, "I still won't write to you first")
+		require.Equal(t, models.GoalStatusActive, e.onlyGoal().Status)
+		require.Equal(t, models.ConversationStopped, status(), "nobody asked for that to end")
+		e.say("alice", "resume")
+		require.Equal(t, models.ConversationActive, status())
+	})
+}
+
+// "Try again" would make the person answer, and record, the same review twice.
+func (s *InboundSuite) TestReviewIsSavedWithoutTheCoach() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Run")
+		e.llm.interpret = func(context.Context, *business.InterpretInput) (*business.Intent, error) {
+			e.llm.mu.Lock()
+			e.llm.down = true // from here on
+			e.llm.mu.Unlock()
+			return &business.Intent{Kind: "review_answer", Text: "mornings work"}, nil
+		}
+		reply := e.say("alice", "mornings work best for me")
+		require.Contains(t, reply, "your review is saved")
+		require.NotContains(t, reply, "try again")
+		require.Equal(t, models.TurnReplied, e.turn("auto-1").Status)
+		require.Equal(t, 1, e.countEvents(goal.GetID())[models.EventReviewCompleted])
+	})
+}

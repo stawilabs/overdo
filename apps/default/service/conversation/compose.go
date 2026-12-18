@@ -40,6 +40,9 @@ const (
 	resumedText       = "Good to have you back! I can write to you first again. " + askNextText
 	stoppedText       = "OK, I won't write to you first any more. Your goals are safe, and I'll still answer when you " +
 		"write. Say “resume” when you want me back."
+	reviewSavedText = "Thanks for looking back, your review is saved. I couldn't work out what to change just now: " +
+		"say “next” a bit later and we'll pick a step."
+	stillQuietText         = " I still won't write to you first; say just “resume” to change that."
 	connectCalendarText    = "Connecting a calendar isn't available here yet. We can still agree on times together: say “next”."
 	disconnectCalendarText = "Disconnecting a calendar isn't available here yet. Everything else works as usual."
 

@@ -347,7 +347,18 @@ func (h *inboundHandler) markApplied(
 
 // reply sends an applied turn's stored reply and closes the turn.
 func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
-	if err := h.Messenger.Send(ctx, turn.UserID, turn.Channel, turn.ReplyMessageID, turn.ReplyText); err != nil {
+	channel := turn.Channel
+	if channel == "" {
+		// The message came over a channel Overdo cannot send on.
+		conv, err := h.Conversations.Get(ctx, turn.UserID)
+		if err != nil && !repository.IsNotFound(err) {
+			return err
+		}
+		if conv != nil {
+			channel = conv.Channel
+		}
+	}
+	if err := h.Messenger.Send(ctx, turn.UserID, channel, turn.ReplyMessageID, turn.ReplyText); err != nil {
 		return fmt.Errorf("send reply: %w", err)
 	}
 	status := models.TurnReplied

@@ -136,8 +136,7 @@ func (p *plan) pickPausedGoal(r *request) {
 		p.GoalID = p.Intent.GoalRef
 		return
 	}
-	if r.conv.Status == models.ConversationStopped ||
-		(r.conv.PausedUntil != nil && r.conv.PausedUntil.After(r.now)) {
+	if r.quiet() {
 		return
 	}
 	switch paused := r.goalsWith(models.GoalStatusPaused); len(paused) {
@@ -148,6 +147,12 @@ func (p *plan) pickPausedGoal(r *request) {
 	default:
 		p.Ask, p.Awaiting = whichGoalText(paused), awaitingGoal
 	}
+}
+
+// quiet reports whether the person asked Overdo not to write first.
+func (r *request) quiet() bool {
+	return r.conv.Status == models.ConversationStopped ||
+		(r.conv.PausedUntil != nil && r.conv.PausedUntil.After(r.now))
 }
 
 func (r *request) goalsWith(status models.GoalStatus) []*models.Goal {
@@ -389,6 +394,9 @@ func (h *inboundHandler) review(ctx context.Context, r *request) (*outcome, erro
 	improvement, err := h.Reviews.SubmitReview(ctx, r.userID, r.plan.GoalID, &business.ReviewAnswers{
 		WhatToChange: truncate(answer, business.MaxMessageChars), Confidence: neutralConfidence,
 	})
+	if errors.Is(err, business.ErrReviewSaved) && ctx.Err() == nil {
+		return sayAbout(r.plan.GoalID, "", reviewSavedText), nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -445,20 +453,20 @@ func (h *inboundHandler) pause(ctx context.Context, r *request) (*outcome, error
 	return sayAbout("", "", text), nil
 }
 
-// resume lets Overdo write first again and, when the plan names a goal,
-// makes that goal active.
+// resume makes the plan's goal active or, without one, lets Overdo write first
+// again. Picking up a goal does not end a silence the person asked for.
 func (h *inboundHandler) resume(ctx context.Context, r *request) (*outcome, error) {
-	if err := h.Conversations.SetStatus(ctx, r.userID, models.ConversationActive, nil); err != nil {
-		return nil, err
-	}
 	if r.plan.GoalID == "" {
-		return say(resumedText), nil
+		return say(resumedText), h.Conversations.SetStatus(ctx, r.userID, models.ConversationActive, nil)
 	}
 	goal, err := h.Goals.TransitionGoal(ctx, r.userID, r.plan.GoalID, models.GoalStatusActive, "")
 	if err != nil {
 		return nil, err
 	}
 	lead := "“" + goal.Title + "” is active again."
+	if r.quiet() {
+		lead += stillQuietText
+	}
 	out, err := h.offerOpenTask(ctx, r, goal.GetID(), lead)
 	if err != nil || out != nil {
 		return out, err
