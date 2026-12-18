@@ -90,9 +90,9 @@ type fakeJobs struct {
 	err     error
 }
 
-func (f *fakeJobs) Fire(_ context.Context, id string, version uint) (string, error) {
+func (f *fakeJobs) QueueFire(_ context.Context, id string, version uint) error {
 	f.id, f.version = id, version
-	return "sent", f.err
+	return f.err
 }
 
 func (f *fakeJobs) Run(context.Context) (conversation.Report, error) {
@@ -147,18 +147,18 @@ func TestJobRequestsAndReplies(t *testing.T) {
 		rec := callJob(jobs, trustage, "/internal/checkins/fire", body)
 		require.Equal(t, want, rec.Code, body)
 		if want == http.StatusOK {
-			require.JSONEq(t, `{"result":"sent"}`, rec.Body.String())
+			require.JSONEq(t, `{"result":"queued"}`, rec.Body.String())
 			require.EqualValues(t, 7, jobs.version)
 		}
 	}
 	rec := callJob(&fakeJobs{}, trustage, "/internal/jobs/maintenance", "")
 	require.JSONEq(t, `{"deleted":3,"republished":2,"replanned":1}`, rec.Body.String())
 
-	// Trustage never repeats a call that got a 4xx.
+	// Trustage repeats a call at once only when it got a 502, 503 or 504.
 	for _, err := range []error{business.ErrNotFound, business.ErrConflict, errors.New("secret detail")} {
 		for _, path := range []string{"/internal/checkins/fire", "/internal/jobs/maintenance"} {
 			rec = callJob(&fakeJobs{err: err}, trustage, path, `{"checkin_id":"c1","version":7}`)
-			require.Equal(t, http.StatusInternalServerError, rec.Code)
+			require.Equal(t, http.StatusServiceUnavailable, rec.Code)
 			require.NotContains(t, rec.Body.String(), "secret")
 		}
 	}

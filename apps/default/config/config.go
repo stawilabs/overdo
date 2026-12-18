@@ -85,6 +85,9 @@ type Config struct {
 	// QueueCheckinIngestURI is the queue that hands planned check-ins to Trustage.
 	// Overdo both publishes to it and consumes it.
 	QueueCheckinIngestURI string `env:"QUEUE_CHECKIN_INGEST_URI" envDefault:"mem://overdo.checkins.ingest"`
+	// QueueJobsURI is the queue of Overdo's own work, such as check-ins to fire.
+	// Overdo both publishes to it and consumes it.
+	QueueJobsURI string `env:"QUEUE_JOBS_URI" envDefault:"mem://overdo.jobs"`
 	// JobCallers lists the service names that may call the job routes.
 	JobCallers []string `env:"JOB_CALLERS" envDefault:"service_trustage" envSeparator:","`
 
@@ -257,6 +260,10 @@ func (c *Config) validateConversations() []error {
 	if c.NotificationHTTPTimeout <= 0 {
 		errs = append(errs, errors.New("NOTIFICATION_HTTP_TIMEOUT must be positive"))
 	}
+	if c.NotificationHTTPTimeout > maxNotificationTimeout {
+		errs = append(errs, fmt.Errorf("NOTIFICATION_HTTP_TIMEOUT must be at most %s when conversations are enabled",
+			maxNotificationTimeout))
+	}
 	routes, err := c.ChannelRouteMap()
 	switch {
 	case err != nil:
@@ -276,8 +283,16 @@ func (c *Config) validateConversations() []error {
 			errs = append(errs, fmt.Errorf("CONVERSATION_PARTITIONS entry %q must be tenant/partition", p))
 		}
 	}
-	errs = append(errs, c.validateQueue("QUEUE_CONVERSATION_INBOUND_URI", c.QueueConversationInboundURI)...)
-	errs = append(errs, c.validateQueue("QUEUE_CHECKIN_INGEST_URI", c.QueueCheckinIngestURI)...)
+	for _, q := range []struct {
+		name, uri  string
+		minBackoff time.Duration
+	}{
+		{"QUEUE_CONVERSATION_INBOUND_URI", c.QueueConversationInboundURI, minQueueBackoff},
+		{"QUEUE_CHECKIN_INGEST_URI", c.QueueCheckinIngestURI, minQueueBackoff},
+		{"QUEUE_JOBS_URI", c.QueueJobsURI, minJobBackoff},
+	} {
+		errs = append(errs, c.validateQueue(q.name, q.uri, q.minBackoff)...)
+	}
 	if strings.TrimSpace(c.TrustageServiceURI) == "" {
 		errs = append(errs, errors.New("TRUSTAGE_SERVICE_URI is required when conversations are enabled"))
 	}
@@ -307,15 +322,31 @@ const turnLeaseMargin = 15 * time.Second
 // longer than ConversationTurnLease.
 const minQueueBackoff = 5 * time.Minute
 
-// validateQueue checks the queue that the variable name configures as uri.
-func (c *Config) validateQueue(name, uri string) []error {
+const (
+	// JobRetryFor is how long one delivery of a job goes on trying after its
+	// first try failed.
+	JobRetryFor = 20 * time.Second
+	// minJobBackoff is minQueueBackoff for the queue of jobs, which make no model
+	// calls.
+	minJobBackoff = time.Minute
+	// jobMargin is what the rest of two tries may take.
+	jobMargin = 10 * time.Second
+	// maxNotificationTimeout has a delivery end before minJobBackoff, also when
+	// the notification service times out: a try makes one call to it, and the last
+	// try starts JobRetryFor after the first at the latest.
+	maxNotificationTimeout = (minJobBackoff - JobRetryFor - jobMargin) / 2
+)
+
+// validateQueue checks the queue that the variable name configures as uri. Its
+// deliveries have to be at least minBackoff apart.
+func (c *Config) validateQueue(name, uri string, minBackoff time.Duration) []error {
 	switch uri = strings.TrimSpace(uri); {
 	case uri == "":
 		return []error{errors.New(name + " is required when conversations are enabled")}
 	case strings.HasPrefix(uri, "mem://") && c.inDeployedEnvironment():
 		return []error{errors.New(name + " must not be mem:// in staging or production")}
 	case strings.HasPrefix(uri, "nats://") && c.inDeployedEnvironment():
-		return validateNATS(name, uri)
+		return validateNATS(name, uri, minBackoff)
 	}
 	return nil
 }
@@ -324,7 +355,7 @@ func (c *Config) validateQueue(name, uri string) []error {
 // it outlives a restart, waits between deliveries, and never gives up. NATS
 // defaults to none of the first two. Errors leave out the URI, which may hold a
 // password.
-func validateNATS(name, uri string) []error {
+func validateNATS(name, uri string, minBackoff time.Duration) []error {
 	u, err := url.Parse(uri)
 	if err != nil {
 		return []error{errors.New(name + " is not a valid URI")}
@@ -344,9 +375,9 @@ func validateNATS(name, uri string) []error {
 		)
 	}
 	for _, wait := range strings.Split(q.Get("consumer_backoff"), ",") {
-		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minQueueBackoff {
+		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minBackoff {
 			errs = append(errs, fmt.Errorf(
-				"%s needs a consumer_backoff of at least %s at every step, such as 5m,15m,1h", name, minQueueBackoff))
+				"%s needs a consumer_backoff of at least %s at every step, such as 5m,15m,1h", name, minBackoff))
 			break
 		}
 	}

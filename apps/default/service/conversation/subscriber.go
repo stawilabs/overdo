@@ -34,3 +34,12 @@ func SubscriberOptions(uri string, worker queue.SubscribeWorker) []frame.Option 
 	}
 	return append(opts, frame.WithRegisterSubscriber(InboundQueue, uri, worker))
 }
+
+// ownQueueOptions register a queue that Overdo both publishes to and consumes.
+func ownQueueOptions(reference, uri string, worker queue.SubscribeWorker) []frame.Option {
+	uri = strings.TrimSpace(uri)
+	return []frame.Option{
+		frame.WithRegisterPublisher(reference, uri),
+		frame.WithRegisterSubscriber(reference, uri, worker),
+	}
+}

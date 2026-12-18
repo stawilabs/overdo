@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/client"
@@ -121,10 +122,12 @@ func main() {
 		frame.WithHTTPHandler(mux),
 	}
 	if cfg.ConversationsEnabled {
-		runtimeOpts = append(runtimeOpts, serveConversations(ctx, &cfg, repos, mux, conversation.InboundDeps{
+		deps := conversation.InboundDeps{
 			Goals: goalSvc, Coach: coachSvc, Reviews: reviewSvc, Preferences: prefsSvc, Interpreter: coach,
 			Planner: planner,
-		})...)
+		}
+		runtimeOpts = append(runtimeOpts,
+			serveConversations(ctx, &cfg, repos, svc.QueueManager(), mux, deps)...)
 	}
 	svc.Init(ctx, runtimeOpts...)
 
@@ -250,6 +253,7 @@ func serveConversations(
 	ctx context.Context,
 	cfg *appconfig.Config,
 	repos *repository.Repositories,
+	publisher conversation.Publisher,
 	mux *http.ServeMux,
 	deps conversation.InboundDeps,
 ) []frame.Option {
@@ -257,17 +261,20 @@ func serveConversations(
 	handlers.NewConversationHandler(conversation.NewStarter(
 		repos.Conversation, repos.State, deps.Preferences, deps.Messenger, deps.Routes, cfg.DefaultChannel,
 	)).RegisterRoutes(mux)
+	firer := conversation.NewFirer(conversation.FirerDeps{
+		Planner: deps.Planner, Goals: deps.Goals, Conversations: repos.Conversation, States: repos.State,
+		Usage: repos.LLMUsage, Messenger: deps.Messenger,
+	})
 	handlers.NewJobsHandler(
-		conversation.NewFirer(conversation.FirerDeps{
-			Planner: deps.Planner, Goals: deps.Goals, Conversations: repos.Conversation, States: repos.State,
-			Usage: repos.LLMUsage, Messenger: deps.Messenger,
-		}),
+		conversation.NewJobs(publisher),
 		conversation.NewMaintainer(conversation.MaintainerDeps{Planner: deps.Planner, Retention: repos.Retention}),
 		cfg.JobCallers,
 	).RegisterRoutes(mux)
-	return append(
+	return slices.Concat(
 		conversation.SubscriberOptions(cfg.QueueConversationInboundURI, conversation.NewInboundHandler(deps)),
-		conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, cfg, repos))...)
+		conversation.CheckinQueueOptions(cfg.QueueCheckinIngestURI, buildCheckinIngester(ctx, cfg, repos)),
+		conversation.JobQueueOptions(cfg.QueueJobsURI, conversation.NewJobWorker(firer)),
+	)
 }
 
 // buildConversations completes deps, which brings the services that messages act

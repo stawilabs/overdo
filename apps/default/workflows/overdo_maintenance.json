@@ -22,12 +22,6 @@
       "type": "call",
       "name": "Make one maintenance pass",
       "timeout": "5m",
-      "retry": {
-        "max_attempts": 3,
-        "initial_interval": "10s",
-        "backoff_coefficient": 2.0,
-        "max_interval": "2m"
-      },
       "call": {
         "action": "http.request",
         "input": {

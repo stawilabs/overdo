@@ -566,6 +566,7 @@ func (s *InboundSuite) TestOverdueReviewWaitsADay() {
 		review := e.planned(goalID, models.CheckinReviewDue)
 		require.WithinDuration(t, start.Add(aliceJitter()), review.DueAt, time.Second, "due just now")
 		require.NoError(t, e.repos.Checkin.CancelVersion(e.ctx, review.GetID(), review.Version))
+		e.now = time.Now().Add(time.Second) // however long that took
 		e.transition(goalID, models.GoalStatusPaused)
 		e.transition(goalID, models.GoalStatusActive)
 		tomorrow(e.planned(goalID, models.CheckinReviewDue))

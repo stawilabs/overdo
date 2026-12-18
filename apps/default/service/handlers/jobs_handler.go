@@ -13,9 +13,10 @@ import (
 	"stawi.org/overdo/apps/default/service/conversation"
 )
 
-// CheckinFirer handles the timer of one version of a check-in.
-type CheckinFirer interface {
-	Fire(ctx context.Context, checkinID string, version uint) (string, error)
+// JobQueue takes the work that a request starts.
+type JobQueue interface {
+	// QueueFire has one version of a check-in fired.
+	QueueFire(ctx context.Context, checkinID string, version uint) error
 }
 
 // MaintenanceRunner makes one maintenance pass.
@@ -23,17 +24,18 @@ type MaintenanceRunner interface {
 	Run(ctx context.Context) (conversation.Report, error)
 }
 
-// JobsHandler serves what Trustage calls. Trustage gives up on a 4xx and tries
-// again after a 5xx, so any failure of ours is a 500.
+// JobsHandler serves what Trustage calls. Trustage calls once. Only its HTTP
+// client repeats a request, at once and for a 502, 503 or 504, so any failure of
+// ours is a 503.
 type JobsHandler struct {
-	firer   CheckinFirer
+	jobs    JobQueue
 	upkeep  MaintenanceRunner
 	callers []string
 }
 
 // NewJobsHandler creates a jobs handler for the services named in callers.
-func NewJobsHandler(firer CheckinFirer, upkeep MaintenanceRunner, callers []string) *JobsHandler {
-	return &JobsHandler{firer: firer, upkeep: upkeep, callers: callers}
+func NewJobsHandler(jobs JobQueue, upkeep MaintenanceRunner, callers []string) *JobsHandler {
+	return &JobsHandler{jobs: jobs, upkeep: upkeep, callers: callers}
 }
 
 // RegisterRoutes registers the job routes on mux.
@@ -48,7 +50,7 @@ type fireRequest struct {
 	Version json.Number `json:"version"`
 }
 
-// Fire handles a check-in whose time has come.
+// Fire queues a check-in whose time has come.
 func (h *JobsHandler) Fire(w http.ResponseWriter, r *http.Request) {
 	if !h.allowed(w, r) {
 		return
@@ -62,14 +64,12 @@ func (h *JobsHandler) Fire(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "checkin_id and version are required")
 		return
 	}
-	result, err := h.firer.Fire(r.Context(), req.CheckinID, uint(version))
-	if err != nil {
-		util.Log(r.Context()).WithError(err).Error("could not fire a check-in", "checkin_id", req.CheckinID)
-		writeError(w, http.StatusInternalServerError, "internal error")
+	if err = h.jobs.QueueFire(r.Context(), req.CheckinID, uint(version)); err != nil {
+		util.Log(r.Context()).WithError(err).Error("could not queue a check-in", "checkin_id", req.CheckinID)
+		writeError(w, http.StatusServiceUnavailable, "try again")
 		return
 	}
-	util.Log(r.Context()).Info("check-in fired", "checkin_id", req.CheckinID, "version", version, "result", result)
-	writeJSON(w, http.StatusOK, map[string]string{"result": result})
+	writeJSON(w, http.StatusOK, map[string]string{"result": "queued"})
 }
 
 // Maintain makes one maintenance pass.
@@ -80,7 +80,7 @@ func (h *JobsHandler) Maintain(w http.ResponseWriter, r *http.Request) {
 	report, err := h.upkeep.Run(r.Context())
 	if err != nil {
 		util.Log(r.Context()).WithError(err).Error("maintenance failed")
-		writeError(w, http.StatusInternalServerError, "internal error")
+		writeError(w, http.StatusServiceUnavailable, "try again")
 		return
 	}
 	writeJSON(w, http.StatusOK, report)

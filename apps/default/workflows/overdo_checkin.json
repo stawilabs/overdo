@@ -1,14 +1,13 @@
 {
   "version": "1.2",
   "name": "overdo_checkin",
-  "description": "Keeps the time of one scheduled version of an Overdo check-in: waits until due_at and tells Overdo once. Overdo decides then whether there is still something to say; a check-in that has to wait longer is another event, so an instance never loops.",
+  "description": "Keeps the time of one scheduled version of an Overdo check-in: waits until due_at and tells Overdo once. Overdo decides then whether there is still something to say; a check-in that has to wait longer is another event, so an instance never loops. The call is made once: Trustage does not act on retry and on_failure yet, so there are none. When Overdo cannot be reached, its maintenance sets a new timer.",
   "input": {
     "checkin_id": "the check-in",
     "version": "which schedule of it this is; Overdo ignores all but the current one",
     "due_at": "RFC 3339 timestamp"
   },
   "config": {
-    "terminal_states": ["stalled"],
     "owner": "overdo"
   },
   "triggers": [
@@ -37,7 +36,7 @@
     {
       "id": "firing",
       "type": "sequence",
-      "name": "FIRING: Overdo sends it, sets another timer, or finds it out of date",
+      "name": "FIRING: Overdo puts it on its own queue, which keeps it until it is done",
       "sequence": {
         "steps": [
           {
@@ -54,39 +53,6 @@
                 "body": {
                   "checkin_id": "{{ payload.checkin_id }}",
                   "version": "{{ payload.version }}"
-                }
-              }
-            },
-            "retry": {
-              "max_attempts": 5,
-              "initial_interval": "5s",
-              "backoff_coefficient": 2.0,
-              "max_interval": "5m"
-            },
-            "on_success": "end",
-            "on_failure": "stalled"
-          }
-        ]
-      }
-    },
-    {
-      "id": "stalled",
-      "type": "sequence",
-      "name": "STALLED (terminal): Overdo could not be told; its maintenance sets a new timer an hour after the check-in was due",
-      "sequence": {
-        "steps": [
-          {
-            "id": "stalled_record",
-            "type": "call",
-            "call": {
-              "action": "log.entry",
-              "input": {
-                "level": "error",
-                "message": "overdo check-in stalled: firing failed after retries",
-                "data": {
-                  "checkin_id": "{{ payload.checkin_id }}",
-                  "version": "{{ payload.version }}",
-                  "instance_id": "{{ metadata.instance_id }}"
                 }
               }
             },

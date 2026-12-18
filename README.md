@@ -68,6 +68,7 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 | `TRUSTAGE_HTTP_TIMEOUT` | Timeout of each call to it (`10s`) |
 | `TRUSTAGE_CALLBACK_ENDPOINT` | For `setup`: the address Trustage calls Overdo at. Defaults to `OAUTH2_RESOURCE_AUDIENCE` when that is an address |
 | `QUEUE_CHECKIN_INGEST_URI` | Overdo's own queue of check-ins to hand to Trustage, which it publishes to and consumes; same rules as the inbound queue |
+| `QUEUE_JOBS_URI` | Overdo's own queue of work to do, such as check-ins to fire, which it publishes to and consumes; see below |
 | `JOB_CALLERS` | Service names whose tokens may call `/internal/checkins/fire` and `/internal/jobs/maintenance` (`service_trustage`); everyone else gets 403 |
 | `CONVERSATION_PARTITIONS` | `<tenant>/<partition>` pairs messages are accepted from; others are dropped |
 | `CONVERSATION_INBOUND_LIMIT`, `CONVERSATION_INBOUND_WINDOW` | Messages per person per window (`20` per `10m`) |
@@ -101,8 +102,17 @@ quiet, the end of a pause. Each one is a row, and its time is kept by Trustage, 
 nats://nats:4222?jetstream=true&subject=overdo.checkins.ingest&stream_name=OVERDO_CHECKINS&stream_subjects=overdo.checkins.ingest&stream_retention=workqueue&consumer_durable_name=overdo_checkins_ingest&consumer_filter_subject=overdo.checkins.ingest&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1
 ```
 
-When the time has come, Trustage calls `POST /internal/checkins/fire`, and Overdo sends the message, sets a later timer, or
-drops it. Overdo writes first only between 8:00 and 20:00 where the person is and at most three times a day; the start
+When the time has come, Trustage calls `POST /internal/checkins/fire`. Trustage calls once and does not act on a workflow's
+`retry`, so Overdo only puts the check-in on a queue of its own and answers `{"result":"queued"}`:
+
+```text
+nats://nats:4222?jetstream=true&subject=overdo.jobs&stream_name=OVERDO_JOBS&stream_subjects=overdo.jobs&stream_retention=workqueue&consumer_durable_name=overdo_jobs&consumer_filter_subject=overdo.jobs&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=1m,5m,15m,1h&consumer_max_deliver=-1
+```
+
+This queue follows the rules of the inbound queue, but its `consumer_backoff` steps may be as short as a minute: one
+delivery goes on for at most 50 seconds, which is also why `NOTIFICATION_HTTP_TIMEOUT` may not exceed 15 seconds.
+
+From there Overdo sends the message, sets a later timer, or drops it. Overdo writes first only between 8:00 and 20:00 where the person is and at most three times a day; the start
 of an agreed block and the end of a pause come at the time the person chose. Once an hour Trustage calls
 `POST /internal/jobs/maintenance`, which hands on check-ins that got lost, plans missing ones, and deletes messages,
 finished check-ins and usage counts older than 30 days. The metric `overdo_retention_backlog` is what a pass left over.

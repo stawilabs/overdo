@@ -40,6 +40,7 @@ func TestValidateConversations(t *testing.T) {
 		QueueConversationInboundURI: "mem://x", ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
 		TrustageServiceURI:     "https://trustage", TrustageHTTPTimeout: 1, QueueCheckinIngestURI: durableURI,
+		QueueJobsURI: durableURI,
 	}
 	require.NoError(t, cfg.ValidateRuntime())
 
@@ -80,6 +81,7 @@ func TestDeployedQueuesKeepMessages(t *testing.T) {
 	set := map[string]func(*Config, string){
 		"QUEUE_CONVERSATION_INBOUND_URI": func(c *Config, uri string) { c.QueueConversationInboundURI = uri },
 		"QUEUE_CHECKIN_INGEST_URI":       func(c *Config, uri string) { c.QueueCheckinIngestURI = uri },
+		"QUEUE_JOBS_URI":                 func(c *Config, uri string) { c.QueueJobsURI = uri },
 	}
 	for name, tt := range map[string]struct{ old, new, want string }{
 		"plain nats":       {"jetstream=true&", "", "jetstream=true"},
@@ -87,7 +89,7 @@ func TestDeployedQueuesKeepMessages(t *testing.T) {
 		"ephemeral":        {"&consumer_durable_name=overdo", "", "consumer_durable_name"},
 		"no backoff":       {"&consumer_backoff=5m,15m,1h", "", "consumer_backoff"},
 		"short first wait": {"5m,", "30s,", "consumer_backoff"},
-		"short later wait": {"15m", "1m", "consumer_backoff"},
+		"short later wait": {"15m", "50s", "consumer_backoff"},
 		"not a duration":   {"15m", "soon", "consumer_backoff"},
 		"default limit":    {"&consumer_max_deliver=-1", "", "consumer_max_deliver=-1"},
 		"a limit":          {"max_deliver=-1", "max_deliver=10", "consumer_max_deliver=-1"},
@@ -109,6 +111,24 @@ func TestDeployedQueuesKeepMessages(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A job is a short piece of work, so it may come back sooner than a message.
+func TestJobsMayComeBackAfterAMinute(t *testing.T) {
+	cfg := conversationsConfig()
+	cfg.ServiceEnvironment = "production"
+	sooner := strings.Replace(durableURI, "=5m,", "=1m,5m,", 1)
+	cfg.QueueJobsURI = sooner
+	require.NoError(t, cfg.ValidateRuntime())
+	cfg.QueueCheckinIngestURI = sooner
+	require.ErrorContains(t, cfg.ValidateRuntime(), "QUEUE_CHECKIN_INGEST_URI needs a consumer_backoff of at least 5m")
+
+	// All tries of a fire have to fit in that minute, or it would run twice.
+	cfg = conversationsConfig()
+	cfg.NotificationHTTPTimeout = 15 * time.Second
+	require.NoError(t, cfg.ValidateRuntime())
+	cfg.NotificationHTTPTimeout++
+	require.ErrorContains(t, cfg.ValidateRuntime(), "NOTIFICATION_HTTP_TIMEOUT must be at most 15s")
 }
 
 func TestCheckinsRequireTrustage(t *testing.T) {
@@ -135,9 +155,10 @@ func TestDocumentedQueueURIsAreAccepted(t *testing.T) {
 	cfg := conversationsConfig()
 	cfg.ServiceEnvironment = "production"
 	uris := regexp.MustCompile(`nats://\w\S+`).FindAllString(string(readme), -1)
-	require.Len(t, uris, 2)
-	cfg.QueueConversationInboundURI, cfg.QueueCheckinIngestURI = uris[0], uris[1]
+	require.Len(t, uris, 3)
+	cfg.QueueConversationInboundURI, cfg.QueueCheckinIngestURI, cfg.QueueJobsURI = uris[0], uris[1], uris[2]
 	require.Contains(t, uris[1], "subject=overdo.checkins.ingest&")
+	require.Contains(t, uris[2], "subject=overdo.jobs&")
 	require.NoError(t, cfg.ValidateRuntime())
 }
 
@@ -178,6 +199,7 @@ func conversationsConfig() Config {
 		QueueConversationInboundURI: durableURI, ConversationInboundLimit: 20, ConversationInboundWindow: 1,
 		ConversationPartitions: []string{"t/p"},
 		TrustageServiceURI:     "https://trustage", TrustageHTTPTimeout: 1, QueueCheckinIngestURI: durableURI,
+		QueueJobsURI: durableURI,
 	}
 }
 

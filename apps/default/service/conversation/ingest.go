@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/pitabwire/frame/v3"
@@ -79,9 +78,5 @@ func (w *checkinIngester) ingest(ctx context.Context, timer CheckinTimer) error 
 // CheckinQueueOptions register the check-in queue at uri, which the planner
 // publishes to, and worker on it.
 func CheckinQueueOptions(uri string, worker queue.SubscribeWorker) []frame.Option {
-	uri = strings.TrimSpace(uri)
-	return []frame.Option{
-		frame.WithRegisterPublisher(CheckinQueue, uri),
-		frame.WithRegisterSubscriber(CheckinQueue, uri, worker),
-	}
+	return ownQueueOptions(CheckinQueue, uri, worker)
 }
