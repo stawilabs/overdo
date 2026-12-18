@@ -65,8 +65,11 @@ func CalendarQueueOptions(uri string, worker queue.SubscribeWorker) []frame.Opti
 // Handle implements queue.SubscribeWorker.
 func (w *bookingWorker) Handle(ctx context.Context, _ map[string]string, body []byte) error {
 	var op business.CalendarOp
-	if err := json.Unmarshal(body, &op); err != nil || op.GoalID == "" {
+	if err := json.Unmarshal(body, &op); err != nil || op.GoalID+op.LinkID == "" {
 		return fmt.Errorf("calendar work: %w", queue.ErrDecode)
+	}
+	if op.LinkID != "" {
+		return retry(ctx, w.RetryFor, op.LinkID, func() error { return w.tellConnected(ctx, op.LinkID) })
 	}
 	return retry(ctx, w.RetryFor, op.GoalID, func() error { return w.sync(ctx, op.GoalID) })
 }

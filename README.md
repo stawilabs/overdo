@@ -157,7 +157,7 @@ as the service.
   `workflow_view` and `workflow_manage` in Trustage there.
 
 With `CALENDAR_PUBLIC_URL`, "connect my calendar" gets a link to `/calendar/start`. It works once, for ten minutes, and only
-in the browser that opened it. The provider sends the person back to `/calendar/callback`, so register
+in the browser that opened it. Using one ends the person's other links, and so does disconnecting. The provider sends the person back to `/calendar/callback`, so register
 `CALENDAR_PUBLIC_URL` + `/callback` as a redirect URI there. These two paths are the only ones that need no token. Their
 addresses carry secrets: whatever is in front of Overdo must not log the query of either.
 

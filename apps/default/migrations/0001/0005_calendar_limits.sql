@@ -12,7 +12,13 @@ SET LOCAL statement_timeout = '30s';
 -- around it.
 ALTER TABLE oauth_tokens
     ADD COLUMN IF NOT EXISTS status          VARCHAR(20) NOT NULL DEFAULT 'active',
-    ADD COLUMN IF NOT EXISTS next_allowed_at TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01 00:00:00+00';
+    ADD COLUMN IF NOT EXISTS next_allowed_at TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01 00:00:00+00',
+    -- pending_connect_id is the one attempt to connect that may still store its tokens;
+    -- disconnecting clears it. connect_id is the attempt that stored the present ones,
+    -- and account is what the provider called the calendar then.
+    ADD COLUMN IF NOT EXISTS pending_connect_id VARCHAR(50)  NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS connect_id         VARCHAR(50)  NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS account            VARCHAR(400) NOT NULL DEFAULT '';
 
 -- accepted_event_id is the acceptance an entry is for, reason and next_slot say what
 -- became of one without an event, and settled_at when the person was told.

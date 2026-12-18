@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS calendar_start_tokens (
     user_id       VARCHAR(50)  NOT NULL,
     provider      VARCHAR(20)  NOT NULL,
     expires_at    TIMESTAMPTZ  NOT NULL,
-    -- used_at is when a calendar was connected with it, which works once.
+    -- used_at is when somebody came back with it, which works once, or when it was
+    -- ended: by using another link of the same person, or by disconnecting.
     used_at       TIMESTAMPTZ,
     created_at    TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
     modified_at   TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
@@ -20,4 +21,5 @@ CREATE TABLE IF NOT EXISTS calendar_start_tokens (
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS calendar_start_tokens_hash_uq ON calendar_start_tokens (token_hash);
+CREATE INDEX IF NOT EXISTS calendar_start_tokens_user_idx ON calendar_start_tokens (user_id) WHERE used_at IS NULL;
 CREATE INDEX IF NOT EXISTS calendar_start_tokens_expires_idx ON calendar_start_tokens (expires_at);

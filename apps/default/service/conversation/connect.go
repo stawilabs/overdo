@@ -1,11 +1,11 @@
 package conversation
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/pitabwire/util"
 
@@ -14,18 +14,9 @@ import (
 	"stawi.org/overdo/apps/default/service/repository"
 )
 
-// connectedRetryFor is how long the browser waits for the message about a new
-// connection to be accepted.
-const connectedRetryFor = 10 * time.Second
-
 // CalendarConnector connects a calendar in the browser, with a link from the
-// conversation, and says so in the conversation.
-type CalendarConnector struct {
-	*business.CalendarService
-
-	Conversations repository.ConversationRepository
-	Messenger     Messenger
-}
+// conversation. The worker on the calendar queue says so in the conversation.
+type CalendarConnector struct{ *business.CalendarService }
 
 // Finish connects the calendar that code is for, if state and secret belong to a
 // link that was not used yet. It returns what the provider calls the calendar.
@@ -34,31 +25,36 @@ func (c *CalendarConnector) Finish(ctx context.Context, state, secret, code stri
 	if err != nil {
 		return "", err
 	}
-	ctx = actAs(ctx, link.UserID, link.TenantID, link.PartitionID)
-	account, err := c.ConnectLink(ctx, link, code)
-	if err != nil {
-		return "", err
-	}
-	// Whoever owns the conversation learns of it, even if someone else did it.
-	if err = retry(ctx, connectedRetryFor, link.GetID(), func() error {
-		return c.tell(ctx, link, account)
-	}); err != nil {
-		util.Log(ctx).WithError(err).Error("could not tell a person that a calendar was connected")
-	}
-	return account, nil
+	return c.ConnectLink(actAs(ctx, link.UserID, link.TenantID, link.PartitionID), link, code)
 }
 
-func (c *CalendarConnector) tell(ctx context.Context, link *models.CalendarStartToken, account string) error {
-	conv, err := c.Conversations.Get(ctx, link.UserID)
+// tellConnected tells a person that a calendar was connected with a link of theirs,
+// once it was. Someone else may have done it, so this also goes to those who do not
+// want to be written to first.
+func (w *bookingWorker) tellConnected(ctx context.Context, linkID string) error {
+	link, err := w.Calendar.Link(ctx, linkID)
+	if repository.IsNotFound(err) || w.Conversations == nil {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
-	if account == "" {
-		account = "your " + ProviderName(link.Provider)
+	ctx = actAs(ctx, link.UserID, link.TenantID, link.PartitionID)
+	connection, err := w.Calendar.LinkOutcome(ctx, link)
+	if err != nil || connection == nil {
+		return err
+	}
+	conv, err := w.Conversations.Get(ctx, link.UserID)
+	if repository.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
 	}
 	// The link's id is a message id that belongs to this message only.
-	err = c.Messenger.Send(ctx, link.UserID, conv.Channel, link.GetID(), "",
-		"Connected "+account+" — reply 'disconnect' if that wasn't you.")
+	err = w.Messenger.Send(ctx, link.UserID, conv.Channel, link.GetID(), "",
+		"Connected "+cmp.Or(connection.Account, "your "+ProviderName(link.Provider))+
+			" — reply 'disconnect' if that wasn't you.")
 	if errors.Is(err, ErrRefused) {
 		util.Log(ctx).WithError(err).Error("the message about a connected calendar was refused")
 		return nil

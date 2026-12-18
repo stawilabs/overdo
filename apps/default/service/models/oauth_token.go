@@ -21,6 +21,13 @@ type OAuthToken struct {
 	Status string `gorm:"column:status;not null;default:active"`
 	// NextAllowedAt is when the provider may next be called for this connection.
 	NextAllowedAt time.Time `gorm:"column:next_allowed_at;not null;default:'1970-01-01 00:00:00+00'"`
+
+	// PendingConnectID is the attempt to connect that may still store its tokens.
+	PendingConnectID string `gorm:"column:pending_connect_id;not null;default:''"`
+	// ConnectID is the attempt that the stored tokens came from, and Account what the
+	// provider called the calendar.
+	ConnectID string `gorm:"column:connect_id;not null;default:''"`
+	Account   string `gorm:"column:account;not null;default:''"`
 }
 
 // The statuses of a calendar connection.

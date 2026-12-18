@@ -16,6 +16,8 @@ const (
 	columnAccessToken   = "access_token"
 	columnRefreshToken  = "refresh_token"
 	columnNextAllowedAt = "next_allowed_at"
+
+	columnPendingConnectID = "pending_connect_id"
 )
 
 // OAuthTokenRepository keeps people's calendar connections: one row for each person
@@ -27,15 +29,22 @@ type OAuthTokenRepository interface {
 		userID string,
 		provider models.CalendarProvider,
 	) (*models.OAuthToken, error)
-	// Prepare makes sure there is a row, so that calls can be reserved before there
-	// are tokens.
-	Prepare(ctx context.Context, userID string, provider models.CalendarProvider) error
-	// SaveTokens stores token's sealed tokens and makes the connection active. With a
-	// replaces it does so only while that is the stored refresh token, and reports
-	// whether it did: another refresh, or a new connection, may have come first.
+	// Prepare begins the attempt connectID to connect, in place of any other. It makes
+	// sure there is a row, so that calls can be reserved before there are tokens.
+	Prepare(ctx context.Context, userID string, provider models.CalendarProvider, connectID string) error
+	// Connect stores the sealed tokens and account of token, makes the connection
+	// active and the one that the person uses, all or nothing. It does so only while
+	// token's ConnectID is the pending attempt, and reports whether it was.
+	Connect(ctx context.Context, token *models.OAuthToken) (bool, error)
+	// Abandon makes sure that the attempt connectID, or with "" any attempt of the
+	// person, stores nothing any more. It reports whether there was one to stop.
+	Abandon(ctx context.Context, userID, connectID string) (bool, error)
+	// SaveTokens stores token's sealed tokens and makes the connection active, while
+	// replaces is the stored refresh token. It reports whether it was: another refresh,
+	// or a new connection, may have come first.
 	SaveTokens(ctx context.Context, token *models.OAuthToken, replaces string) (bool, error)
 	// End gives the connection a status that is not active and deletes its tokens.
-	// refreshToken has the meaning of replaces in SaveTokens.
+	// With a refreshToken it does so only while that is the stored one.
 	End(ctx context.Context, userID string, provider models.CalendarProvider, status, refreshToken string) (bool, error)
 
 	// ReserveCall takes the right to call provider for userID at now, and reports
@@ -77,7 +86,12 @@ func (r *oauthTokenRepository) GetByUserAndProvider(
 	return token, nil
 }
 
-func (r *oauthTokenRepository) Prepare(ctx context.Context, userID string, provider models.CalendarProvider) error {
+func (r *oauthTokenRepository) Prepare(
+	ctx context.Context,
+	userID string,
+	provider models.CalendarProvider,
+	connectID string,
+) error {
 	err := r.pool.DB(ctx, false).Clauses(clause.OnConflict{DoNothing: true}).Create(&models.OAuthToken{
 		UserID: userID, Provider: provider, Status: models.ConnectionConnecting,
 		ExpiresAt: time.Unix(0, 0), NextAllowedAt: time.Unix(0, 0),
@@ -85,7 +99,50 @@ func (r *oauthTokenRepository) Prepare(ctx context.Context, userID string, provi
 	if err != nil {
 		return fmt.Errorf("prepare calendar connection: %w", err)
 	}
-	return nil
+	_, err = r.change(ctx, userID, provider, "", map[string]any{columnPendingConnectID: connectID})
+	return err
+}
+
+func (r *oauthTokenRepository) Connect(ctx context.Context, token *models.OAuthToken) (bool, error) {
+	now, connected := time.Now(), false
+	err := r.pool.DB(ctx, false).Transaction(func(tx *gorm.DB) error {
+		res := tx.Table(models.OAuthToken{}.TableName()).
+			Where("user_id = ? AND provider = ? AND pending_connect_id = ? AND deleted_at IS NULL",
+				token.UserID, token.Provider, token.ConnectID).
+			Updates(map[string]any{
+				columnStatus: models.ConnectionActive, columnAccessToken: token.AccessToken,
+				columnRefreshToken: token.RefreshToken, "token_type": token.TokenType, "expires_at": token.ExpiresAt,
+				columnPendingConnectID: "", "connect_id": token.ConnectID, "account": token.Account,
+				columnModifiedAt: now,
+			})
+		if connected = res.RowsAffected == 1; res.Error != nil || !connected {
+			return res.Error
+		}
+		// The main calendar: one that was chosen before may be another account's.
+		return tx.Table(models.UserPreferences{}.TableName()).
+			Where("user_id = ? AND deleted_at IS NULL", token.UserID).
+			Updates(map[string]any{
+				"calendar_provider": token.Provider, "calendar_id": "", columnModifiedAt: now,
+				"version": gorm.Expr("version + 1"),
+			}).Error
+	})
+	if err != nil {
+		return false, fmt.Errorf("store calendar connection: %w", err)
+	}
+	return connected, nil
+}
+
+func (r *oauthTokenRepository) Abandon(ctx context.Context, userID, connectID string) (bool, error) {
+	rows := r.pool.DB(ctx, false).Table(models.OAuthToken{}.TableName()).
+		Where("user_id = ? AND pending_connect_id <> '' AND deleted_at IS NULL", userID)
+	if connectID != "" {
+		rows = rows.Where("pending_connect_id = ?", connectID)
+	}
+	res := rows.Updates(map[string]any{columnPendingConnectID: "", columnModifiedAt: time.Now()})
+	if res.Error != nil {
+		return false, fmt.Errorf("abandon connecting a calendar: %w", res.Error)
+	}
+	return res.RowsAffected > 0, nil
 }
 
 func (r *oauthTokenRepository) SaveTokens(
@@ -109,7 +166,7 @@ func (r *oauthTokenRepository) End(
 	status, refreshToken string,
 ) (bool, error) {
 	return r.change(ctx, userID, provider, refreshToken, map[string]any{
-		columnStatus: status, columnAccessToken: "", columnRefreshToken: "",
+		columnStatus: status, columnAccessToken: "", columnRefreshToken: "", "account": "",
 	})
 }
 

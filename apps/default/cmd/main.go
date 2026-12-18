@@ -245,9 +245,8 @@ func serveCalendarPages(
 	if deps.Calendar == nil || cfg.CalendarPublicURL == "" {
 		return nil
 	}
-	pages, err := handlers.NewCalendarBrowserHandler(&conversation.CalendarConnector{
-		CalendarService: deps.Calendar, Conversations: deps.Conversations, Messenger: deps.Messenger,
-	}, cfg.CalendarPublicURL)
+	connector := &conversation.CalendarConnector{CalendarService: deps.Calendar}
+	pages, err := handlers.NewCalendarBrowserHandler(connector, cfg.CalendarPublicURL)
 	if err != nil {
 		util.Log(ctx).WithError(err).Fatal("invalid calendar address")
 	}

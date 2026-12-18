@@ -3,6 +3,7 @@ package handlers
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -41,6 +42,8 @@ type fakeAccount struct {
 	name  string
 	codes []string
 	fail  error
+	// during runs while a code is exchanged.
+	during func()
 }
 
 func (f *fakeAccount) GetAuthURL(state, redirectURI string) string {
@@ -49,6 +52,9 @@ func (f *fakeAccount) GetAuthURL(state, redirectURI string) string {
 
 func (f *fakeAccount) ExchangeCode(_ context.Context, code, redirectURI string) (*calendar.OAuthTokens, error) {
 	f.codes = append(f.codes, code+" "+redirectURI)
+	if f.during != nil {
+		f.during()
+	}
 	return &calendar.OAuthTokens{AccessToken: "a", RefreshToken: "r", ExpiresAt: time.Now().Add(time.Hour)}, f.fail
 }
 
@@ -82,6 +88,42 @@ func (m *fakeMessenger) SendTemplate(context.Context, string, string, string, st
 	return errors.New("not expected")
 }
 
+// opsQueue keeps what is published.
+type opsQueue struct {
+	err    error
+	bodies [][]byte
+}
+
+func (q *opsQueue) Publish(_ context.Context, _ string, payload any, _ ...map[string]string) error {
+	if q.err != nil {
+		return q.err
+	}
+	raw, err := json.Marshal(payload)
+	q.bodies = append(q.bodies, raw)
+	return err
+}
+
+// hookedConnections runs a hook around storing a connection.
+type hookedConnections struct {
+	repository.OAuthTokenRepository
+
+	before func() error
+	after  func()
+}
+
+func (c *hookedConnections) Connect(ctx context.Context, token *models.OAuthToken) (bool, error) {
+	if c.before != nil {
+		if err := c.before(); err != nil {
+			return false, err
+		}
+	}
+	ok, err := c.OAuthTokenRepository.Connect(ctx, token)
+	if c.after != nil {
+		c.after()
+	}
+	return ok, err
+}
+
 // browserEnv is alice's conversation and the pages that connect her calendar.
 type browserEnv struct {
 	t         *testing.T
@@ -89,6 +131,8 @@ type browserEnv struct {
 	repos     *repository.Repositories
 	provider  *fakeAccount
 	messenger *fakeMessenger
+	queue     *opsQueue
+	conns     *hookedConnections
 	cal       *business.CalendarService
 	mux       *http.ServeMux
 	now       time.Time
@@ -130,11 +174,13 @@ func (s *BrowserSuite) run(fn func(t *testing.T, e *browserEnv)) {
 
 		e := &browserEnv{
 			t: t, ctx: ctx, provider: &fakeAccount{name: "alice@example.com"}, messenger: &fakeMessenger{},
+			queue: &opsQueue{},
 			repos: repository.NewRepositories(ctx, dbPool, svc.WorkManager()),
 			mux:   http.NewServeMux(), now: time.Now(),
 		}
+		e.conns = &hookedConnections{OAuthTokenRepository: e.repos.OAuthToken}
 		e.cal = business.NewCalendarService(business.CalendarDeps{
-			Connections: e.repos.OAuthToken, Preferences: e.repos.UserPreferences, StartTokens: e.repos.StartToken,
+			Connections: e.conns, Queue: e.queue, Preferences: e.repos.UserPreferences, StartTokens: e.repos.StartToken,
 			Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 				models.CalendarProviderGoogle: e.provider,
 			},
@@ -145,9 +191,7 @@ func (s *BrowserSuite) run(fn func(t *testing.T, e *browserEnv)) {
 		conv := &models.Conversation{UserID: "alice", Channel: "chat", Status: models.ConversationActive}
 		conv.TenantID, conv.PartitionID = "tenant", "partition"
 		require.NoError(t, e.repos.Conversation.Upsert(ctx, conv))
-		pages, err := NewCalendarBrowserHandler(&conversation.CalendarConnector{
-			CalendarService: e.cal, Conversations: e.repos.Conversation, Messenger: e.messenger,
-		}, publicURL)
+		pages, err := NewCalendarBrowserHandler(&conversation.CalendarConnector{CalendarService: e.cal}, publicURL)
 		require.NoError(t, err)
 		pages.RegisterRoutes(e.mux)
 		fn(t, e)
@@ -212,6 +256,22 @@ func (e *browserEnv) connected() bool {
 		require.True(e.t, repository.IsNotFound(err))
 	}
 	return err == nil
+}
+
+// work delivers what is queued; what fails stays there.
+func (e *browserEnv) work() error {
+	e.t.Helper()
+	worker := conversation.NewBookingWorker(conversation.BookingDeps{
+		Calendar: e.cal, Goals: e.repos.Goal, Conversations: e.repos.Conversation, States: e.repos.State,
+		Messenger: e.messenger, RetryFor: time.Nanosecond,
+	})
+	for len(e.queue.bodies) > 0 {
+		if err := worker.Handle(e.ctx, nil, e.queue.bodies[0]); err != nil {
+			return err
+		}
+		e.queue.bodies = e.queue.bodies[1:]
+	}
+	return nil
 }
 
 func bodyOf(t *testing.T, resp *http.Response) string {
@@ -313,13 +373,18 @@ func (s *BrowserSuite) TestExpiredStartLink() {
 
 func (s *BrowserSuite) TestConnectedMessageSent() {
 	s.run(func(t *testing.T, e *browserEnv) {
-		e.messenger.failures = 1
 		state, cookie := e.begin(e.link())
 		resp := e.callback(state, cookie)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		html := bodyOf(t, resp)
 		require.Contains(t, html, "alice@example.com is now connected")
 		require.Contains(t, html, "To undo this, say “disconnect”")
+		require.Empty(t, e.messenger.sent, "nobody waits for the notification service")
+		e.messenger.failures = 2
+		op := e.queue.bodies[0]
+		require.Error(t, e.work())
+		require.Error(t, e.work())
+		require.NoError(t, e.work())
 		require.Len(t, e.messenger.sent, 1)
 		sent := e.messenger.sent[0]
 		require.Equal(t, "Connected alice@example.com — reply 'disconnect' if that wasn't you.", sent.text)
@@ -327,27 +392,110 @@ func (s *BrowserSuite) TestConnectedMessageSent() {
 		require.Equal(t, "chat", sent.channel)
 		_, err := xid.FromString(sent.id)
 		require.NoError(t, err)
+		e.queue.bodies = [][]byte{op}
+		require.NoError(t, e.work())
+		require.Equal(t, sent, e.messenger.sent[1], "the same message, which is delivered once")
+		e.messenger.sent = e.messenger.sent[:1]
 
 		e.provider.name = "<script>alert(1)</script>\nConnected\tto"
 		state, cookie = e.begin(e.link())
 		html = bodyOf(t, e.callback(state, cookie))
 		require.NotContains(t, html, "<script>")
 		require.Contains(t, html, "&lt;script&gt;")
+		require.NoError(t, e.work())
 		require.NotContains(t, e.messenger.sent[1].text, "\n")
 
 		e.provider.name = ""
 		state, cookie = e.begin(e.link())
 		require.Equal(t, http.StatusOK, e.callback(state, cookie).StatusCode)
+		require.NoError(t, e.work())
 		require.Equal(t, "Connected your Google calendar — reply 'disconnect' if that wasn't you.",
 			e.messenger.sent[2].text)
 
+		require.NoError(t, e.cal.DisconnectAll(e.ctx, "alice"))
 		e.provider.fail = errors.New("away")
 		state, cookie = e.begin(e.link())
 		require.Equal(t, http.StatusServiceUnavailable, e.callback(state, cookie).StatusCode)
-		require.Len(t, e.messenger.sent, 3)
+		require.Error(t, e.work(), "it may still come")
+		e.now = e.now.Add(3 * time.Minute)
+		require.NoError(t, e.work())
+		require.Len(t, e.messenger.sent, 3, "nothing was connected, nothing to say")
 
 		declined := e.serve(httptest.NewRequest(http.MethodGet, "/calendar/callback?error=access_denied", nil))
 		require.Contains(t, bodyOf(t, declined), "No calendar was connected")
+	})
+}
+
+// Whoever connects a calendar cannot keep the person from learning of it.
+func (s *BrowserSuite) TestNoticeDoesNotNeedTheBrowser() {
+	s.run(func(t *testing.T, e *browserEnv) {
+		background := e.ctx
+		state, cookie := e.begin(e.link())
+		var closePage context.CancelFunc
+		e.ctx, closePage = context.WithCancel(background)
+		e.conns.after = closePage
+		e.callback(state, cookie)
+		e.ctx, e.conns.after = background, nil
+		require.True(t, e.connected())
+		require.NoError(t, e.work())
+		require.Len(t, e.messenger.sent, 1)
+		require.NoError(t, e.cal.DisconnectAll(e.ctx, "alice"))
+
+		// Without a notice to come, nothing is connected.
+		e.queue.err = errors.New("broker down")
+		state, cookie = e.begin(e.link())
+		require.Equal(t, http.StatusServiceUnavailable, e.callback(state, cookie).StatusCode)
+		require.False(t, e.connected())
+		e.queue.err = nil
+
+		// Once the notice is given up, storing the connection is too late.
+		state, cookie = e.begin(e.link())
+		e.conns.before = func() error {
+			require.Error(t, e.work())
+			e.now = e.now.Add(3 * time.Minute)
+			return e.work()
+		}
+		require.Equal(t, http.StatusBadRequest, e.callback(state, cookie).StatusCode)
+		require.False(t, e.connected())
+		require.Len(t, e.messenger.sent, 1)
+	})
+}
+
+// After a disconnect, nothing that was begun before connects a calendar.
+func (s *BrowserSuite) TestDisconnectEndsLinks() {
+	s.run(func(t *testing.T, e *browserEnv) {
+		for name, disconnect := range map[string]func() error{
+			"chat": func() error { return e.cal.DisconnectAll(e.ctx, "alice") },
+			"API":  func() error { return e.cal.Disconnect(e.ctx, "alice", models.CalendarProviderGoogle) },
+			"API, another provider": func() error {
+				return e.cal.Disconnect(e.ctx, "alice", models.CalendarProviderMicrosoft)
+			},
+		} {
+			unused, opened := e.link(), e.link()
+			state, cookie := e.begin(opened)
+			require.NoError(t, disconnect(), name)
+			require.Equal(t, http.StatusBadRequest, e.open(unused).StatusCode, name)
+			require.Equal(t, http.StatusBadRequest, e.callback(state, cookie).StatusCode, name)
+
+			state, cookie = e.begin(e.link())
+			e.provider.during = func() { require.NoError(t, disconnect(), name) }
+			require.Equal(t, http.StatusBadRequest, e.callback(state, cookie).StatusCode, name)
+			e.provider.during = nil
+			require.False(t, e.connected(), name)
+			e.now = e.now.Add(3 * time.Minute)
+			require.NoError(t, e.work())
+			require.Empty(t, e.messenger.sent, name)
+		}
+
+		sibling := e.link()
+		state, cookie := e.begin(e.link())
+		siblingState, siblingCookie := e.begin(sibling)
+		require.Equal(t, http.StatusOK, e.callback(state, cookie).StatusCode, "a new link works")
+		require.Equal(t, http.StatusBadRequest, e.open(sibling).StatusCode)
+		require.Equal(t, http.StatusBadRequest, e.callback(siblingState, siblingCookie).StatusCode)
+		require.True(t, e.connected())
+		require.NoError(t, e.work())
+		require.Len(t, e.messenger.sent, 1)
 	})
 }
 

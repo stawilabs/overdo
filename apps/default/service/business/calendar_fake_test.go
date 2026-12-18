@@ -217,6 +217,7 @@ func (e *env) replica(google *fakeGoogle, minInterval time.Duration) *business.C
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: e.repos.CalendarEntry, Connections: e.repos.OAuthToken, Preferences: e.repos.UserPreferences,
 		Goals: e.repos.Goal, Events: e.repos.Event, Queue: e.queue,
+		StartTokens: e.repos.StartToken, PublicURL: "https://overdo.test/overdo/calendar",
 		Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 			models.CalendarProviderGoogle: calendar.NewGoogleProvider("id", "secret", "https://overdo.test/cb",
 				&http.Client{Transport: google, Timeout: 5 * time.Second}, calendar.NewLimiter(1000, 1)),

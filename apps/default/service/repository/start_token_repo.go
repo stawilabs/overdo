@@ -19,6 +19,10 @@ type CalendarStartTokenRepository interface {
 	GetUsable(ctx context.Context, hash string, now time.Time) (*models.CalendarStartToken, error)
 	// Claim uses the token up, and reports whether it was still usable at now.
 	Claim(ctx context.Context, hash string, now time.Time) (bool, error)
+	// EndAll ends every unused link of the person.
+	EndAll(ctx context.Context, userID string, now time.Time) error
+	// GetByID returns a link, used or not, or a not-found error.
+	GetByID(ctx context.Context, id string) (*models.CalendarStartToken, error)
 }
 
 type calendarStartTokenRepository struct{ pool pool.Pool }
@@ -58,4 +62,22 @@ func (r *calendarStartTokenRepository) Claim(ctx context.Context, hash string, n
 		return false, fmt.Errorf("claim calendar link: %w", res.Error)
 	}
 	return res.RowsAffected == 1, nil
+}
+
+func (r *calendarStartTokenRepository) EndAll(ctx context.Context, userID string, now time.Time) error {
+	err := r.pool.DB(ctx, false).Table(models.CalendarStartToken{}.TableName()).
+		Where("user_id = ? AND used_at IS NULL AND deleted_at IS NULL", userID).
+		Updates(map[string]any{"used_at": now, columnModifiedAt: time.Now()}).Error
+	if err != nil {
+		return fmt.Errorf("end calendar links: %w", err)
+	}
+	return nil
+}
+
+func (r *calendarStartTokenRepository) GetByID(ctx context.Context, id string) (*models.CalendarStartToken, error) {
+	token := &models.CalendarStartToken{}
+	if err := r.pool.DB(ctx, false).Where("id = ?", id).First(token).Error; err != nil {
+		return nil, fmt.Errorf("get calendar link: %w", err)
+	}
+	return token, nil
 }

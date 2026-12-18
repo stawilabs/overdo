@@ -29,10 +29,14 @@ type QueuePublisher interface {
 // What is done goes by what is agreed when it arrives.
 type CalendarOp struct {
 	UserID      string     `json:"user_id"`
-	GoalID      string     `json:"goal_id"`
+	GoalID      string     `json:"goal_id,omitempty"`
 	TaskEventID string     `json:"task_event_id,omitempty"`
 	Start       *time.Time `json:"start,omitempty"`
 	Minutes     int        `json:"minutes,omitempty"`
+
+	// LinkID is set instead of a goal when a calendar is being connected with that
+	// link: the person has to be told once it is.
+	LinkID string `json:"link_id,omitempty"`
 }
 
 const (

@@ -25,7 +25,7 @@ import (
 // connect stores a connection of userID's with Google.
 func (e *env) connect(ctx context.Context, t *testing.T, userID string) {
 	t.Helper()
-	require.NoError(t, e.repos.OAuthToken.Prepare(ctx, userID, models.CalendarProviderGoogle))
+	require.NoError(t, e.repos.OAuthToken.Prepare(ctx, userID, models.CalendarProviderGoogle, "c1"))
 }
 
 // booker is alice with a calendar that is connected and follows her goals.
@@ -669,7 +669,7 @@ func (s *Suite) TestCallsForOnePersonAreSpaced() {
 			})
 		}
 		wg.Wait()
-		require.Len(t, google.began, 5, "the code exchange counts too")
+		require.Len(t, google.began, 6, "the code exchange and the account count too")
 		require.Equal(t, 1, google.most, "one request at a time")
 		for i := 1; i < len(google.began); i++ {
 			// Less the time between taking the turn and sending.
@@ -736,6 +736,29 @@ func (s *Suite) TestRefusedTokens() {
 		authorize(t, cal)
 		_, err = cal.SuggestSlot(ctx, "alice", 30)
 		require.NoError(t, err, "connecting again makes it work")
+	})
+}
+
+// A code that the app brings is not stored after a disconnect either.
+func (s *Suite) TestDisconnectStopsTheApp() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		google := newFakeGoogle()
+		cal := e.replica(google, time.Millisecond)
+		var disconnectErr error
+		google.answer = func(_, path string) *http.Response {
+			if path == "/token" {
+				disconnectErr = cal.Disconnect(ctx, "alice", models.CalendarProviderGoogle)
+			}
+			return nil
+		}
+		err := cal.HandleOAuthCallback(ctx, "alice", models.CalendarProviderGoogle,
+			stateFor(t, cal, "alice"), "good-code")
+		require.ErrorIs(t, err, business.ErrInvalidState)
+		require.NoError(t, disconnectErr)
+		_, err = e.repos.OAuthToken.GetByUserAndProvider(ctx, "alice", models.CalendarProviderGoogle)
+		require.True(t, repository.IsNotFound(err))
+		google.answer = nil
+		authorize(t, cal)
 	})
 }
 

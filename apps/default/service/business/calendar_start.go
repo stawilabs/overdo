@@ -8,29 +8,33 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
-	"strings"
 	"time"
-
-	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
-	"stawi.org/overdo/pkg/calendar"
 )
 
 const (
 	// StartLinkTTL is how long a link that connects a calendar works.
 	StartLinkTTL = 10 * time.Minute
 
+	// connectPatience is how long a person may be on the way back from a provider's
+	// page to a stored connection. After that the attempt is stopped.
+	connectPatience = 2 * time.Minute
+
 	secretBytes     = 32
 	maxAccountRunes = 100
 )
 
 // ErrLinkUnusable means a link that connects a calendar is unknown, used or too
-// old, or was opened in another browser.
-var ErrLinkUnusable = errors.New("the calendar link cannot be used")
+// old, or was opened in another browser, or that a disconnect came in between.
+var ErrLinkUnusable = fmt.Errorf("%w: the calendar link cannot be used", ErrInvalidState)
+
+// ErrConnecting means that a calendar is just being connected.
+var ErrConnecting = errors.New("the calendar is still being connected")
 
 // LinkProviders returns the providers that a link can connect, in a fixed order.
 func (s *CalendarService) LinkProviders() []models.CalendarProvider {
@@ -97,7 +101,11 @@ func (s *CalendarService) BeginLink(ctx context.Context, token string) (string, 
 }
 
 // ClaimLink uses up the link that state is from, if secret is from the browser that
-// began with it, and returns it.
+// began with it, and returns it. It ends the person's other links too.
+//
+// The attempt to connect is made the pending one before the link is claimed. Whoever
+// disconnects ends the links first and the pending attempts after that, so a claim
+// that succeeded is always among those.
 func (s *CalendarService) ClaimLink(ctx context.Context, state, secret string) (*models.CalendarStartToken, error) {
 	st, err := s.StateSigner.verify(state)
 	if err != nil || st.Link == "" || !hmac.Equal([]byte(st.Browser), []byte(hashOf(secret))) {
@@ -111,18 +119,27 @@ func (s *CalendarService) ClaimLink(ctx context.Context, state, secret string) (
 	if err != nil {
 		return nil, err
 	}
+	if link.UserID != st.UserID || string(link.Provider) != st.Provider {
+		return nil, ErrLinkUnusable
+	}
+	if err = s.Connections.Prepare(ctx, link.UserID, link.Provider, link.GetID()); err != nil {
+		return nil, err
+	}
 	claimed, err := s.StartTokens.Claim(ctx, st.Link, now)
 	if err != nil {
 		return nil, err
 	}
-	if !claimed || link.UserID != st.UserID || string(link.Provider) != st.Provider {
+	if !claimed {
 		return nil, ErrLinkUnusable
 	}
-	return link, nil
+	return link, s.StartTokens.EndAll(ctx, link.UserID, now)
 }
 
 // ConnectLink exchanges code for the person that the claimed link is for, and
 // returns what the provider calls the calendar, or "" when it does not say.
+//
+// What tells the person is queued before anything is stored, so a connection without
+// a notice to come cannot exist, whatever happens to the browser or to this process.
 func (s *CalendarService) ConnectLink(
 	ctx context.Context,
 	link *models.CalendarStartToken,
@@ -132,30 +149,44 @@ func (s *CalendarService) ConnectLink(
 	if !ok {
 		return "", ErrLinkUnusable
 	}
-	if err := s.connect(ctx, link.UserID, link.Provider, p, code, s.linkCallback()); err != nil {
+	if err := s.Requeue(ctx, CalendarOp{UserID: link.UserID, LinkID: link.GetID()}); err != nil {
 		return "", err
 	}
-	account, err := s.account(ctx, link.UserID)
-	if err != nil {
-		// It is connected all the same.
-		util.Log(ctx).WithError(err).Warn("could not read whose calendar was connected")
-	}
-	return account, nil
+	return s.connect(ctx, &models.OAuthToken{
+		UserID: link.UserID, Provider: link.Provider, ConnectID: link.GetID(),
+	}, p, code, s.linkCallback())
 }
 
-func (s *CalendarService) account(ctx context.Context, userID string) (string, error) {
-	conn, err := s.connection(ctx, userID)
-	if err != nil {
-		return "", err
+// Link returns a link by its id, used or not.
+func (s *CalendarService) Link(ctx context.Context, id string) (*models.CalendarStartToken, error) {
+	return s.StartTokens.GetByID(ctx, id)
+}
+
+// LinkOutcome returns the connection that link made, or nil when there is none and
+// there will not be. ErrConnecting means that it may still come.
+func (s *CalendarService) LinkOutcome(
+	ctx context.Context,
+	link *models.CalendarStartToken,
+) (*models.OAuthToken, error) {
+	for stopped := false; ; stopped = true {
+		conn, err := s.Connections.GetByUserAndProvider(ctx, link.UserID, link.Provider)
+		if err != nil && !repository.IsNotFound(err) {
+			return nil, err
+		}
+		if err == nil && conn.ConnectID == link.GetID() {
+			return conn, nil
+		}
+		if stopped {
+			return nil, nil //nolint:nilnil // it came to nothing
+		}
+		if link.UsedAt != nil && s.Now().Before(link.UsedAt.Add(connectPatience)) {
+			return nil, ErrConnecting
+		}
+		// From here on it cannot come any more, so one more look settles it.
+		if _, err = s.Connections.Abandon(ctx, link.UserID, link.GetID()); err != nil {
+			return nil, err
+		}
 	}
-	var name string
-	err = conn.call(conn.gated(ctx), func(ctx context.Context, tokens *calendar.OAuthTokens) error {
-		var nameErr error
-		name, nameErr = conn.provider.Account(ctx, tokens)
-		return nameErr
-	})
-	// One line: it goes into a message.
-	return truncateRunes(strings.Join(strings.Fields(name), " "), maxAccountRunes), err
 }
 
 // DisconnectAll forgets every calendar of the person.
