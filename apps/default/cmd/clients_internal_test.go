@@ -65,3 +65,32 @@ func TestExternalClientsKeepTheirOwnAuthorization(t *testing.T) {
 	}
 	assert.Zero(t, tokenCalls.Load(), "no platform token may be requested for a third party")
 }
+
+// Frame's clients try three times by themselves, which a provider's limits would
+// not see.
+func TestCalendarClientDoesNotRetry(t *testing.T) {
+	var calls atomic.Int32
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		conn, _, err := http.NewResponseController(w).Hijack() // no answer at all
+		if err == nil {
+			_ = conn.Close()
+		}
+	}))
+	defer provider.Close()
+
+	cl := newCalendarHTTPClient(t.Context(), &appconfig.Config{CalendarHTTPTimeout: 5 * time.Second})
+	resp, err := cl.Post(provider.URL, "", nil)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
+	resp, err = cl.Post(provider.URL, "", nil)
+	if err == nil {
+		_ = resp.Body.Close()
+	}
+	require.Error(t, err)
+	require.EqualValues(t, 2, calls.Load())
+}

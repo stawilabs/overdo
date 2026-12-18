@@ -2,6 +2,7 @@ package calendar
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 )
@@ -14,17 +15,21 @@ type TimeSlot struct {
 
 // Event represents an event to create in an external calendar.
 type Event struct {
-	Title       string
-	Description string
-	Start       time.Time
-	End         time.Time
+	// IdempotencyKey names the event: created again with the same key, it is the
+	// same event. It is required.
+	IdempotencyKey string
+	Title          string
+	Description    string
+	Start          time.Time
+	End            time.Time
 }
 
-// ExternalCalendar represents a user's calendar.
-type ExternalCalendar struct {
-	ID   string
-	Name string
-}
+// ErrEventRemoved means an event with the same key was created before and the
+// person has deleted it since.
+var ErrEventRemoved = errors.New("the calendar event was removed by its owner")
+
+// errNoKey means an event could be created twice.
+var errNoKey = errors.New("calendar event without an idempotency key")
 
 // OAuthTokens holds the tokens needed for calendar API access.
 type OAuthTokens struct {
@@ -34,7 +39,9 @@ type OAuthTokens struct {
 	ExpiresAt    time.Time
 }
 
-// Provider defines the interface for calendar integrations.
+// Provider defines the interface for calendar integrations. All calls that take a
+// context need one from WithGate, and fail with a ThrottledError when they have to
+// be made later.
 type Provider interface {
 	// Name returns the provider identifier (google, microsoft).
 	Name() string
@@ -45,25 +52,26 @@ type Provider interface {
 	// ExchangeCode exchanges an authorization code for tokens.
 	ExchangeCode(ctx context.Context, code string) (*OAuthTokens, error)
 
-	// RefreshToken obtains new tokens using a refresh token.
+	// RefreshToken obtains new tokens using a refresh token. ErrRevoked means that
+	// it is not valid any more.
 	RefreshToken(ctx context.Context, refreshToken string) (*OAuthTokens, error)
-
-	// ListCalendars returns the user's available calendars.
-	ListCalendars(ctx context.Context, tokens *OAuthTokens) ([]ExternalCalendar, error)
 
 	// BusyPeriods returns the busy intervals of the calendar within [start, end).
 	BusyPeriods(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		start time.Time, end time.Time) ([]TimeSlot, error)
 
-	// CreateEvent creates a calendar event and returns the external event ID.
+	// CreateEvent creates event and returns its external id, or that of the event
+	// that was created with the same key before. It returns ErrEventRemoved when
+	// that one was deleted.
 	CreateEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		event *Event) (string, error)
 
-	// UpdateEvent updates an existing calendar event.
-	UpdateEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
-		externalEventID string, event *Event) error
+	// FindEvent returns the external id of the event that CreateEvent created for
+	// event, "" when there is none, or ErrEventRemoved.
+	FindEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
+		event *Event) (string, error)
 
-	// DeleteEvent removes a calendar event.
+	// DeleteEvent removes a calendar event. One that is gone already is fine.
 	DeleteEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		externalEventID string) error
 }

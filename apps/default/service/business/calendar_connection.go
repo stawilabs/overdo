@@ -1,0 +1,338 @@
+package business
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/pitabwire/util"
+
+	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
+	"stawi.org/overdo/pkg/calendar"
+)
+
+const (
+	tokenRefreshBuffer = 5 * time.Minute
+	// callMargin is what a call may take beside waiting for the limiter and for the
+	// provider.
+	callMargin = 5 * time.Second
+	// gatePatience is how long a call waits for another one for the same person.
+	gatePatience = 5 * time.Second
+	gatePoll     = 250 * time.Millisecond
+)
+
+// ErrCalendarNotConnected means the user has no usable calendar connection.
+var ErrCalendarNotConnected = errors.New("calendar not connected")
+
+// errConnectionChanged means someone else replaced the tokens that were in use.
+var errConnectionChanged = errors.New("the calendar connection changed meanwhile")
+
+// gated returns a context for calls to provider on behalf of userID. They are made
+// one at a time on all replicas, at least MinInterval apart, and not before the
+// provider allows it. What a call leaves is stored under ctx, even when a context
+// derived from it has ended.
+func (s *CalendarService) gated(
+	ctx context.Context,
+	userID string,
+	provider models.CalendarProvider,
+) context.Context {
+	name := string(provider)
+	lease := s.CallTimeout + calendar.LimiterPatience + callMargin
+	return calendar.WithGate(ctx, func(callCtx context.Context) (func(time.Duration), error) {
+		giveUpAt := time.Now().Add(gatePatience + s.MinInterval)
+		for {
+			// As precise as the database keeps it, since the release has to match it.
+			began := time.Now().UTC().Truncate(time.Microsecond)
+			ok, err := s.Connections.ReserveCall(callCtx, userID, name, began, lease)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				return func(retryAfter time.Duration) {
+					next := began.Add(s.MinInterval)
+					if asked := time.Now().Add(retryAfter); retryAfter > 0 && asked.After(next) {
+						next = asked
+					}
+					if relErr := s.Connections.ReleaseCall(ctx, userID, name, began.Add(lease), next); relErr != nil {
+						util.Log(ctx).WithError(relErr).Warn("could not release a calendar call")
+					}
+				}, nil
+			}
+			next, err := s.Connections.NextAllowedAt(callCtx, userID, name)
+			if repository.IsNotFound(err) {
+				return nil, ErrCalendarNotConnected
+			}
+			if err != nil {
+				return nil, err
+			}
+			wait := time.Until(next)
+			// The margin is for replicas whose clocks differ.
+			if wait > lease+callMargin || time.Now().After(giveUpAt) {
+				return nil, &calendar.ThrottledError{RetryAfter: max(wait, gatePoll)}
+			}
+			// A call that is being made usually ends long before its lease.
+			if err = calendar.Pause(callCtx, max(min(wait, gatePoll), time.Millisecond)); err != nil {
+				return nil, err
+			}
+		}
+	})
+}
+
+// HandleOAuthCallback verifies that callerID started the flow named by state,
+// exchanges the code and stores the encrypted tokens for that user.
+func (s *CalendarService) HandleOAuthCallback(
+	ctx context.Context,
+	callerID string,
+	provider models.CalendarProvider,
+	state, code string,
+) error {
+	p, ok := s.Providers[provider]
+	if !ok {
+		return invalidf("calendar provider %q is not available", provider)
+	}
+	userID, err := s.StateSigner.Verify(state, string(provider))
+	if err != nil {
+		return err
+	}
+	if userID != callerID {
+		return ErrInvalidState
+	}
+	return s.connect(ctx, userID, provider, p, code)
+}
+
+// connect exchanges code and makes the result userID's calendar.
+func (s *CalendarService) connect(
+	ctx context.Context,
+	userID string,
+	provider models.CalendarProvider,
+	p calendar.Provider,
+	code string,
+) error {
+	if err := s.Connections.Prepare(ctx, userID, provider); err != nil {
+		return err
+	}
+	tokens, err := p.ExchangeCode(s.gated(ctx, userID, provider), code)
+	if err != nil {
+		return fmt.Errorf("%w: exchange code: %w", ErrUnavailable, err)
+	}
+	if tokens.RefreshToken == "" {
+		// Without a refresh token the connection dies within the hour.
+		return fmt.Errorf("%w: provider returned no refresh token", ErrUnavailable)
+	}
+	if _, err = s.saveTokens(ctx, userID, provider, tokens, ""); err != nil {
+		return err
+	}
+
+	prefs, err := getOrCreatePreferences(ctx, s.Preferences, userID)
+	if err != nil {
+		return err
+	}
+	prefs.CalendarProvider = string(provider)
+	if _, err = s.Preferences.Update(ctx, prefs, "calendar_provider"); err != nil {
+		return fmt.Errorf("set calendar provider: %w", err)
+	}
+	util.Log(ctx).Info("calendar connected", "provider", string(provider))
+	return nil
+}
+
+// Disconnect forgets the user's stored tokens for provider.
+func (s *CalendarService) Disconnect(ctx context.Context, userID string, provider models.CalendarProvider) error {
+	if _, err := s.Connections.End(ctx, userID, provider, models.ConnectionDisconnected, ""); err != nil {
+		return err
+	}
+	prefs, err := s.Preferences.GetByUserID(ctx, userID)
+	if repository.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("get preferences: %w", err)
+	}
+	if prefs.CalendarProvider != string(provider) {
+		return nil
+	}
+	prefs.CalendarProvider = ""
+	if _, err = s.Preferences.Update(ctx, prefs, "calendar_provider"); err != nil {
+		return fmt.Errorf("clear calendar provider: %w", err)
+	}
+	return nil
+}
+
+// connection is a person's calendar, ready to be called.
+type connection struct {
+	service    *CalendarService
+	userID     string
+	name       models.CalendarProvider
+	provider   calendar.Provider
+	prefs      *models.UserPreferences
+	calendarID string
+}
+
+// connection returns the calendar the person uses now, or ErrCalendarNotConnected.
+func (s *CalendarService) connection(ctx context.Context, userID string) (*connection, error) {
+	prefs, err := s.Preferences.GetByUserID(ctx, userID)
+	if repository.IsNotFound(err) {
+		return nil, ErrCalendarNotConnected
+	}
+	if err != nil {
+		return nil, fmt.Errorf("get preferences: %w", err)
+	}
+	name := models.CalendarProvider(prefs.CalendarProvider)
+	p, ok := s.Providers[name]
+	if !ok {
+		return nil, ErrCalendarNotConnected
+	}
+	if _, err = s.Connections.GetByUserAndProvider(ctx, userID, name); err != nil {
+		if repository.IsNotFound(err) {
+			return nil, ErrCalendarNotConnected
+		}
+		return nil, err
+	}
+	return s.connectionTo(userID, name, p, prefs), nil
+}
+
+func (s *CalendarService) connectionTo(
+	userID string,
+	name models.CalendarProvider,
+	p calendar.Provider,
+	prefs *models.UserPreferences,
+) *connection {
+	c := &connection{service: s, userID: userID, name: name, provider: p, prefs: prefs, calendarID: "primary"}
+	if prefs != nil && prefs.CalendarID != "" {
+		c.calendarID = prefs.CalendarID
+	}
+	return c
+}
+
+// call runs do with a valid access token, and once more with a new one when the
+// provider does not accept it. calendar.ErrRevoked means the person has to connect
+// again; their tokens are deleted then.
+func (c *connection) call(
+	ctx context.Context,
+	do func(ctx context.Context, tokens *calendar.OAuthTokens) error,
+) error {
+	ctx = c.service.gated(ctx, c.userID, c.name)
+	tokens, _, err := c.tokens(ctx, false)
+	if err != nil {
+		return err
+	}
+	err = do(ctx, tokens)
+	if !errors.Is(err, calendar.ErrUnauthorized) {
+		return err
+	}
+	tokens, sealed, err := c.tokens(ctx, true)
+	if err != nil {
+		return err
+	}
+	err = do(ctx, tokens)
+	if errors.Is(err, calendar.ErrUnauthorized) {
+		return c.revoked(ctx, sealed)
+	}
+	return err
+}
+
+// revoked ends the connection that uses the sealed refresh token.
+func (c *connection) revoked(ctx context.Context, sealed string) error {
+	ended, err := c.service.Connections.End(ctx, c.userID, c.name, models.ConnectionRevoked, sealed)
+	if err != nil {
+		return err
+	}
+	if !ended {
+		return errConnectionChanged
+	}
+	util.Log(ctx).Info("calendar connection was revoked", "provider", string(c.name))
+	return calendar.ErrRevoked
+}
+
+// tokens returns the stored tokens, refreshed when they are about to expire or when
+// renew is set, with the refresh token as it is stored.
+func (c *connection) tokens(ctx context.Context, renew bool) (*calendar.OAuthTokens, string, error) {
+	s := c.service
+	stored, err := s.Connections.GetByUserAndProvider(ctx, c.userID, c.name)
+	if repository.IsNotFound(err) {
+		return nil, "", ErrCalendarNotConnected
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	access, err := s.open(stored.AccessToken)
+	if err != nil {
+		return nil, "", fmt.Errorf("decrypt access token: %w", err)
+	}
+	refresh, err := s.open(stored.RefreshToken)
+	if err != nil {
+		return nil, "", fmt.Errorf("decrypt refresh token: %w", err)
+	}
+	if !renew && s.Now().Add(tokenRefreshBuffer).Before(stored.ExpiresAt) {
+		return &calendar.OAuthTokens{
+			AccessToken: access, RefreshToken: refresh, TokenType: stored.TokenType, ExpiresAt: stored.ExpiresAt,
+		}, stored.RefreshToken, nil
+	}
+
+	refreshed, err := c.provider.RefreshToken(ctx, refresh)
+	if errors.Is(err, calendar.ErrRevoked) {
+		return nil, "", c.revoked(ctx, stored.RefreshToken)
+	}
+	if err != nil {
+		return nil, "", fmt.Errorf("refresh token: %w", err)
+	}
+	sealed, err := s.saveTokens(ctx, c.userID, c.name, refreshed, stored.RefreshToken)
+	if err != nil {
+		return nil, "", err
+	}
+	return refreshed, sealed, nil
+}
+
+// saveTokens stores tokens encrypted, if replaces is empty or still the stored
+// refresh token, and returns the refresh token as it is stored.
+func (s *CalendarService) saveTokens(
+	ctx context.Context,
+	userID string,
+	provider models.CalendarProvider,
+	tokens *calendar.OAuthTokens,
+	replaces string,
+) (string, error) {
+	access, err := s.seal(tokens.AccessToken)
+	if err != nil {
+		return "", fmt.Errorf("encrypt access token: %w", err)
+	}
+	refresh, err := s.seal(tokens.RefreshToken)
+	if err != nil {
+		return "", fmt.Errorf("encrypt refresh token: %w", err)
+	}
+	saved, err := s.Connections.SaveTokens(ctx, &models.OAuthToken{
+		UserID: userID, Provider: provider, AccessToken: access, RefreshToken: refresh,
+		TokenType: tokens.TokenType, ExpiresAt: tokens.ExpiresAt,
+	}, replaces)
+	if err != nil {
+		return "", err
+	}
+	if !saved {
+		return "", errConnectionChanged
+	}
+	return refresh, nil
+}
+
+// seal encrypts value and base64-encodes it: the ciphertext is binary and the
+// columns are text.
+func (s *CalendarService) seal(value string) (string, error) {
+	ciphertext, err := util.EncryptValue(s.EncryptionKey, []byte(value))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(ciphertext), nil
+}
+
+func (s *CalendarService) open(sealed string) (string, error) {
+	ciphertext, err := base64.StdEncoding.DecodeString(sealed)
+	if err != nil {
+		return "", err
+	}
+	plain, err := util.DecryptValue(s.EncryptionKey, ciphertext)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}

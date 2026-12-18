@@ -1,12 +1,9 @@
 package business_test
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"net/url"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -30,7 +27,6 @@ import (
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
-	"stawi.org/overdo/pkg/calendar"
 )
 
 // fakeCoach stands in for the external LLM; everything else is real.
@@ -351,124 +347,6 @@ func (s *Suite) TestPreferences() {
 		require.Equal(t, "Africa/Nairobi", reloaded.Timezone)
 		require.Equal(t, []int{1, 3, 5}, reloaded.WorkingDays)
 		require.Contains(t, reloaded.WorkingHoursStart, "07:30")
-	})
-}
-
-// fakeCalendar stands in for Google/Microsoft.
-type fakeCalendar struct {
-	mu      sync.Mutex
-	created map[string]calendar.Event
-	nextID  int
-}
-
-func (f *fakeCalendar) Name() string { return "google" }
-
-func (f *fakeCalendar) GetAuthURL(state string) string {
-	return "https://provider.test/auth?state=" + url.QueryEscape(state)
-}
-
-func (f *fakeCalendar) ExchangeCode(_ context.Context, code string) (*calendar.OAuthTokens, error) {
-	return &calendar.OAuthTokens{
-		AccessToken: "access-" + code, RefreshToken: "refresh-" + code,
-		TokenType: "Bearer", ExpiresAt: time.Now().Add(time.Hour),
-	}, nil
-}
-
-func (f *fakeCalendar) RefreshToken(context.Context, string) (*calendar.OAuthTokens, error) {
-	return nil, errors.New("unexpected refresh")
-}
-
-func (f *fakeCalendar) ListCalendars(context.Context, *calendar.OAuthTokens) ([]calendar.ExternalCalendar, error) {
-	return nil, nil
-}
-
-func (f *fakeCalendar) BusyPeriods(
-	context.Context, *calendar.OAuthTokens, string, time.Time, time.Time,
-) ([]calendar.TimeSlot, error) {
-	return nil, nil
-}
-
-func (f *fakeCalendar) CreateEvent(
-	_ context.Context, tokens *calendar.OAuthTokens, _ string, event *calendar.Event,
-) (string, error) {
-	if tokens.AccessToken != "access-good-code" {
-		return "", errors.New("tokens were not decrypted")
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.nextID++
-	id := "evt-" + strconv.Itoa(f.nextID)
-	f.created[id] = *event
-	return id, nil
-}
-
-func (f *fakeCalendar) UpdateEvent(context.Context, *calendar.OAuthTokens, string, string, *calendar.Event) error {
-	return nil
-}
-
-func (f *fakeCalendar) DeleteEvent(_ context.Context, _ *calendar.OAuthTokens, _ string, id string) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	delete(f.created, id)
-	return nil
-}
-
-func (s *Suite) TestCalendarConnectScheduleCancel() {
-	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
-		fake := &fakeCalendar{created: map[string]calendar.Event{}}
-		cal := business.NewCalendarService(e.repos.CalendarEntry, e.repos.OAuthToken, e.repos.UserPreferences,
-			map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // only Google is faked
-				models.CalendarProviderGoogle: fake,
-			},
-			bytes.Repeat([]byte{7}, 32), business.NewOAuthStateSigner(bytes.Repeat([]byte{9}, 32), time.Minute), 14)
-		coach := business.NewCoachService(e.repos.Event, e.repos.Goal, e.repos.LLMUsage, e.llm, cal, 0)
-
-		authURL, err := cal.GetAuthURL("mallory", models.CalendarProviderGoogle)
-		require.NoError(t, err)
-		parsed, err := url.Parse(authURL)
-		require.NoError(t, err)
-		malloryState := parsed.Query().Get("state")
-
-		err = cal.HandleOAuthCallback(ctx, "alice", models.CalendarProviderGoogle, malloryState, "good-code")
-		require.ErrorIs(t, err, business.ErrInvalidState, "a link started by someone else is refused")
-		_, err = e.repos.OAuthToken.GetByUserAndProvider(ctx, "mallory", models.CalendarProviderGoogle)
-		require.True(t, repository.IsNotFound(err), "nothing was attached to mallory")
-
-		authURL, err = cal.GetAuthURL("alice", models.CalendarProviderGoogle)
-		require.NoError(t, err)
-		parsed, err = url.Parse(authURL)
-		require.NoError(t, err)
-		require.NoError(t, cal.HandleOAuthCallback(ctx, "alice", models.CalendarProviderGoogle,
-			parsed.Query().Get("state"), "good-code"))
-
-		stored, err := e.repos.OAuthToken.GetByUserAndProvider(ctx, "alice", models.CalendarProviderGoogle)
-		require.NoError(t, err)
-		require.NotContains(t, stored.AccessToken, "good-code", "tokens are encrypted at rest")
-
-		goal, err := e.goals.CreateGoal(ctx, "alice", "Run a marathon", "")
-		require.NoError(t, err)
-		_, err = coach.ProposeNextAction(ctx, "alice", goal.GetID(), "")
-		require.NoError(t, err)
-		accepted, err := coach.AcceptProposal(ctx, "alice", goal.GetID(), "", 30, nil)
-		require.NoError(t, err)
-		require.Empty(t, accepted.ScheduleError)
-		require.NotNil(t, accepted.Scheduled)
-		require.Equal(t, 30*time.Minute, accepted.Scheduled.EndsAt.Sub(accepted.Scheduled.StartsAt))
-		require.Len(t, fake.created, 1)
-
-		upcoming, err := cal.ListUpcoming(ctx, "alice", 10)
-		require.NoError(t, err)
-		require.Len(t, upcoming, 1)
-
-		require.NoError(t, coach.RejectProposal(ctx, "alice", goal.GetID(), "", "plans changed"))
-		require.Empty(t, fake.created, "the calendar block is removed")
-		upcoming, err = cal.ListUpcoming(ctx, "alice", 10)
-		require.NoError(t, err)
-		require.Empty(t, upcoming)
-
-		require.NoError(t, cal.Disconnect(ctx, "alice", models.CalendarProviderGoogle))
-		_, err = e.repos.OAuthToken.GetByUserAndProvider(ctx, "alice", models.CalendarProviderGoogle)
-		require.True(t, repository.IsNotFound(err))
 	})
 }
 

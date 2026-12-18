@@ -74,7 +74,7 @@ func NewRepositories(ctx context.Context, dbPool pool.Pool, workMan workerpool.M
 		Event:           NewEventRepository(ctx, dbPool, workMan),
 		Goal:            NewGoalRepository(ctx, dbPool, workMan),
 		CalendarEntry:   NewCalendarEntryRepository(ctx, dbPool, workMan),
-		OAuthToken:      NewOAuthTokenRepository(ctx, dbPool, workMan),
+		OAuthToken:      NewOAuthTokenRepository(dbPool),
 		UserPreferences: NewUserPreferencesRepository(ctx, dbPool, workMan),
 		Conversation:    NewConversationRepository(ctx, dbPool, workMan),
 		Turn:            NewTurnRepository(ctx, dbPool, workMan),

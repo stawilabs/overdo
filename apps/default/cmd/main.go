@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/client"
@@ -210,9 +211,13 @@ func newLLMHTTPClient(ctx context.Context, cfg *appconfig.Config) *http.Client {
 }
 
 // newCalendarHTTPClient builds the client for Google and Microsoft, which must
-// see the person's own token and never this service's.
+// see the person's own token and never this service's. It does not retry: each
+// request has to pass the provider's limits, which are applied before the client.
 func newCalendarHTTPClient(ctx context.Context, cfg *appconfig.Config) *http.Client {
-	return client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.CalendarHTTPTimeout), client.WithHTTPNoAuth())
+	return client.NewHTTPClient(ctx, client.WithHTTPTimeout(cfg.CalendarHTTPTimeout), client.WithHTTPNoAuth(),
+		client.WithHTTPRetryPolicy(&client.RetryPolicy{
+			MaxAttempts: 1, Backoff: func(int) time.Duration { return 0 },
+		}))
 }
 
 func buildCalendarService(
@@ -233,19 +238,22 @@ func buildCalendarService(
 	providers := make(map[models.CalendarProvider]calendar.Provider)
 	if cfg.GoogleClientID != "" {
 		providers[models.CalendarProviderGoogle] = calendar.NewGoogleProvider(
-			cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURI, httpClient)
+			cfg.GoogleClientID, cfg.GoogleClientSecret, cfg.GoogleRedirectURI, httpClient,
+			calendar.NewLimiter(cfg.GoogleCalendarQPS, cfg.MaxReplicas))
 	}
 	if cfg.MicrosoftClientID != "" {
 		providers[models.CalendarProviderMicrosoft] = calendar.NewMicrosoftProvider(
-			cfg.MicrosoftClientID, cfg.MicrosoftClientSecret, cfg.MicrosoftRedirectURI, httpClient)
+			cfg.MicrosoftClientID, cfg.MicrosoftClientSecret, cfg.MicrosoftRedirectURI, httpClient,
+			calendar.NewLimiter(cfg.MicrosoftCalendarQPS, cfg.MaxReplicas))
 	}
 
-	return business.NewCalendarService(
-		repos.CalendarEntry, repos.OAuthToken, repos.UserPreferences,
-		providers, encKey,
-		business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
-		cfg.SchedulerSearchWindowDays,
-	)
+	return business.NewCalendarService(business.CalendarDeps{
+		Entries: repos.CalendarEntry, Connections: repos.OAuthToken, Preferences: repos.UserPreferences,
+		Providers: providers, EncryptionKey: encKey,
+		StateSigner: business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
+		SearchDays:  cfg.SchedulerSearchWindowDays,
+		MinInterval: cfg.CalendarUserMinInterval, CallTimeout: cfg.CalendarHTTPTimeout,
+	})
 }
 
 // serveConversations registers the routes of conversations and check-ins on mux

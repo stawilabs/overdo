@@ -1,6 +1,14 @@
 package calendar
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,4 +43,314 @@ func TestGraphDateTime(t *testing.T) {
 
 	_, err = graphDateTime{DateTime: "2026-03-02T09:15:00", TimeZone: "Pacific Standard Time"}.UTC()
 	require.Error(t, err)
+}
+
+// request is what a fake provider was asked.
+type request struct {
+	method, path, auth string
+	query              url.Values
+	body               map[string]any
+}
+
+// answer is what it says.
+type answer struct {
+	status int
+	header map[string]string
+	body   string
+}
+
+// fakeProvider answers requests in order, the last answer again and again.
+type fakeProvider struct {
+	t       *testing.T
+	mu      sync.Mutex
+	answers []answer
+	got     []request
+	waits   []time.Duration // what each request left at the gate
+}
+
+func (f *fakeProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	raw, _ := io.ReadAll(r.Body)
+	in := request{
+		method: r.Method, path: r.URL.EscapedPath(), auth: r.Header.Get("Authorization"), query: r.URL.Query(),
+	}
+	_ = json.Unmarshal(raw, &in.body)
+	f.got = append(f.got, in)
+	out := f.answers[0]
+	if len(f.answers) > 1 {
+		f.answers = f.answers[1:]
+	}
+	for k, v := range out.header {
+		w.Header().Set(k, v)
+	}
+	w.WriteHeader(out.status)
+	_, _ = io.WriteString(w, out.body)
+}
+
+// script has the provider say answers from now on, and forgets what it was asked.
+func (f *fakeProvider) script(answers ...answer) { f.answers, f.got, f.waits = answers, nil, nil }
+
+func (f *fakeProvider) ctx() context.Context {
+	return WithGate(f.t.Context(), func(context.Context) (func(time.Duration), error) {
+		return func(wait time.Duration) { f.waits = append(f.waits, wait) }, nil
+	})
+}
+
+// newFake returns both providers talking to one fake, with limits out of the way.
+func newFake(t *testing.T) (*fakeProvider, *GoogleProvider, *MicrosoftProvider) {
+	t.Helper()
+	f := &fakeProvider{t: t}
+	server := httptest.NewServer(f)
+	t.Cleanup(server.Close)
+	g := NewGoogleProvider("id", "secret", "https://app/cb", server.Client(), NewLimiter(1e6, 1))
+	g.apiURL, g.tokenURL = server.URL, server.URL+"/token"
+	m := NewMicrosoftProvider("id", "secret", "https://app/cb", server.Client(), NewLimiter(1e6, 1))
+	m.apiURL, m.tokenURL = server.URL, server.URL+"/token"
+	return f, g, m
+}
+
+var (
+	tokens = &OAuthTokens{AccessToken: "access"}
+	block  = &Event{IdempotencyKey: "d4c7o2k:1772442000", Title: "Run", Start: at(9, 0), End: at(9, 30)}
+)
+
+func googleError(status int, reason string) answer {
+	return answer{status: status, body: `{"error":{"code":409,"errors":[{"reason":"` + reason + `"}]}}`}
+}
+
+func TestGoogleCreateUsesDeterministicID(t *testing.T) {
+	f, g, _ := newFake(t)
+	f.script(answer{status: 200, body: `{"id":"ignored"}`})
+	id, err := g.CreateEvent(f.ctx(), tokens, "primary", block)
+	require.NoError(t, err)
+	require.Equal(t, id, f.got[0].body["id"])
+	require.Regexp(t, `^[0-9a-v]{5,}$`, id)
+	require.Less(t, len(id), 1024)
+	require.Equal(t, "Bearer access", f.got[0].auth)
+
+	again, err := g.CreateEvent(f.ctx(), tokens, "primary", block)
+	require.NoError(t, err)
+	require.Equal(t, id, again)
+	other := *block
+	other.IdempotencyKey = "d4c7o2k:1772445600"
+	later, err := g.CreateEvent(f.ctx(), tokens, "primary", &other)
+	require.NoError(t, err)
+	require.NotEqual(t, id, later)
+
+	f.script(answer{status: 200, body: `{}`})
+	_, err = g.CreateEvent(f.ctx(), tokens, "primary", &Event{Title: "no key"})
+	require.Error(t, err)
+	require.Empty(t, f.got, "it could be created twice")
+}
+
+// Google says duplicate also for an event that was deleted: its id stays taken.
+func TestGoogleDuplicateIsSuccess(t *testing.T) {
+	f, g, _ := newFake(t)
+	for name, tc := range map[string]struct {
+		found   answer
+		success bool
+		err     error
+	}{
+		"live":      {found: answer{status: 200, body: `{"status":"confirmed"}`}, success: true},
+		"cancelled": {found: answer{status: 200, body: `{"status":"cancelled"}`}, err: ErrEventRemoved},
+		"gone":      {found: googleError(410, "deleted"), err: ErrEventRemoved},
+		"unknown":   {found: googleError(404, "notFound")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f.script(googleError(409, "duplicate"), tc.found)
+			id, err := g.CreateEvent(f.ctx(), tokens, "primary", block)
+			require.Len(t, f.got, 2)
+			require.Equal(t, "/calendars/primary/events/"+googleEventID(block.IdempotencyKey), f.got[1].path)
+			if tc.success {
+				require.NoError(t, err)
+				require.Equal(t, googleEventID(block.IdempotencyKey), id)
+				return
+			}
+			require.Error(t, err)
+			require.Empty(t, id)
+			if tc.err != nil {
+				require.ErrorIs(t, err, tc.err)
+			}
+		})
+	}
+}
+
+func TestMicrosoftCreateSetsTransactionID(t *testing.T) {
+	f, _, m := newFake(t)
+	f.script(answer{status: 201, body: `{"id":"AAMk="}`})
+	id, err := m.CreateEvent(f.ctx(), tokens, "", block)
+	require.NoError(t, err)
+	require.Equal(t, "AAMk=", id)
+	require.Equal(t, block.IdempotencyKey, f.got[0].body["transactionId"])
+
+	conflict := answer{status: 409, body: `{"error":{"code":"ErrorDuplicateTransactionId"}}`}
+	f.script(conflict, answer{status: 200, body: `{"value":[{"id":"other"},{"id":"AAMk=","transactionId":"` +
+		block.IdempotencyKey + `"}]}`})
+	id, err = m.CreateEvent(f.ctx(), tokens, "", block)
+	require.NoError(t, err)
+	require.Equal(t, "AAMk=", id)
+	f.script(conflict, answer{status: 200, body: `{"value":[{"id":"other"}]}`})
+	_, err = m.CreateEvent(f.ctx(), tokens, "", block)
+	require.ErrorIs(t, err, ErrEventRemoved)
+}
+
+func TestFindEvent(t *testing.T) {
+	f, g, m := newFake(t)
+	f.script(googleError(404, "notFound"))
+	id, err := g.FindEvent(f.ctx(), tokens, "primary", block)
+	require.NoError(t, err)
+	require.Empty(t, id)
+	f.script(answer{status: 200, body: `{"value":[{"id":"x","transactionId":"` + block.IdempotencyKey +
+		`","isCancelled":true}]}`})
+	id, err = m.FindEvent(f.ctx(), tokens, "", block)
+	require.NoError(t, err)
+	require.Empty(t, id)
+}
+
+// One throttled answer is one request, and what it asked to wait reaches both the
+// caller and the person's gate.
+func TestThrottleMapsRetryAfter(t *testing.T) {
+	seven := map[string]string{"Retry-After": "7"}
+	for name, tc := range map[string]struct {
+		say   answer
+		exact bool
+	}{
+		"429":                  {answer{status: 429, header: seven}, true},
+		"503":                  {answer{status: 503, header: seven}, true},
+		"google 403":           {googleError(403, "rateLimitExceeded"), false},
+		"google 403 per user":  {googleError(403, "userRateLimitExceeded"), false},
+		"google 403 quota":     {googleError(403, "quotaExceeded"), false},
+		"429 without a header": {answer{status: 429}, false},
+		"429 nonsense":         {answer{status: 429, header: map[string]string{"Retry-After": "-1"}}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, g, m := newFake(t)
+			f.script(tc.say)
+			for call, err := range map[string]error{
+				"create":  second(g.CreateEvent(f.ctx(), tokens, "primary", block)),
+				"busy":    second(m.BusyPeriods(f.ctx(), tokens, "", at(9, 0), at(10, 0))),
+				"refresh": second(m.RefreshToken(f.ctx(), "r")),
+				"delete":  g.DeleteEvent(f.ctx(), tokens, "primary", "e"),
+			} {
+				var throttledErr *ThrottledError
+				require.ErrorAs(t, err, &throttledErr, call)
+				if tc.exact {
+					require.Equal(t, 7*time.Second, throttledErr.RetryAfter)
+				}
+				require.Positive(t, throttledErr.RetryAfter)
+				require.Contains(t, f.waits, throttledErr.RetryAfter, call)
+			}
+			require.Len(t, f.got, 4, "each was one request")
+		})
+	}
+
+	f, g, _ := newFake(t)
+	f.script(googleError(403, "forbiddenForNonOrganizer"))
+	err := g.DeleteEvent(f.ctx(), tokens, "primary", "e")
+	var refused *StatusError
+	require.ErrorAs(t, err, &refused, "not every 403 is a throttle")
+}
+
+func second[T any](_ T, err error) error { return err }
+
+// After five failures in a row nothing is sent, whatever the call and the person.
+func TestBreakerStopsRequests(t *testing.T) {
+	f, g, _ := newFake(t)
+	f.script(answer{status: 500})
+	for range 5 {
+		require.Error(t, g.DeleteEvent(f.ctx(), tokens, "primary", "e"))
+	}
+	_, err := g.RefreshToken(f.ctx(), "r")
+	var throttledErr *ThrottledError
+	require.ErrorAs(t, err, &throttledErr)
+	require.InDelta(t, time.Minute, throttledErr.RetryAfter, float64(5*time.Second))
+	require.Len(t, f.got, 5)
+}
+
+// Every request passes the gate and the limiter: pages, look-ups and tokens too.
+func TestEveryRequestIsLimited(t *testing.T) {
+	f, g, m := newFake(t)
+	server := m.apiURL
+	f.script(answer{status: 200, body: `{"value":[],"@odata.nextLink":"` + server + `/next"}`},
+		answer{status: 200, body: `{"value":[]}`})
+	_, err := m.BusyPeriods(f.ctx(), tokens, "", at(9, 0), at(10, 0))
+	require.NoError(t, err)
+	require.Len(t, f.got, 2)
+	require.Len(t, f.waits, 2)
+
+	f.script(answer{status: 302, header: map[string]string{"Location": server + "/elsewhere"}})
+	require.Error(t, g.DeleteEvent(f.ctx(), tokens, "primary", "e"))
+	require.Len(t, f.got, 1, "a redirect would be a request of its own")
+
+	shut := errors.New("not now")
+	refuse := WithGate(t.Context(), func(context.Context) (func(time.Duration), error) { return nil, shut })
+	f.script(answer{status: 200, body: `{"access_token":"a"}`})
+	for _, p := range []Provider{g, m} {
+		require.ErrorIs(t, second(p.ExchangeCode(refuse, "c")), shut)
+		require.ErrorIs(t, second(p.RefreshToken(refuse, "r")), shut)
+		require.ErrorIs(t, second(p.BusyPeriods(refuse, tokens, "primary", at(9, 0), at(10, 0))), shut)
+		require.ErrorIs(t, second(p.CreateEvent(refuse, tokens, "primary", block)), shut)
+		require.ErrorIs(t, second(p.FindEvent(refuse, tokens, "primary", block)), shut)
+		require.ErrorIs(t, p.DeleteEvent(refuse, tokens, "primary", "e"), shut)
+		require.Error(t, second(p.RefreshToken(t.Context(), "r")), "no gate, no request")
+	}
+	g.api.limiter = NewLimiter(1, 60)
+	require.NoError(t, g.api.limiter.Wait(t.Context()))
+	var throttledErr *ThrottledError
+	require.ErrorAs(t, second(g.ExchangeCode(f.ctx(), "c")), &throttledErr)
+	require.Empty(t, f.got)
+}
+
+func TestInvalidGrantIsRevoked(t *testing.T) {
+	f, g, m := newFake(t)
+	for _, p := range []Provider{g, m} {
+		f.script(answer{status: 400, body: `{"error":"invalid_grant","error_description":"secret-code"}`})
+		_, err := p.RefreshToken(f.ctx(), "r")
+		require.ErrorIs(t, err, ErrRevoked)
+
+		// A bad code says nothing about a connection that exists.
+		_, err = p.ExchangeCode(f.ctx(), "secret-code")
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrRevoked)
+		require.NotContains(t, err.Error(), "secret-code")
+
+		f.script(answer{status: 401, body: `{"error":"invalid_client"}`})
+		_, err = p.RefreshToken(f.ctx(), "r")
+		require.Error(t, err)
+		require.NotErrorIs(t, err, ErrRevoked, "that is ours to fix")
+
+		f.script(answer{status: 401, body: `{"error":{"code":"InvalidAuthenticationToken"}}`})
+		_, err = p.BusyPeriods(f.ctx(), tokens, "primary", at(9, 0), at(10, 0))
+		require.ErrorIs(t, err, ErrUnauthorized)
+
+		f.script(answer{status: 200, body: `{"access_token":"new","expires_in":3600}`})
+		refreshed, err := p.RefreshToken(f.ctx(), "old")
+		require.NoError(t, err)
+		require.Equal(t, "old", refreshed.RefreshToken, "kept when it is not replaced")
+	}
+}
+
+func TestDeleteOfMissingEventIsFine(t *testing.T) {
+	f, g, m := newFake(t)
+	for _, status := range []int{204, 404, 410} {
+		f.script(answer{status: status})
+		require.NoError(t, g.DeleteEvent(f.ctx(), tokens, "primary", "e"))
+		require.NoError(t, m.DeleteEvent(f.ctx(), tokens, "", "e"))
+	}
+}
+
+func TestScopes(t *testing.T) {
+	_, g, m := newFake(t)
+	for _, tc := range []struct {
+		p    Provider
+		want string
+	}{
+		{g, "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.freebusy"},
+		{m, "Calendars.ReadWrite offline_access"},
+	} {
+		u, err := url.Parse(tc.p.GetAuthURL("s"))
+		require.NoError(t, err)
+		require.Equal(t, tc.want, u.Query().Get("scope"))
+	}
 }
