@@ -210,9 +210,9 @@ func (h *inboundHandler) dispatch(ctx context.Context, r *request) (*outcome, er
 	case business.IntentSetChannel:
 		return h.setChannel(ctx, r)
 	case business.IntentConnectCalendar:
-		return say(connectCalendarText), nil
+		return h.connectCalendar(), nil
 	case business.IntentDisconnectCalendar:
-		return say(disconnectCalendarText), nil
+		return h.disconnectCalendar(ctx, r)
 	case business.IntentHelp:
 		return say(helpText), nil
 	case business.IntentSmalltalk:

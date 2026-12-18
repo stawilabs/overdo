@@ -12,7 +12,7 @@ import (
 )
 
 // RetentionRepository removes what is kept for a limited time: the messages
-// people wrote, finished check-ins and daily usage counts.
+// people wrote, finished check-ins, daily usage counts and old calendar links.
 type RetentionRepository interface {
 	// DeleteExpired deletes, for good, up to limit rows from each table that are
 	// older than before. It returns how many went and whether any table may
@@ -33,11 +33,13 @@ func NewRetentionRepository(dbPool pool.Pool) RetentionRepository {
 func (r *retentionRepository) expired(ctx context.Context, before time.Time) map[any]*gorm.DB {
 	rows := func(model any) *gorm.DB { return r.pool.DB(ctx, false).Unscoped().Model(model) }
 	turn, checkin, usage := &models.Turn{}, &models.Checkin{}, &models.LLMUsage{}
+	link := &models.CalendarStartToken{}
 	return map[any]*gorm.DB{
 		turn: rows(turn).Where("created_at < ?", before),
 		checkin: rows(checkin).Where("status IN ? AND modified_at < ?",
 			[]string{models.CheckinSent, models.CheckinCancelled, models.CheckinMissed}, before),
 		usage: rows(usage).Where("day < ?", dateOf(before.UTC())),
+		link:  rows(link).Where("expires_at < ?", before),
 	}
 }
 

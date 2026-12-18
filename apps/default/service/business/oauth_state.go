@@ -32,6 +32,10 @@ type oauthState struct {
 	Provider string `json:"p"`
 	Expires  int64  `json:"e"`
 	Nonce    string `json:"n"`
+	// Link and Browser are for a flow that a link in a conversation started: the
+	// hashes of the link's token and of the secret in the browser's cookie.
+	Link    string `json:"l,omitempty"`
+	Browser string `json:"b,omitempty"`
 }
 
 // NewOAuthStateSigner creates a signer.
@@ -41,12 +45,13 @@ func NewOAuthStateSigner(secret []byte, ttl time.Duration) *OAuthStateSigner {
 
 // Sign returns a state value for userID and provider.
 func (s *OAuthStateSigner) Sign(userID, provider string) (string, error) {
-	payload, err := json.Marshal(oauthState{
-		UserID:   userID,
-		Provider: provider,
-		Expires:  s.now().Add(s.ttl).Unix(),
-		Nonce:    util.RandomAlphaNumericString(stateNonceLength),
-	})
+	return s.sign(oauthState{UserID: userID, Provider: provider})
+}
+
+func (s *OAuthStateSigner) sign(st oauthState) (string, error) {
+	st.Expires = s.now().Add(s.ttl).Unix()
+	st.Nonce = util.RandomAlphaNumericString(stateNonceLength)
+	payload, err := json.Marshal(st)
 	if err != nil {
 		return "", fmt.Errorf("encode oauth state: %w", err)
 	}
@@ -54,28 +59,37 @@ func (s *OAuthStateSigner) Sign(userID, provider string) (string, error) {
 	return body + "." + base64.RawURLEncoding.EncodeToString(s.mac(body)), nil
 }
 
-// Verify checks state and returns the user that started the flow.
+// Verify checks state and returns the user that started the flow. A state from a
+// link is refused: that flow ends in the browser.
 func (s *OAuthStateSigner) Verify(state, provider string) (string, error) {
-	body, sig, ok := strings.Cut(state, ".")
-	if !ok {
-		return "", ErrInvalidState
-	}
-	gotMAC, err := base64.RawURLEncoding.DecodeString(sig)
-	if err != nil || !hmac.Equal(gotMAC, s.mac(body)) {
-		return "", ErrInvalidState
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(body)
-	if err != nil {
-		return "", ErrInvalidState
-	}
-	var st oauthState
-	if json.Unmarshal(raw, &st) != nil || st.UserID == "" {
-		return "", ErrInvalidState
-	}
-	if st.Provider != provider || s.now().Unix() > st.Expires {
+	st, err := s.verify(state)
+	if err != nil || st.Provider != provider || st.Link != "" {
 		return "", ErrInvalidState
 	}
 	return st.UserID, nil
+}
+
+func (s *OAuthStateSigner) verify(state string) (*oauthState, error) {
+	body, sig, ok := strings.Cut(state, ".")
+	if !ok {
+		return nil, ErrInvalidState
+	}
+	gotMAC, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil || !hmac.Equal(gotMAC, s.mac(body)) {
+		return nil, ErrInvalidState
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(body)
+	if err != nil {
+		return nil, ErrInvalidState
+	}
+	var st oauthState
+	if json.Unmarshal(raw, &st) != nil || st.UserID == "" {
+		return nil, ErrInvalidState
+	}
+	if s.now().Unix() > st.Expires {
+		return nil, ErrInvalidState
+	}
+	return &st, nil
 }
 
 func (s *OAuthStateSigner) mac(body string) []byte {

@@ -212,6 +212,29 @@ func TestFindEvent(t *testing.T) {
 	require.Empty(t, id)
 }
 
+func TestAccount(t *testing.T) {
+	f, g, m := newFake(t)
+	f.script(answer{status: 200, body: `{"summary":"alice@example.com"}`})
+	name, err := g.Account(f.ctx(), tokens)
+	require.NoError(t, err)
+	require.Equal(t, "alice@example.com", name)
+	require.Equal(t, "/calendars/primary/events", f.got[0].path)
+	require.Equal(t, "1", f.got[0].query.Get("maxResults"))
+	f.script(answer{status: 200, body: `{"owner":{"name":"Alice","address":"alice@example.org"}}`})
+	name, err = m.Account(f.ctx(), tokens)
+	require.NoError(t, err)
+	require.Equal(t, "alice@example.org", name)
+	require.Equal(t, "/me/calendar", f.got[0].path)
+}
+
+func TestRedirectOfEachFlow(t *testing.T) {
+	_, g, m := newFake(t)
+	for _, p := range []Provider{g, m} {
+		require.Contains(t, p.GetAuthURL("s", ""), "redirect_uri="+url.QueryEscape("https://app/cb"))
+		require.Contains(t, p.GetAuthURL("s", "https://page/cb"), "redirect_uri="+url.QueryEscape("https://page/cb"))
+	}
+}
+
 // One throttled answer is one request, and what it asked to wait reaches both the
 // caller and the person's gate.
 func TestThrottleMapsRetryAfter(t *testing.T) {
@@ -312,7 +335,7 @@ func TestWhoseThrottleItIs(t *testing.T) {
 				f.script(tc.say)
 				for range 10 { // of the same person
 					_ = second(p.RefreshToken(f.ctx(), "r"))
-					_ = second(p.ExchangeCode(f.ctx(), "c"))
+					_ = second(p.ExchangeCode(f.ctx(), "c", ""))
 					_ = second(p.BusyPeriods(f.ctx(), tokens, "primary", at(9, 0), at(10, 0)))
 				}
 				if tc.holds != 1 {
@@ -363,7 +386,7 @@ func TestEveryRequestIsLimited(t *testing.T) {
 	refuse := WithGate(t.Context(), "alice", func(context.Context) (func(time.Duration), error) { return nil, shut })
 	f.script(answer{status: 200, body: `{"access_token":"a"}`})
 	for _, p := range []Provider{g, m} {
-		require.ErrorIs(t, second(p.ExchangeCode(refuse, "c")), shut)
+		require.ErrorIs(t, second(p.ExchangeCode(refuse, "c", "")), shut)
 		require.ErrorIs(t, second(p.RefreshToken(refuse, "r")), shut)
 		require.ErrorIs(t, second(p.BusyPeriods(refuse, tokens, "primary", at(9, 0), at(10, 0))), shut)
 		require.ErrorIs(t, second(p.CreateEvent(refuse, tokens, "primary", block)), shut)
@@ -374,7 +397,7 @@ func TestEveryRequestIsLimited(t *testing.T) {
 	g.api.limiter = NewLimiter(1, 60)
 	require.NoError(t, g.api.limiter.Wait(t.Context()))
 	var throttledErr *ThrottledError
-	require.ErrorAs(t, second(g.ExchangeCode(f.ctx(), "c")), &throttledErr)
+	require.ErrorAs(t, second(g.ExchangeCode(f.ctx(), "c", "")), &throttledErr)
 	require.Empty(t, f.got)
 }
 
@@ -386,7 +409,7 @@ func TestInvalidGrantIsRevoked(t *testing.T) {
 		require.ErrorIs(t, err, ErrRevoked)
 
 		// A bad code says nothing about a connection that exists.
-		_, err = p.ExchangeCode(f.ctx(), "secret-code")
+		_, err = p.ExchangeCode(f.ctx(), "secret-code", "")
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrRevoked)
 		require.NotContains(t, err.Error(), "secret-code")
@@ -425,7 +448,7 @@ func TestScopes(t *testing.T) {
 		{g, "https://www.googleapis.com/auth/calendar.events https://www.googleapis.com/auth/calendar.freebusy"},
 		{m, "Calendars.ReadWrite offline_access"},
 	} {
-		u, err := url.Parse(tc.p.GetAuthURL("s"))
+		u, err := url.Parse(tc.p.GetAuthURL("s", ""))
 		require.NoError(t, err)
 		require.Equal(t, tc.want, u.Query().Get("scope"))
 	}

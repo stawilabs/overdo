@@ -34,7 +34,7 @@ Publishing a `v*.*.*` tag builds `ghcr.io/stawilabs/overdo` (`.github/workflows/
 | `POST /api/v1/goals/{id}/{pause,resume,complete,abandon}` | Goal lifecycle |
 | `GET /api/v1/goals/{id}/dashboard` | Progress, effort, signals and the current task |
 | `POST /api/v1/goals/{id}/propose` | Ask the coach for the next action (LLM) |
-| `POST /api/v1/goals/{id}/{accept,reject}` | Accept the open proposal (books the calendar) or reject it |
+| `POST /api/v1/goals/{id}/{accept,reject}` | Accept the open proposal, optionally for a time (`scheduled_at`), or reject it |
 | `POST /api/v1/goals/{id}/sessions/complete`, `POST /api/v1/goals/{id}/blocked` | Log work or a blocker |
 | `GET /api/v1/goals/{id}/encourage` | Coach encouragement (LLM) |
 | `POST /api/v1/goals/{id}/reviews/{start,submit}` | Periodic review (LLM) |
@@ -48,6 +48,12 @@ Connecting a calendar: `connect` returns the provider's `auth_url`. The provider
 from that URL to `/api/v1/calendar/callback` with the same user's token. A state started by another user is
 refused, so a shared link cannot attach someone's calendar to another account.
 
+A step that is accepted for a time is booked in the person's calendar shortly after: the answer says `"scheduling":
+"pending"`, or `"none"` when there is no calendar or no time. Overdo books exactly that time, or nothing: not when
+something else is there by then, outside the person's working hours, or as the fifth block of a day. Accepting the step
+again for another time moves it. When the step is rejected, replaced or done, or its goal ends, its event is removed.
+Without conversations, a `503` on accept means that nothing was queued: send the same request again.
+
 Calls to Google and Microsoft stay within their limits whatever the number of replicas:
 
 | Variable | Purpose |
@@ -56,6 +62,8 @@ Calls to Google and Microsoft stay within their limits whatever the number of re
 | `MAX_REPLICAS` | The most replicas that ever run at once (`5`): the autoscaler's maximum **plus** the surge of a rolling update. Each replica takes that share of the quota, so a number that is too low breaks the limit |
 | `CALENDAR_USER_MIN_INTERVAL` | The least time between two calls for one person (`1s`, which is also the minimum) |
 | `CALENDAR_HTTP_TIMEOUT` | Timeout of each call (`15s`, at most that) |
+| `QUEUE_CALENDAR_OPS_URI` | Overdo's own queue of bookings to make and remove, which it publishes to and consumes; same rules as the inbound queue below |
+| `CALENDAR_PUBLIC_URL` | Where browsers reach `/calendar`, like `https://api.example.org/overdo/calendar`. With conversations on, people can then say "connect my calendar" |
 
 ## Conversations
 
@@ -146,6 +154,17 @@ as the service.
   else: Overdo's account needs `template_manage` in those partitions only. Run setup again after adding a partition.
 - Workflows and check-in events belong to the partition of Overdo's own account, which needs `event_ingest`,
   `workflow_view` and `workflow_manage` in Trustage there.
+
+With `CALENDAR_PUBLIC_URL`, "connect my calendar" gets a link to `/calendar/start`. It works once, for ten minutes, and only
+in the browser that opened it. The provider sends the person back to `/calendar/callback`, so register
+`CALENDAR_PUBLIC_URL` + `/callback` as a redirect URI there. These two paths are the only ones that need no token. Their
+addresses carry secrets: whatever is in front of Overdo must not log the query of either.
+
+The queue of bookings:
+
+```text
+nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1
+```
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

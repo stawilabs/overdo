@@ -100,7 +100,7 @@ func (s *CalendarService) HandleOAuthCallback(
 	if userID != callerID {
 		return ErrInvalidState
 	}
-	return s.connect(ctx, userID, provider, p, code)
+	return s.connect(ctx, userID, provider, p, code, "")
 }
 
 // connect exchanges code and makes the result userID's calendar.
@@ -109,12 +109,12 @@ func (s *CalendarService) connect(
 	userID string,
 	provider models.CalendarProvider,
 	p calendar.Provider,
-	code string,
+	code, redirectURI string,
 ) error {
 	if err := s.Connections.Prepare(ctx, userID, provider); err != nil {
 		return err
 	}
-	tokens, err := p.ExchangeCode(s.gated(ctx, userID, provider), code)
+	tokens, err := p.ExchangeCode(s.gated(ctx, userID, provider), code, redirectURI)
 	if err != nil {
 		return fmt.Errorf("%w: exchange code: %w", ErrUnavailable, err)
 	}

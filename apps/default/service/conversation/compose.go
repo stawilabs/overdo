@@ -45,9 +45,12 @@ const (
 	stillQuietText   = " I still won't write to you first; say just “resume” to change that."
 	calendarLostText = "I've lost access to your calendar, so I can't keep it up to date. " +
 		"Our plan stands. Say “connect my calendar” to link it again."
-	keepTimeText           = "OK, then I'll leave it out of your calendar. Our plan stands."
-	connectCalendarText    = "Connecting a calendar isn't available here yet. We can still agree on times together: say “next”."
-	disconnectCalendarText = "Disconnecting a calendar isn't available here yet. Everything else works as usual."
+	keepTimeText        = "OK, then I'll leave it out of your calendar. Our plan stands."
+	noCalendarText      = "Calendars aren't available here yet. We can still agree on times together: say “next”."
+	connectCalendarText = "Open this link in your browser to connect your calendar. " +
+		"It's only for you, and works once in the next 10 minutes."
+	disconnectedText = "Your calendar isn't connected any more, and I've deleted my access to it. " +
+		"What I put in it stays there."
 
 	helpText = "Tell me things in your own words, or use these:\n" +
 		"• a goal, like “finish my thesis by March”\n" +

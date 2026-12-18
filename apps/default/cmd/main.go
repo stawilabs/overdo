@@ -109,9 +109,9 @@ func main() {
 	authenticator := svc.SecurityManager().GetAuthenticator(ctx)
 	runtimeOpts := []frame.Option{
 		frame.WithHTTPRequestTimeout(cfg.HTTPRequestTimeout),
-		frame.WithHTTPMiddleware(requireAuthentication(authenticator)),
 		frame.WithHTTPHandler(mux),
 	}
+	var withoutToken []string
 	booking := conversation.BookingDeps{Calendar: calSvc, Goals: repos.Goal}
 	if cfg.ConversationsEnabled {
 		deps := buildConversations(ctx, &cfg, repos, conversation.InboundDeps{
@@ -121,7 +121,10 @@ func main() {
 		runtimeOpts = append(runtimeOpts, serveConversations(ctx, &cfg, repos, svc, mux, deps)...)
 		booking.Conversations, booking.States = deps.Conversations, deps.States
 		booking.Preferences, booking.Messenger = prefsSvc, deps.Messenger
+		withoutToken = serveCalendarPages(ctx, &cfg, mux, deps)
 	}
+	runtimeOpts = append(runtimeOpts,
+		frame.WithHTTPMiddleware(requireAuthentication(authenticator, withoutToken...)))
 	if calSvc != nil {
 		runtimeOpts = append(runtimeOpts,
 			conversation.CalendarQueueOptions(cfg.QueueCalendarOpsURI, conversation.NewBookingWorker(booking))...)
@@ -215,12 +218,41 @@ func buildCheckinIngester(
 	return conversation.NewCheckinIngester(repos.Checkin, events, 0)
 }
 
-// requireAuthentication verifies the bearer JWT on every application route.
-// Frame serves /healthz, /livez and /readyz outside this handler chain.
-func requireAuthentication(authenticator security.Authenticator) func(http.Handler) http.Handler {
+// requireAuthentication verifies the bearer JWT on every application route but
+// those that are exactly one of the paths in without. Frame serves /healthz, /livez
+// and /readyz outside this handler chain.
+func requireAuthentication(authenticator security.Authenticator, without ...string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
-		return httptor.AuthenticationMiddleware(next, authenticator)
+		authenticated := httptor.AuthenticationMiddleware(next, authenticator)
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if slices.Contains(without, r.URL.Path) {
+				next.ServeHTTP(w, r)
+				return
+			}
+			authenticated.ServeHTTP(w, r)
+		})
 	}
+}
+
+// serveCalendarPages registers the pages where people connect a calendar, if they
+// can, and returns their paths.
+func serveCalendarPages(
+	ctx context.Context,
+	cfg *appconfig.Config,
+	mux *http.ServeMux,
+	deps conversation.InboundDeps,
+) []string {
+	if deps.Calendar == nil || cfg.CalendarPublicURL == "" {
+		return nil
+	}
+	pages, err := handlers.NewCalendarBrowserHandler(&conversation.CalendarConnector{
+		CalendarService: deps.Calendar, Conversations: deps.Conversations, Messenger: deps.Messenger,
+	}, cfg.CalendarPublicURL)
+	if err != nil {
+		util.Log(ctx).WithError(err).Fatal("invalid calendar address")
+	}
+	pages.RegisterRoutes(mux)
+	return handlers.BrowserPaths()
 }
 
 // newLLMHTTPClient builds the client for the model endpoint. Without
@@ -272,6 +304,7 @@ func buildCalendarService(
 		Goals: repos.Goal, Events: repos.Event, Queue: publisher,
 		Providers: providers, EncryptionKey: encKey,
 		StateSigner: business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
+		PublicURL:   cfg.CalendarPublicURL, StartTokens: repos.StartToken,
 		SearchDays:  cfg.SchedulerSearchWindowDays,
 		MinInterval: cfg.CalendarUserMinInterval, CallTimeout: cfg.CalendarHTTPTimeout,
 	})

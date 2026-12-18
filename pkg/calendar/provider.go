@@ -46,11 +46,13 @@ type Provider interface {
 	// Name returns the provider identifier (google, microsoft).
 	Name() string
 
-	// GetAuthURL returns the OAuth2 authorization URL.
-	GetAuthURL(state string) string
+	// GetAuthURL returns the OAuth2 authorization URL, which sends people back to
+	// redirectURI, or to the configured one when that is empty.
+	GetAuthURL(state, redirectURI string) string
 
-	// ExchangeCode exchanges an authorization code for tokens.
-	ExchangeCode(ctx context.Context, code string) (*OAuthTokens, error)
+	// ExchangeCode exchanges an authorization code for tokens. redirectURI is what
+	// the code was asked for with.
+	ExchangeCode(ctx context.Context, code, redirectURI string) (*OAuthTokens, error)
 
 	// RefreshToken obtains new tokens using a refresh token. ErrRevoked means that
 	// it is not valid any more.
@@ -70,6 +72,10 @@ type Provider interface {
 	// event, "" when there is none, or ErrEventRemoved.
 	FindEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		event *Event) (string, error)
+
+	// Account returns what the provider calls the calendar that tokens are for,
+	// usually an email address.
+	Account(ctx context.Context, tokens *OAuthTokens) (string, error)
 
 	// DeleteEvent removes a calendar event. One that is gone already is fine.
 	DeleteEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,

@@ -105,6 +105,10 @@ type Config struct {
 	// maximum plus the surge of a rolling update. Each takes that share of a quota,
 	// so a number that is too low breaks the provider's limits.
 	MaxReplicas int `env:"MAX_REPLICAS" envDefault:"5"`
+	// CalendarPublicURL is where browsers reach the pages that connect a calendar from
+	// a conversation, like https://api.example.org/overdo/calendar. Empty turns that off. The
+	// providers have to know this address followed by /callback as a redirect URI.
+	CalendarPublicURL string `env:"CALENDAR_PUBLIC_URL"`
 	// QueueCalendarOpsURI is the queue of bookings to make and to remove. Overdo both
 	// publishes to it and consumes it.
 	QueueCalendarOpsURI string `env:"QUEUE_CALENDAR_OPS_URI" envDefault:"mem://overdo.calendar.ops"`
@@ -467,6 +471,9 @@ func (c *Config) validateCalendar() []error {
 			errs = append(errs, errors.New(name+" must be positive"))
 		}
 	}
+	if err := c.validateCalendarPages(); err != nil {
+		errs = append(errs, err)
+	}
 	errs = append(errs, c.validateQueue("QUEUE_CALENDAR_OPS_URI", c.QueueCalendarOpsURI, minQueueBackoff)...)
 	if c.MaxReplicas < 1 {
 		errs = append(errs, errors.New("MAX_REPLICAS must be at least 1"))
@@ -488,6 +495,19 @@ func (c *Config) validateCalendar() []error {
 			errors.New("MICROSOFT_CLIENT_SECRET and MICROSOFT_REDIRECT_URI are required with MICROSOFT_CLIENT_ID"))
 	}
 	return errs
+}
+
+// validateCalendarPages checks the address of the pages that links lead to.
+func (c *Config) validateCalendarPages() error {
+	if c.CalendarPublicURL == "" {
+		return nil
+	}
+	public, err := url.Parse(c.CalendarPublicURL)
+	if err != nil || public.Scheme != "https" || public.Host == "" || public.RawQuery != "" ||
+		!strings.HasSuffix(public.Path, "/calendar") {
+		return errors.New("CALENDAR_PUBLIC_URL must be an https address that ends in /calendar")
+	}
+	return nil
 }
 
 func isAllZero(b []byte) bool {

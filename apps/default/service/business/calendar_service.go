@@ -35,6 +35,10 @@ type CalendarDeps struct {
 	// EncryptionKey seals the stored tokens.
 	EncryptionKey []byte
 	StateSigner   *OAuthStateSigner
+	// PublicURL is where browsers reach the pages that connect a calendar, and
+	// StartTokens keeps the links to them. Without a PublicURL there are no links.
+	PublicURL   string
+	StartTokens repository.CalendarStartTokenRepository
 	// SearchDays is how many days ahead to look for a free slot.
 	SearchDays int
 	// MinInterval is the least time between two calls for one person.
@@ -71,7 +75,7 @@ func (s *CalendarService) GetAuthURL(userID string, provider models.CalendarProv
 	if err != nil {
 		return "", err
 	}
-	return p.GetAuthURL(state), nil
+	return p.GetAuthURL(state, ""), nil
 }
 
 // SuggestSlot returns the first time that is free for so many minutes in the

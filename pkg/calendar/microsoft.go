@@ -1,6 +1,7 @@
 package calendar
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -51,10 +52,10 @@ func (m *MicrosoftProvider) Name() string {
 	return "microsoft"
 }
 
-func (m *MicrosoftProvider) GetAuthURL(state string) string {
+func (m *MicrosoftProvider) GetAuthURL(state, redirectURI string) string {
 	params := url.Values{
 		formKeyClientID:     {m.clientID},
-		formKeyRedirectURI:  {m.redirectURI},
+		formKeyRedirectURI:  {cmp.Or(redirectURI, m.redirectURI)},
 		formKeyResponseType: {responseTypeCode},
 		formKeyScope:        {microsoftScopes},
 		"state":             {state},
@@ -62,12 +63,12 @@ func (m *MicrosoftProvider) GetAuthURL(state string) string {
 	return microsoftAuthURL + "?" + params.Encode()
 }
 
-func (m *MicrosoftProvider) ExchangeCode(ctx context.Context, code string) (*OAuthTokens, error) {
+func (m *MicrosoftProvider) ExchangeCode(ctx context.Context, code, redirectURI string) (*OAuthTokens, error) {
 	data := url.Values{
 		formKeyCode:         {code},
 		formKeyClientID:     {m.clientID},
 		formKeyClientSecret: {m.clientSecret},
-		formKeyRedirectURI:  {m.redirectURI},
+		formKeyRedirectURI:  {cmp.Or(redirectURI, m.redirectURI)},
 		formKeyGrantType:    {grantTypeAuthCode},
 	}
 	return m.api.token(ctx, m.tokenURL, data)
@@ -210,6 +211,21 @@ func (m *MicrosoftProvider) FindEvent(ctx context.Context, tokens *OAuthTokens, 
 		}
 	}
 	return "", nil
+}
+
+// Account implements Provider.
+func (m *MicrosoftProvider) Account(ctx context.Context, tokens *OAuthTokens) (string, error) {
+	var result struct {
+		Owner struct {
+			Address string `json:"address"`
+		} `json:"owner"`
+	}
+	err := m.api.call(ctx, http.MethodGet, m.apiURL+"/me/calendar?$select=owner", tokens.AccessToken, nil, &result,
+		http.StatusOK)
+	if err != nil {
+		return "", fmt.Errorf("get account: %w", err)
+	}
+	return result.Owner.Address, nil
 }
 
 // DeleteEvent implements Provider.

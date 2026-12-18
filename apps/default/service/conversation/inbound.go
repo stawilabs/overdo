@@ -364,7 +364,11 @@ func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
 			channel = conv.Channel
 		}
 	}
-	err := h.Messenger.Send(ctx, turn.UserID, channel, turn.ReplyMessageID, turn.MessageID, turn.ReplyText)
+	text, err := h.withLinks(ctx, turn)
+	if err != nil {
+		return err
+	}
+	err = h.Messenger.Send(ctx, turn.UserID, channel, turn.ReplyMessageID, turn.MessageID, text)
 	status := models.TurnReplied
 	switch {
 	case errors.Is(err, ErrRefused):

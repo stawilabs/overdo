@@ -40,8 +40,8 @@ func wordSet(words ...string) map[string]bool {
 
 // FastPath reads the simplest replies without a model: yes or no to an offer,
 // "done" with optional minutes, a bare number when the coach asked for
-// minutes, and the words Overdo's own replies suggest: next, status, stop,
-// resume and help. awaiting is what the coach last asked
+// minutes, and the words Overdo's own messages suggest: next, status, stop,
+// resume, help, connect my calendar and disconnect. awaiting is what the coach last asked
 // for. It reports false for anything else, which then goes to the model. A
 // matched intent has confidence 1.
 func FastPath(text, awaiting string) (Intent, bool) {
@@ -61,6 +61,10 @@ func FastPath(text, awaiting string) (Intent, bool) {
 		return fast(business.IntentPropose), true
 	case "status":
 		return fast(business.IntentStatus), true
+	case "connect my calendar", "connect calendar":
+		return fast(business.IntentConnectCalendar), true
+	case "disconnect", "disconnect my calendar", "disconnect calendar":
+		return fast(business.IntentDisconnectCalendar), true
 	}
 
 	if awaiting == awaitingAccept || awaiting == awaitingSlot {

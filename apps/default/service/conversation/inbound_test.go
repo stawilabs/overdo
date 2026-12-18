@@ -1046,8 +1046,8 @@ func (s *InboundSuite) TestEveryIntentHasAReply() {
 			{business.Intent{Kind: "encourage"}, "That counts."},
 			{business.Intent{Kind: "review_answer", Text: "mornings work"}, "One thing to try: Work in the morning."},
 			{business.Intent{Kind: "status"}, "“Run”"},
-			{business.Intent{Kind: "connect_calendar"}, "isn't available here yet"},
-			{business.Intent{Kind: "disconnect_calendar"}, "isn't available here yet"},
+			{business.Intent{Kind: "connect_calendar"}, "aren't available here yet"},
+			{business.Intent{Kind: "disconnect_calendar"}, "aren't available here yet"},
 			{business.Intent{Kind: "set_preferences", Field: "working_hours_start", Text: "10am"}, "10:00 to 17:00"},
 			{
 				business.Intent{Kind: "set_preferences", Field: "working_hours_end", Text: "08:00"},

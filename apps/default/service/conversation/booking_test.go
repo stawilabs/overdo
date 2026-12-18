@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/url"
+	"regexp"
 	"sync"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/conversation"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
 	"stawi.org/overdo/pkg/calendar"
 )
 
@@ -33,11 +35,11 @@ type fakeCalendar struct {
 
 func (f *fakeCalendar) Name() string { return "google" }
 
-func (f *fakeCalendar) GetAuthURL(state string) string {
+func (f *fakeCalendar) GetAuthURL(state, _ string) string {
 	return "https://provider.test/auth?state=" + url.QueryEscape(state)
 }
 
-func (f *fakeCalendar) ExchangeCode(context.Context, string) (*calendar.OAuthTokens, error) {
+func (f *fakeCalendar) ExchangeCode(context.Context, string, string) (*calendar.OAuthTokens, error) {
 	return &calendar.OAuthTokens{
 		AccessToken: "a", RefreshToken: "r", TokenType: "Bearer", ExpiresAt: time.Now().AddDate(1, 0, 0),
 	}, nil
@@ -88,6 +90,10 @@ func (f *fakeCalendar) FindEvent(
 	return "", nil
 }
 
+func (f *fakeCalendar) Account(context.Context, *calendar.OAuthTokens) (string, error) {
+	return "alice@example.com", nil
+}
+
 func (f *fakeCalendar) DeleteEvent(_ context.Context, _ *calendar.OAuthTokens, _ string, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -131,7 +137,8 @@ func (s *InboundSuite) withCalendar(fn func(t *testing.T, e *calendarEnv)) {
 			},
 			EncryptionKey: bytes.Repeat([]byte{7}, 32),
 			StateSigner:   business.NewOAuthStateSigner(bytes.Repeat([]byte{9}, 32), time.Hour),
-			SearchDays:    7, MinInterval: time.Millisecond, CallTimeout: time.Second, Now: now,
+			PublicURL:     "https://overdo.test/overdo/calendar", StartTokens: e.repos.StartToken,
+			SearchDays: 7, MinInterval: time.Millisecond, CallTimeout: time.Second, Now: now,
 		})
 		e.coach = business.NewCoachService(
 			e.cal.Follow(e.events), e.repos.Goal, e.repos.LLMUsage, e.llm, e.cal, 0)
@@ -368,5 +375,33 @@ func (s *InboundSuite) TestMaintenanceQueuesMissedBookings() {
 		require.NoError(t, err)
 		require.EqualValues(t, 1, report.Done[conversation.StepCalendar])
 		require.Contains(t, string(e.ops.bodies[0]), goal.GetID())
+	})
+}
+
+// The links are in the message only: not in what is stored, nor in what the model
+// gets to see.
+func (s *InboundSuite) TestCalendarLinksAreOnlySent() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		id := xid.New().String()
+		e.messenger.failures = 1
+		require.Error(t, e.deliver(id, "alice", "connect my calendar"))
+		require.NoError(t, e.deliver(id, "alice", "connect my calendar"))
+		sent := e.messenger.Sent()
+		last, lost := sent[len(sent)-1], sent[len(sent)-2]
+		require.Equal(t, lost.id, last.id)
+		token := regexp.MustCompile(`https://overdo\.test/overdo/calendar/start\?t=(\S{43})`).
+			FindStringSubmatch(last.text)
+		require.Len(t, token, 2, last.text)
+		require.NotContains(t, last.text, "[link")
+		link, err := e.cal.StartLink(e.ctx, token[1])
+		require.NoError(t, err)
+		require.Equal(t, "alice", link.UserID)
+		require.Equal(t, tenantID, link.TenantID)
+		require.NotContains(t, e.turn(id).ReplyText, token[1])
+		require.NotContains(t, string(e.state().Turns), token[1])
+
+		require.Contains(t, e.say("alice", "Disconnect."), "isn't connected any more")
+		_, err = e.repos.OAuthToken.GetByUserAndProvider(e.ctx, "alice", models.CalendarProviderGoogle)
+		require.True(t, repository.IsNotFound(err))
 	})
 }

@@ -1,6 +1,7 @@
 package calendar
 
 import (
+	"cmp"
 	"context"
 	"encoding/base32"
 	"errors"
@@ -49,10 +50,10 @@ func (g *GoogleProvider) Name() string {
 	return "google"
 }
 
-func (g *GoogleProvider) GetAuthURL(state string) string {
+func (g *GoogleProvider) GetAuthURL(state, redirectURI string) string {
 	params := url.Values{
 		formKeyClientID:     {g.clientID},
-		formKeyRedirectURI:  {g.redirectURI},
+		formKeyRedirectURI:  {cmp.Or(redirectURI, g.redirectURI)},
 		formKeyResponseType: {responseTypeCode},
 		formKeyScope:        {googleScopes},
 		"access_type":       {"offline"},
@@ -62,12 +63,12 @@ func (g *GoogleProvider) GetAuthURL(state string) string {
 	return googleAuthURL + "?" + params.Encode()
 }
 
-func (g *GoogleProvider) ExchangeCode(ctx context.Context, code string) (*OAuthTokens, error) {
+func (g *GoogleProvider) ExchangeCode(ctx context.Context, code, redirectURI string) (*OAuthTokens, error) {
 	data := url.Values{
 		formKeyCode:         {code},
 		formKeyClientID:     {g.clientID},
 		formKeyClientSecret: {g.clientSecret},
-		formKeyRedirectURI:  {g.redirectURI},
+		formKeyRedirectURI:  {cmp.Or(redirectURI, g.redirectURI)},
 		formKeyGrantType:    {grantTypeAuthCode},
 	}
 
@@ -163,6 +164,20 @@ func (g *GoogleProvider) FindEvent(ctx context.Context, tokens *OAuthTokens, cal
 		return "", fmt.Errorf("find event: %w", err)
 	}
 	return id, nil
+}
+
+// Account implements Provider. The scopes do not include the calendar itself, but a
+// list of its events has its title, which is the address unless the owner changed it.
+func (g *GoogleProvider) Account(ctx context.Context, tokens *OAuthTokens) (string, error) {
+	var result struct {
+		Summary string `json:"summary"`
+	}
+	err := g.api.call(ctx, http.MethodGet, g.eventsURL("primary")+"?maxResults=1&fields=summary",
+		tokens.AccessToken, nil, &result, http.StatusOK)
+	if err != nil {
+		return "", fmt.Errorf("get account: %w", err)
+	}
+	return result.Summary, nil
 }
 
 // DeleteEvent implements Provider.

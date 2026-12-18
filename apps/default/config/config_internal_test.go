@@ -53,12 +53,19 @@ func TestCalendarLimitsAreRequired(t *testing.T) {
 	}
 	cfg := valid(t)
 	require.NoError(t, cfg.ValidateRuntime(), "the defaults do")
+	cfg.CalendarPublicURL = "https://x/overdo/calendar"
+	cfg.ServiceEnvironment, cfg.QueueCalendarOpsURI = "production", durableURI
+	require.NoError(t, cfg.ValidateRuntime())
 	for want, change := range map[string]func(*Config){
 		"GOOGLE_CALENDAR_QPS":        func(c *Config) { c.GoogleCalendarQPS = 0 },
 		"MICROSOFT_CALENDAR_QPS":     func(c *Config) { c.MicrosoftCalendarQPS = math.NaN() },
 		"MAX_REPLICAS":               func(c *Config) { c.MaxReplicas = 0 },
 		"CALENDAR_USER_MIN_INTERVAL": func(c *Config) { c.CalendarUserMinInterval = time.Millisecond },
 		"CALENDAR_HTTP_TIMEOUT":      func(c *Config) { c.CalendarHTTPTimeout = time.Minute },
+		"QUEUE_CALENDAR_OPS_URI is":  func(c *Config) { c.QueueCalendarOpsURI = "" },
+		"QUEUE_CALENDAR_OPS_URI":     func(c *Config) { c.ServiceEnvironment = "production" },
+		"CALENDAR_PUBLIC_URL":        func(c *Config) { c.CalendarPublicURL = "http://x/overdo/calendar" },
+		"ends in /calendar":          func(c *Config) { c.CalendarPublicURL = "https://x/overdo/calendar/" },
 	} {
 		broken := valid(t)
 		change(&broken)
@@ -189,11 +196,13 @@ func TestDocumentedQueueURIsAreAccepted(t *testing.T) {
 	cfg := conversationsConfig()
 	cfg.ServiceEnvironment = "production"
 	uris := regexp.MustCompile(`nats://\w\S+`).FindAllString(string(readme), -1)
-	require.Len(t, uris, 3)
+	require.Len(t, uris, 4)
 	cfg.QueueConversationInboundURI, cfg.QueueCheckinIngestURI, cfg.QueueJobsURI = uris[0], uris[1], uris[2]
 	require.Contains(t, uris[1], "subject=overdo.checkins.ingest&")
 	require.Contains(t, uris[2], "subject=overdo.jobs&")
+	require.Contains(t, uris[3], "subject=overdo.calendar.ops&")
 	require.NoError(t, cfg.ValidateRuntime())
+	require.Empty(t, cfg.validateQueue("QUEUE_CALENDAR_OPS_URI", uris[3], minQueueBackoff))
 }
 
 // A model call that outlasts the lease on its message would be done twice.
