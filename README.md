@@ -159,7 +159,7 @@ An old message that comes back after a newer one was applied is not applied; the
 
 Messages that wait are taken in the order they arrived. Three of a person's messages may wait at a time. More are closed
 without being applied, so that nobody fills the queue: the person is told, once a minute at most, and asked to send them
-again. A "stop" or "resume" waits too, and is closed only when the message before it is the same and waits.
+again. A "stop" or "resume" always waits, and then replaces those that wait right before it: the last one counts.
 
 A reply that the notification service refuses as invalid is logged as an error and not sent again. Every other failure,
 a missing route or permission included, is retried.

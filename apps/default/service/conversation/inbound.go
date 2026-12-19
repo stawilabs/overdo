@@ -280,8 +280,8 @@ func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Tur
 		if err != nil {
 			return err
 		}
-		// Asking for silence is heard however much they wrote.
-		if sent > int64(h.InboundLimit) && silence != business.IntentStop {
+		// Asking for silence, or for its end, is heard however much they wrote.
+		if sent > int64(h.InboundLimit) && silence == "" {
 			return h.slowDown(ctx, hd, turn)
 		}
 	}
@@ -290,7 +290,7 @@ func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Tur
 		return err
 	}
 	if surplus {
-		return h.closeSurplus(ctx, hd, turn, silence != "")
+		return h.closeSurplus(ctx, hd, turn)
 	}
 	if err = h.claimPerson(ctx, hd); err != nil {
 		return err
@@ -474,12 +474,8 @@ func (h *inboundHandler) slowDown(ctx context.Context, hd *hold, turn *models.Tu
 }
 
 // closeSurplus closes one message too many. The first of a burst says so, at once
-// and before the answers to those that wait. A repeated stop or resume needs no
-// words: the one that waits does what it asks for.
-func (h *inboundHandler) closeSurplus(ctx context.Context, hd *hold, turn *models.Turn, repeated bool) error {
-	if repeated {
-		return h.drop(ctx, turn)
-	}
+// and before the answers to those that wait.
+func (h *inboundHandler) closeSurplus(ctx context.Context, hd *hold, turn *models.Turn) error {
 	// It may be about their first messages ever.
 	if _, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel); err != nil {
 		return err

@@ -1,6 +1,7 @@
 package conversation
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -12,6 +13,7 @@ import (
 
 	appconfig "stawi.org/overdo/apps/default/config"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
 	"stawi.org/overdo/pkg/calendar"
 )
 
@@ -122,25 +124,39 @@ func (h *inboundHandler) release(ctx context.Context, hd *hold, own bool) {
 // working on has no lease and is not waited for.
 //
 // It reports true for a message that came while enough were waiting. One that waited
-// before keeps its place. So does a stop or resume, as silence says, unless the message
-// before it is the same and waits.
+// before keeps its place. So does a stop or resume, in place of those right before it.
 func (h *inboundHandler) awaitTurn(ctx context.Context, hd *hold, turn *models.Turn, silence string) (bool, error) {
-	now := h.clock()
-	older, err := h.Turns.ActiveBefore(ctx, turn, now, catchUpWindow)
+	older, err := h.Turns.ActiveBefore(ctx, turn, h.clock(), catchUpWindow)
 	if err != nil || older == 0 {
 		return false, err
 	}
-	surplus := older > maxWaiting && len(turn.Plan) == 0 // besides these, one is being worked on
-	if surplus && silence != "" {
-		surplus, err = h.Turns.FollowsWaiting(ctx, turn, silence, now, catchUpWindow)
-	} else if hd.waiting || !hd.fresh {
-		surplus = false
-	}
-	if surplus || err != nil {
-		return surplus, err
+	if older > maxWaiting && len(turn.Plan) == 0 { // besides these, one is being worked on
+		if silence != "" {
+			err = h.replaceSilences(ctx, turn)
+		} else if !hd.waiting && hd.fresh {
+			return true, nil
+		}
 	}
 	hd.waiting = true
-	return false, errPersonClaimed
+	return false, cmp.Or(err, errPersonClaimed)
+}
+
+// replaceSilences closes every stop and resume that waits right before turn, which is
+// one too. So only the person's last wish waits in excess, however often it changed.
+func (h *inboundHandler) replaceSilences(ctx context.Context, turn *models.Turn) error {
+	waiting, err := h.Turns.WaitingBefore(ctx, turn, catchUpWindow)
+	if err != nil {
+		return err
+	}
+	for _, w := range waiting {
+		if w.Intent == "" || len(w.Plan) > 0 { // only stop and resume have an intent so early
+			return nil
+		}
+		if err = h.drop(ctx, w); err != nil && !errors.Is(err, repository.ErrConflict) {
+			return err
+		}
+	}
+	return nil
 }
 
 // retry runs attempt until it succeeds, for up to retryFor after it first

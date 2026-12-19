@@ -562,12 +562,13 @@ func (s *InboundSuite) TestOnlyAFewMessagesOfAPersonWait() {
 			`overdo_turns_total{intent="burst",path="none",status="dropped"}`: 2,
 		}, metrictest.Since(t, before, "overdo_turns_total"))
 
-		// Silence is asked for twice. The first waits for its turn; that is enough.
+		// Silence is asked for twice. The second takes the place of the first.
 		pending = append(pending, e.background("stop1", "stop"))
 		e.arrived("stop1")
 		require.NoError(t, e.deliver("m7", "alice", "ran 7"))
-		require.NoError(t, e.deliver("stop2", "alice", "Stop!"))
-		require.Equal(t, models.TurnDropped, e.turn("stop2").Status)
+		pending = append(pending, e.background("stop2", "Stop!"))
+		require.Eventually(t, func() bool { return e.turn("stop1").Status == models.TurnDropped },
+			10*time.Second, 20*time.Millisecond)
 
 		close(release)
 		for _, done := range pending {
@@ -589,7 +590,7 @@ func (s *InboundSuite) TestOnlyAFewMessagesOfAPersonWait() {
 }
 
 // What has waited before is not turned away when it comes back among many, and a stop
-// is not taken for a repetition when something that waits came between.
+// replaces only those right before it.
 func (s *InboundSuite) TestMessagesThatWaitedKeepTheirPlace() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()
@@ -611,8 +612,10 @@ func (s *InboundSuite) TestMessagesThatWaitedKeepTheirPlace() {
 			insert(id, "")
 		}
 		require.Error(t, e.deliver("stop1", "alice", "stop"), "other messages come between")
-		require.Error(t, e.deliver("stop2", "alice", "stop"), "the one before is back in the queue")
-		require.Equal(t, models.TurnReceived, e.turn("stop2").Status)
+		require.Equal(t, models.TurnReceived, e.turn("stop0").Status)
+		require.Error(t, e.deliver("stop2", "alice", "stop"))
+		require.Equal(t, models.TurnDropped, e.turn("stop1").Status, "although it is back in the queue")
+		require.Equal(t, models.TurnReceived, e.turn("stop0").Status)
 		_, _, err := e.repos.Turn.Insert(e.rest(), &models.Turn{MessageID: "w", UserID: "alice", Channel: "chat"})
 		require.NoError(t, err)
 		require.Error(t, e.deliver("w", "alice", "status"))
@@ -620,36 +623,68 @@ func (s *InboundSuite) TestMessagesThatWaitedKeepTheirPlace() {
 
 		busy, e.now = false, e.now.Add(4*time.Minute)
 		require.NoError(t, e.deliver("stop1", "alice", "stop"))
+		require.Empty(t, e.messenger.Sent())
+		require.NoError(t, e.deliver("stop2", "alice", "stop"))
 		require.Len(t, e.messenger.Sent(), 1)
 	})
 }
 
-// A resume after a stop is not closed among too many either, or the silence would stay.
-func (s *InboundSuite) TestResumeInABurstIsHeard() {
-	s.run(func(t *testing.T, e *inboundEnv) {
-		e.start()
-		e.goal("Run")
-		e.retrying(20 * time.Second)
-		started, release := e.blockProposals()
-		pending := []<-chan error{e.background("m0", "next")}
-		<-started
-		for i, text := range []string{"status", "status", "status", "stop", "resume"} {
-			id := fmt.Sprintf("w%d", i)
-			pending = append(pending, e.background(id, text))
-			e.arrived(id)
-		}
-		require.NoError(t, e.deliver("again", "alice", "Resume."))
-		require.Equal(t, models.TurnDropped, e.turn("again").Status, "one that waits is enough")
-		close(release)
-		for _, done := range pending {
-			require.NoError(t, <-done)
-		}
-		require.Equal(t, models.TurnReplied, e.turn("w4").Status)
-		require.Equal(t, "resume", e.turn("w4").Intent)
-		conv, err := e.repos.Conversation.Get(e.ctx, "alice")
-		require.NoError(t, err)
-		require.Equal(t, models.ConversationActive, conv.Status)
-	})
+// However often a person changes their mind while a message is being worked on, only
+// the last stop or resume waits, and it is what they are told.
+func (s *InboundSuite) TestOnlyTheLastStopOrResumeOfABurstWaits() {
+	for last, want := range map[string]string{
+		"stop": models.ConversationStopped, "resume": models.ConversationActive,
+	} {
+		s.run(func(t *testing.T, e *inboundEnv) {
+			e.start()
+			e.goal("Run")
+			e.retrying(25 * time.Second)
+			started, release := e.blockProposals()
+			pending := []<-chan error{e.background("m0", "next")}
+			<-started
+			send := func(id, text string) {
+				pending = append(pending, e.background(id, text))
+				e.arrived(id)
+			}
+			for i := range 3 {
+				send(fmt.Sprintf("w%d", i), "status")
+			}
+			e.messenger.sent = nil
+			const many = 30 // more than the limit for a person
+			words := []string{"stop", "resume"}
+			if last == "stop" {
+				words = []string{"resume", "stop"}
+			}
+			for i := range many {
+				send(fmt.Sprintf("s%d", i), words[i%2])
+			}
+			received := func() int64 {
+				var n int64
+				require.NoError(t, e.db.DB(e.ctx, true).Model(&models.Turn{}).
+					Where("status = ? AND message_id LIKE 's%'", models.TurnReceived).Count(&n).Error)
+				return n
+			}
+			require.Eventually(t, func() bool { return received() == 1 }, 15*time.Second, 50*time.Millisecond)
+			require.Equal(t, models.TurnReceived, e.turn(fmt.Sprintf("s%d", many-1)).Status)
+			close(release)
+			for _, done := range pending {
+				require.NoError(t, <-done)
+			}
+
+			conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+			require.NoError(t, err)
+			require.Equal(t, want, conv.Status)
+			replies := 0
+			for _, m := range e.messenger.Sent() {
+				if strings.HasPrefix(m.parent, "s") {
+					replies++
+				}
+			}
+			require.Equal(t, 1, replies)
+			require.Equal(t, models.TurnReplied, e.turn(fmt.Sprintf("s%d", many-1)).Status)
+			require.Equal(t, last, e.turn(fmt.Sprintf("s%d", many-1)).Intent)
+		})
+	}
 }
 
 // A stop that comes back after newer messages is still done, unless one of those
