@@ -24,8 +24,17 @@ func TestModelUnderstands(t *testing.T) {
 	})
 	const thesis, spanish, trap = "goal1", "goal2", "goal3"
 	const offer = "Next: outline chapter 2, about 45 min.\nTomorrow 9:00 works — shall I hold it?"
+	const oldOffer = "Next: read two papers, about 45 min.\nTomorrow 9:00 works — shall I hold it?" // sent yesterday
+	const status = "“Finish my thesis”: 3 sessions so far, last one 2 days ago."                    // days after agreeing
 	const agreed = "Great, it's a plan for tomorrow 9:00: outline chapter 2, about 45 min."
 	const giveUp = "Give up on “Learn Spanish”? I'll stop asking about it, and it can't be reopened."
+
+	nine := func(day int) *time.Time { // a day of December 2026, 9:00 there
+		at := time.Date(2026, 12, day, 6, 0, 0, 0, time.UTC)
+		return &at
+	}
+	offeredFor := map[string]*time.Time{offer: nine(23), oldOffer: nine(22)}
+	agreedFor := map[string]*time.Time{agreed: nine(23), status: nine(24)}
 
 	right, all := 0, 0
 	for _, tc := range []struct {
@@ -48,6 +57,10 @@ func TestModelUnderstands(t *testing.T) {
 		{"accept", offer, "yes, but at 3pm", "accept", "", "2026-12-23T15:00"},
 		{"accept", offer, "ok but on Thursday at 10:30", "accept", "", "2026-12-24T10:30"},
 		{"accept", offer, "yes but a bit later", "accept", "", "unclear"},
+		{"accept", offer, "yes, tonight", "accept", "", "unclear"},
+		{"accept", offer, "ok, Thursday", "accept", "", "unclear"},
+		{"accept", oldOffer, "yes, but at 3pm", "accept", "", "2026-12-22T15:00"},
+		{"none", status, "move it to 4pm", "accept", "", "2026-12-24T16:00"},
 		{"minutes", agreed, "move it to Friday 6pm", "accept", "", "2026-12-25T18:00"},
 		{"time", "What day and time do you mean?", "today 17:00", "accept", "", "2026-12-22T17:00"},
 		{"none", "", "stop", "stop", "", ""},
@@ -66,9 +79,10 @@ func TestModelUnderstands(t *testing.T) {
 	} {
 		in := &business.InterpretInput{
 			Text: tc.text, Awaiting: tc.awaiting, Timezone: "Africa/Nairobi",
-			Now: time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC), // a Tuesday, noon there
+			Now:     time.Date(2026, 12, 22, 9, 0, 0, 0, time.UTC), // a Tuesday, noon there
+			Offered: offeredFor[tc.said],
 			Goals: []business.GoalRef{
-				{ID: thesis, Title: "Finish my thesis"},
+				{ID: thesis, Title: "Finish my thesis", Agreed: agreedFor[tc.said]},
 				{ID: spanish, Title: "Learn Spanish"},
 				{
 					ID:    trap,

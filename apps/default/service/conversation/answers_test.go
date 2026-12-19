@@ -1,9 +1,11 @@
 package conversation_test
 
 import (
+	"context"
 	"testing"
 	"time"
 
+	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
 
 	"stawi.org/overdo/apps/default/service/business"
@@ -207,5 +209,130 @@ func (s *InboundSuite) TestTwoGoalsAreNotOfferedTheSameHour() {
 		e.say("alice", "yes")
 		require.Contains(t, e.say("alice", "next for running"), "Today 13:00 works")
 		require.Contains(t, e.say("alice", "next for writing"), "Today 12:15 works", "its own block is no obstacle")
+	})
+}
+
+// A yes ends a goal only when that was the last thing said.
+func (s *InboundSuite) TestQuestionToEndAGoalDoesNotOutliveTheNextMessage() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		spanish, run := e.goal("Learn Spanish"), e.goal("Run")
+		e.llm.answers(map[string]business.Intent{
+			"drop Spanish":     {Kind: "abandon_goal", GoalRef: spanish.GetID()},
+			"finished Spanish": {Kind: "complete_goal", GoalRef: spanish.GetID(), Confidence: 0.7},
+			"start at 8":       {Kind: "set_preferences", Field: "working_hours_start", Text: "08:00"},
+			"next for running": {Kind: "propose", GoalRef: run.GetID()},
+			"what?":            {Kind: "unclear"},
+			"ok":               {Kind: "accept"},
+		})
+		e.say("alice", "next for running")
+		e.say("alice", "yes")
+		for _, name := range []string{"calendar", "status", "start at 8", "what?", "stop"} {
+			require.Contains(t, e.say("alice", "drop Spanish"), "Give up on", name)
+			if name == "calendar" {
+				require.Contains(t, e.told().text, "It's in your calendar")
+			} else {
+				e.say("alice", name)
+			}
+			require.Empty(t, e.state().Awaiting, name)
+			e.say("alice", "ok")
+			require.Equal(t, models.GoalStatusActive, e.status(spanish.GetID()), name)
+		}
+		e.say("alice", "drop Spanish")
+		require.Contains(t, e.say("alice", "yes"), "“Learn Spanish” is closed")
+		require.Equal(t, models.GoalStatusAbandoned, e.status(spanish.GetID()))
+	})
+}
+
+func (s *InboundSuite) TestCheckinReplacesTheQuestionToEndAGoal() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		spanish, run := e.goal("Learn Spanish"), e.goal("Run")
+		e.llm.answers(map[string]business.Intent{
+			"drop Spanish": {Kind: "abandon_goal", GoalRef: spanish.GetID()}, "ok": {Kind: "accept"},
+		})
+		at := e.now.Add(2 * time.Hour)
+		e.accept(run.GetID(), &at)
+		e.say("alice", "drop Spanish")
+		c := e.planned(run.GetID(), models.CheckinBlockStart)
+		e.now = c.DueAt
+		e.fires(c, conversation.FireSent)
+		e.say("alice", "ok")
+		require.Equal(t, models.GoalStatusActive, e.status(spanish.GetID()))
+	})
+}
+
+// The welcome, too, is something said after the question.
+func (s *InboundSuite) TestWelcomeReplacesTheQuestionToEndAGoal() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		spanish := e.goal("Learn Spanish")
+		e.llm.answers(map[string]business.Intent{"drop Spanish": {Kind: "abandon_goal", GoalRef: spanish.GetID()}})
+		e.say("alice", "drop Spanish")
+		require.NoError(t, e.starter.Start(e.rest(), "alice", "Africa/Nairobi", ""))
+		require.Empty(t, e.state().Awaiting)
+		e.say("alice", "drop Spanish")
+		require.NoError(t, e.starter.Start(e.rest(), "alice", "Africa/Nairobi", ""))
+		require.Equal(t, "abandon", e.state().Awaiting, "opening the app again says nothing")
+	})
+}
+
+func (s *InboundSuite) TestYesFromBeforeTheQuestionEndsNothing() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		spanish := e.goal("Learn Spanish")
+		ask := "Give up on “Learn Spanish”? I'll stop asking about it, and it can't be reopened."
+		e.llm.answers(map[string]business.Intent{"drop Spanish": {Kind: "abandon_goal", GoalRef: spanish.GetID()}})
+		last := func() string { sent := e.messenger.Sent(); return sent[len(sent)-1].text }
+
+		// It lay in the queue: its id says when it was written.
+		early := xid.NewWithTime(time.Now().Add(-5 * time.Second)).String()
+		e.say("alice", "drop Spanish")
+		require.NoError(t, e.deliver(early, "alice", "yes"))
+		require.Equal(t, ask, last())
+		require.Equal(t, models.GoalStatusActive, e.status(spanish.GetID()))
+
+		// It waited for the question to be asked.
+		e.say("alice", "status")
+		e.retrying(20 * time.Second)
+		reading, read := make(chan struct{}), make(chan struct{})
+		e.llm.interpret = func(context.Context, *business.InterpretInput) (*business.Intent, error) {
+			close(reading)
+			<-read
+			return &business.Intent{Kind: "abandon_goal", GoalRef: spanish.GetID(), Confidence: 1}, nil
+		}
+		first := e.background("m1", "please drop Spanish")
+		<-reading
+		second := e.background("m2", "yes")
+		e.arrived("m2")
+		close(read)
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+		require.Equal(t, ask, last())
+		require.Equal(t, models.GoalStatusActive, e.status(spanish.GetID()))
+
+		require.NoError(t, e.deliver(xid.NewWithTime(time.Now().Add(2*time.Second)).String(), "alice", "yes"))
+		require.Equal(t, models.GoalStatusAbandoned, e.status(spanish.GetID()))
+	})
+}
+
+func (s *InboundSuite) TestModelIsToldWhichTimesAreMeant() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		goal := e.goal("Write")
+		e.llm.answers(map[string]business.Intent{"hm": {Kind: "unclear"}, "and now?": {Kind: "unclear"}})
+		e.say("alice", "next")
+		offered := e.state().OfferedAt
+		require.NotNil(t, offered)
+		e.say("alice", "hm")
+		e.say("alice", "yes")
+		e.say("alice", "and now?")
+		inputs := e.llm.Inputs()
+		require.Len(t, inputs, 2)
+		require.NotNil(t, inputs[0].Offered)
+		require.True(t, offered.Equal(*inputs[0].Offered))
+		require.Nil(t, inputs[0].Goals[0].Agreed)
+		require.Nil(t, inputs[1].Offered)
+		require.Equal(t, goal.GetID(), inputs[1].Goals[0].ID)
+		require.NotNil(t, inputs[1].Goals[0].Agreed)
+		require.True(t, offered.Equal(*inputs[1].Goals[0].Agreed))
 	})
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/pitabwire/util"
 
 	appconfig "stawi.org/overdo/apps/default/config"
+	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/pkg/calendar"
 )
@@ -20,9 +21,11 @@ const (
 	// holds; after that another may take over. The queue's ack_wait is longer.
 	turnLease = appconfig.ConversationTurnLease
 
-	// maxWaiting is how many messages of one person may wait at a time. The next
-	// goes back to the queue, as each that waits keeps a worker busy.
+	// maxWaiting is how many messages of one person may wait at a time. More are
+	// closed, as each that waits keeps a worker busy and a place in the queue.
 	maxWaiting = 3
+	// burstWindow is how long one notice stands for all that was closed.
+	burstWindow = time.Minute
 
 	defaultRetryFor = 30 * time.Second
 	// defaultGiveUpAfter outlasts most outages. One that is longer costs the replies
@@ -35,7 +38,6 @@ const (
 var (
 	errTurnLeased    = errors.New("another delivery is working on this turn")
 	errPersonClaimed = errors.New("another message of this person is being worked on")
-	errTooManyWait   = errors.New("enough messages of this person are waiting already")
 )
 
 // hold is what one delivery holds exclusively: the turns it works on and, once
@@ -45,10 +47,13 @@ var (
 type hold struct {
 	userID       string
 	messageID    string
+	arrived      time.Time            // when this delivery began
 	claimedUntil time.Time            // zero until the person is claimed
 	leases       map[string]time.Time // message id -> end of its lease
 	conv         *models.Conversation // as opened by this delivery, nil before
 	turn         *models.Turn         // its own, nil before it was read
+	fresh        bool                 // this is the first delivery of its turn
+	waiting      bool                 // it was found a place among those that wait
 }
 
 // clock returns the time as the database keeps it, since leases are matched exactly.
@@ -116,17 +121,27 @@ func (h *inboundHandler) release(ctx context.Context, hd *hold, own bool) {
 // awaitTurn fails while an older message of the person is being worked on or
 // waiting, so that they are taken in the order they came. One that nobody is
 // working on has no lease and is not waited for.
-func (h *inboundHandler) awaitTurn(ctx context.Context, turn *models.Turn) error {
-	older, err := h.Turns.ActiveBefore(ctx, turn, h.clock(), catchUpWindow)
-	switch {
-	case err != nil:
-		return err
-	case older > maxWaiting: // besides these, one is being worked on
-		return errTooManyWait
-	case older > 0:
-		return errPersonClaimed
+//
+// It reports true for a message that came while enough were waiting. One that waited
+// before keeps its place. So does a stop, unless the message before it is a stop that
+// waits: only stops wait in excess, so these are few too.
+func (h *inboundHandler) awaitTurn(ctx context.Context, hd *hold, turn *models.Turn, stop bool) (bool, error) {
+	now := h.clock()
+	older, err := h.Turns.ActiveBefore(ctx, turn, now, catchUpWindow)
+	if err != nil || older == 0 {
+		return false, err
 	}
-	return nil
+	surplus := older > maxWaiting && len(turn.Plan) == 0 // besides these, one is being worked on
+	if surplus && stop {
+		surplus, err = h.Turns.FollowsWaiting(ctx, turn, business.IntentStop, now, catchUpWindow)
+	} else if hd.waiting || !hd.fresh {
+		surplus = false
+	}
+	if surplus || err != nil {
+		return surplus, err
+	}
+	hd.waiting = true
+	return false, errPersonClaimed
 }
 
 // retry runs attempt until it succeeds, for up to retryFor after it first
@@ -137,7 +152,7 @@ func retry(ctx context.Context, retryFor time.Duration, id string, attempt func(
 	var giveUpAt time.Time
 	for pause := firstRetryPause; ; pause = min(pause+pause, maxRetryPause) {
 		err := attempt()
-		if err == nil || ctx.Err() != nil || errors.Is(err, errTooManyWait) {
+		if err == nil || ctx.Err() != nil {
 			return err
 		}
 		if giveUpAt.IsZero() {

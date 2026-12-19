@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/pitabwire/util"
@@ -51,7 +53,7 @@ type plan struct {
 // outcome is what applying a plan produced.
 type outcome struct {
 	text string
-	// next is what the conversation turns to; nil leaves it as it was.
+	// next is what the conversation turns to; nil leaves it as it was, see turnTo.
 	next *focus
 	// deferred marks that the model was unavailable and nothing was done.
 	deferred bool
@@ -88,8 +90,9 @@ func resolve(r *request, state *models.ConversationState, in *business.Intent) *
 		return p
 	}
 	p.pickGoal(r, state)
-	asked := state.Awaiting == awaitingComplete || state.Awaiting == awaitingAbandon
-	if p.GoalID != "" && p.GoalID == state.FocusGoalID && !asked {
+	if asksToEnd(state.Awaiting) {
+		p.Awaiting = ""
+	} else if p.GoalID != "" && p.GoalID == state.FocusGoalID {
 		p.TaskID, p.At = state.OfferedTaskID, state.OfferedAt
 	}
 	p.pickTime(r, state)
@@ -662,10 +665,12 @@ func (h *inboundHandler) suggestTime(
 			return at, ""
 		}
 	}
-	others, err := h.Planner.otherBlocks(ctx, r.userID, goalID)
+	blocks, err := h.Planner.agreedBlocks(ctx, r.userID)
 	if err != nil {
 		util.Log(ctx).WithError(err).Warn("suggesting a time without looking at other goals")
 	}
+	delete(blocks, goalID)
+	others := slices.Collect(maps.Values(blocks))
 	at, ok := business.NextWindowStart(r.prefs, r.now, time.Duration(minutes)*time.Minute, others)
 	if !ok {
 		return nil, note

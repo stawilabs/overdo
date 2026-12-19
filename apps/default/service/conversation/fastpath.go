@@ -110,6 +110,14 @@ func FastPath(text, awaiting string) (business.Intent, bool) {
 	return business.Intent{}, false
 }
 
+// stopOrNone returns IntentStop for a message that plainly asks for silence, else "".
+func stopOrNone(text string) string {
+	if in, _ := FastPath(text, ""); in.Kind == business.IntentStop {
+		return in.Kind
+	}
+	return ""
+}
+
 func fast(kind string) business.Intent {
 	return business.Intent{Kind: kind, Confidence: 1}
 }

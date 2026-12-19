@@ -44,6 +44,7 @@ const (
 	intentOverQuota = "over_quota"
 	intentSlowDown  = "slow_down"
 	intentGivenUp   = "given_up"
+	intentBurst     = "burst"
 )
 
 var errTenancySkipped = errors.New("tenancy checks are disabled on this delivery")
@@ -156,7 +157,7 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 
 	ctx = actAs(ctx, userID, tenantID, partitionID)
 	m := &inbound{id: messageID, userID: userID, channel: n.GetType(), text: cleanText(n.GetData())}
-	hd := &hold{userID: userID, messageID: messageID, leases: map[string]time.Time{}}
+	hd := &hold{userID: userID, messageID: messageID, arrived: time.Now(), leases: map[string]time.Time{}}
 	defer h.release(ctx, hd, true)
 	err := retry(ctx, h.RetryFor, messageID, func() error { return h.handleTurn(ctx, hd, m) })
 	if err != nil && ctx.Err() == nil && !waits(err) && hd.turn != nil &&
@@ -239,8 +240,10 @@ func (h *inboundHandler) takeTurn(ctx context.Context, hd *hold, m *inbound) (*m
 		var created bool
 		turn, created, err = h.Turns.Insert(ctx, &models.Turn{
 			MessageID: m.id, UserID: m.userID, Channel: knownChannel(h.Routes, m.channel), LeasedUntil: until,
+			Intent: stopOrNone(m.text),
 		})
 		if created {
+			hd.fresh = true
 			recordLag(ctx, m.id)
 			hd.leases[m.id] = until
 			return turn, nil
@@ -271,21 +274,25 @@ func (h *inboundHandler) takeTurn(ctx context.Context, hd *hold, m *inbound) (*m
 // process applies turn, after anything the person wrote before it that was
 // understood but never finished.
 func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Turn, text string) error {
+	stop := stopOrNone(text) != ""
 	if len(turn.Plan) == 0 {
 		sent, err := h.Turns.CountUpTo(ctx, turn, h.InboundWindow)
 		if err != nil {
 			return err
 		}
 		// Asking for silence is heard however much they wrote.
-		in, _ := FastPath(text, "")
-		if sent > int64(h.InboundLimit) && in.Kind != business.IntentStop {
+		if sent > int64(h.InboundLimit) && !stop {
 			return h.slowDown(ctx, hd, turn)
 		}
 	}
-	if err := h.awaitTurn(ctx, turn); err != nil {
+	surplus, err := h.awaitTurn(ctx, hd, turn, stop)
+	if err != nil {
 		return err
 	}
-	if err := h.claimPerson(ctx, hd); err != nil {
+	if surplus {
+		return h.closeSurplus(ctx, hd, turn, stop)
+	}
+	if err = h.claimPerson(ctx, hd); err != nil {
 		return err
 	}
 	earlier, err := h.Turns.UnfinishedBefore(ctx, turn, catchUpWindow)
@@ -333,7 +340,7 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 		text = p.Text
 	}
 	// Doing an old message now could undo what a newer one did.
-	late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota)
+	late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota, intentBurst)
 	if err != nil {
 		return err
 	}
@@ -350,6 +357,7 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 	if err != nil {
 		return err
 	}
+	r.written = writtenAt(hd)
 	if p == nil {
 		if p, err = h.understand(ctx, hd, r, turn); err != nil {
 			return err
@@ -457,7 +465,36 @@ func (h *inboundHandler) slowDown(ctx context.Context, hd *hold, turn *models.Tu
 	if first {
 		return h.markApplied(ctx, hd, turn, intentSlowDown, slowDownText)
 	}
-	if err = h.Turns.MarkStatus(ctx, turn.MessageID, models.TurnDropped); err != nil {
+	return h.drop(ctx, turn)
+}
+
+// closeSurplus closes one message too many. The first of a burst says so, at once
+// and before the answers to those that wait. A stop needs no words: one that waits
+// does what it asks for.
+func (h *inboundHandler) closeSurplus(ctx context.Context, hd *hold, turn *models.Turn, stop bool) error {
+	if stop {
+		return h.drop(ctx, turn)
+	}
+	// It may be about their first messages ever.
+	if _, err := openConversation(ctx, h.Conversations, h.DefaultChannel, turn.UserID, turn.Channel); err != nil {
+		return err
+	}
+	// Dated a window back, so that it does not stand for the notice of slowDown.
+	first, err := h.Conversations.ClaimSlowdown(
+		ctx, turn.UserID, turn.MessageID, h.Now().Add(-h.InboundWindow), burstWindow)
+	if err != nil {
+		return err
+	}
+	if first {
+		return h.markApplied(ctx, hd, turn, intentBurst, burstText)
+	}
+	turn.Intent = intentBurst
+	return h.drop(ctx, turn)
+}
+
+// drop closes a turn without a reply.
+func (h *inboundHandler) drop(ctx context.Context, turn *models.Turn) error {
+	if err := h.Turns.MarkStatus(ctx, turn.MessageID, models.TurnDropped); err != nil {
 		return err
 	}
 	turn.Status = models.TurnDropped
@@ -470,10 +507,12 @@ type request struct {
 	userID string
 	text   string
 	now    time.Time
-	conv   *models.Conversation
-	prefs  *models.UserPreferences
-	goals  []*models.Goal // open goals (active or paused), newest first
-	plan   *plan
+	// written is when the message was written.
+	written time.Time
+	conv    *models.Conversation
+	prefs   *models.UserPreferences
+	goals   []*models.Goal // open goals (active or paused), newest first
+	plan    *plan
 }
 
 func (h *inboundHandler) newRequest(
@@ -586,10 +625,21 @@ func (h *inboundHandler) interpret(
 	in := &business.InterpretInput{
 		Text: r.text, Awaiting: awaiting, Timezone: r.prefs.Timezone, Now: r.now, Recent: recentTurns(state),
 	}
-	for _, g := range r.goals {
-		in.Goals = append(in.Goals, business.GoalRef{ID: g.GetID(), Title: g.Title})
+	if awaiting == awaitingAccept || awaiting == awaitingSlot {
+		in.Offered = state.OfferedAt
 	}
-	if err := h.renew(ctx, hd); err != nil {
+	blocks, err := h.Planner.agreedBlocks(ctx, r.userID)
+	if err != nil {
+		util.Log(ctx).WithError(err).Warn("reading a message without the agreed times")
+	}
+	for _, g := range r.goals {
+		ref := business.GoalRef{ID: g.GetID(), Title: g.Title}
+		if b, ok := blocks[ref.ID]; ok {
+			ref.Agreed = &b.Start
+		}
+		in.Goals = append(in.Goals, ref)
+	}
+	if err = h.renew(ctx, hd); err != nil {
 		return nil, false, err
 	}
 	intent, err := h.Interpreter.Interpret(ctx, in)
@@ -621,12 +671,7 @@ func (h *inboundHandler) remember(
 			return err
 		}
 		state.ClaimedBy, state.ClaimedUntil = hd.messageID, hd.claimedUntil
-		if out.next != nil {
-			state.FocusGoalID = out.next.goalID
-			state.Awaiting = out.next.awaiting
-			state.OfferedTaskID = out.next.taskID
-			state.OfferedAt = out.next.offeredAt
-		}
+		turnTo(state, out.next)
 		if state.Turns, err = addExchange(state.Turns, exchange{
 			MessageID: turn.MessageID, User: truncate(text, maxRecentChars), Overdo: truncate(out.text, maxRecentChars),
 		}); err != nil {

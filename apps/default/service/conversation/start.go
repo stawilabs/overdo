@@ -96,7 +96,15 @@ func (s *Starter) Start(ctx context.Context, userID, timezone, channel string) e
 
 // welcome sends the welcome, with the question where the person is when ask is set.
 func (s *Starter) welcome(ctx context.Context, conv *models.Conversation, ask bool) error {
-	if err := s.setAwaitingTimezone(ctx, conv.UserID, ask); err != nil {
+	err := changeState(ctx, s.states, conv.UserID, func(state *models.ConversationState) (bool, error) {
+		asked := asksToEnd(state.Awaiting)
+		turnTo(state, nil)
+		return asked, nil
+	})
+	if err != nil {
+		return fmt.Errorf("start conversation: %w", err)
+	}
+	if err = s.setAwaitingTimezone(ctx, conv.UserID, ask); err != nil {
 		return err
 	}
 	welcomeID, err := s.convs.ClaimWelcomeMessageID(ctx, conv.UserID, util.IDString())

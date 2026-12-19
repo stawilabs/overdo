@@ -409,10 +409,7 @@ func remember(
 		if state.Turns, err = addExchange(state.Turns, said); err != nil {
 			return false, err
 		}
-		if next != nil {
-			state.FocusGoalID, state.Awaiting = next.goalID, next.awaiting
-			state.OfferedTaskID, state.OfferedAt = next.taskID, next.offeredAt
-		}
+		turnTo(state, next)
 		return true, nil
 	})
 }

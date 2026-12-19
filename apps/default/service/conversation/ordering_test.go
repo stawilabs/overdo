@@ -12,6 +12,7 @@ import (
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/conversation"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/pkg/metrictest"
 )
 
 // retrying gives deliveries d to get past a short problem.
@@ -519,13 +520,15 @@ func (s *InboundSuite) TestDeadMessageDoesNotHoldUpANewerOne() {
 	})
 }
 
-// One person's burst must not take every worker.
+const burstText = "That was a lot at once. I'm answering the first ones; please send the rest again."
+
+// One person's burst must not take every worker, nor every place in the queue.
 func (s *InboundSuite) TestOnlyAFewMessagesOfAPersonWait() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()
 		goal := e.goal("Run")
 		e.messenger.sent = nil
-		minutes := map[string]int{"ran 1": 1, "ran 2": 2, "ran 3": 3, "ran 4": 4}
+		minutes := map[string]int{"ran 1": 1, "ran 2": 2, "ran 3": 3, "ran 9": 9}
 		e.llm.interpret = func(_ context.Context, in *business.InterpretInput) (*business.Intent, error) {
 			return &business.Intent{Kind: "log_session", Minutes: minutes[in.Text], Text: in.Text}, nil
 		}
@@ -537,20 +540,86 @@ func (s *InboundSuite) TestOnlyAFewMessagesOfAPersonWait() {
 			pending = append(pending, e.background("m"+n, "ran "+n))
 			e.arrived("m" + n)
 		}
+
+		before := metrictest.Read(t)
+		e.messenger.failures = 1 // the notice is cut short once
 		at := time.Now()
-		require.Error(t, e.deliver("m4", "alice", "ran 4"))
-		require.Less(t, time.Since(at), 3*time.Second, "sent back at once")
+		require.NoError(t, e.deliver("m4", "alice", "ran 4"))
+		for _, id := range []string{"m4", "m5", "m6", "m6"} {
+			require.NoError(t, e.deliver(id, "alice", "ran 5"))
+		}
+		require.Less(t, time.Since(at), 5*time.Second, "closed at once")
+		var told []string
+		for _, m := range e.messenger.Sent() {
+			told = append(told, m.text)
+		}
+		require.Equal(t, []string{burstText, burstText}, told, "the failed send and its retry")
+		require.Equal(t, models.TurnReplied, e.turn("m4").Status)
+		require.Equal(t, models.TurnDropped, e.turn("m5").Status)
+		require.Equal(t, metrictest.Values{
+			`overdo_turns_total{intent="burst",path="none",status="replied"}`: 1,
+			`overdo_turns_total{intent="burst",path="none",status="dropped"}`: 2,
+		}, metrictest.Since(t, before, "overdo_turns_total"))
+
+		// Silence is asked for twice. The first waits for its turn; that is enough.
+		pending = append(pending, e.background("stop1", "stop"))
+		e.arrived("stop1")
+		require.NoError(t, e.deliver("m7", "alice", "ran 7"))
+		require.NoError(t, e.deliver("stop2", "alice", "Stop!"))
+		require.Equal(t, models.TurnDropped, e.turn("stop2").Status)
+
 		close(release)
 		for _, done := range pending {
 			require.NoError(t, <-done)
 		}
-		require.NoError(t, e.deliver("m4", "alice", "ran 4"))
 		var read []string
 		for _, in := range e.llm.Inputs() {
 			read = append(read, in.Text)
 		}
-		require.Equal(t, []string{"ran 1", "ran 2", "ran 3", "ran 4"}, read)
+		require.Equal(t, []string{"ran 1", "ran 2", "ran 3"}, read)
+		require.Equal(t, 3, e.countEvents(goal.GetID())[models.EventSessionCompleted])
+		conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+		require.NoError(t, err)
+		require.Equal(t, models.ConversationStopped, conv.Status)
+
+		require.NoError(t, e.deliver("m9", "alice", "ran 9"))
 		require.Equal(t, 4, e.countEvents(goal.GetID())[models.EventSessionCompleted])
+	})
+}
+
+// What has waited before is not turned away when it comes back among many, and a stop
+// is not taken for a repetition when something that waits came between.
+func (s *InboundSuite) TestMessagesThatWaitedKeepTheirPlace() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.messenger.sent = nil
+		insert := func(id, intent string) {
+			_, _, err := e.repos.Turn.Insert(e.rest(), &models.Turn{
+				MessageID:   id,
+				UserID:      "alice",
+				Channel:     "chat",
+				Intent:      intent,
+				LeasedUntil: e.now.Add(3 * time.Minute),
+			})
+			require.NoError(t, err)
+		}
+		busy := true
+		e.fail.busy = func(string) bool { return busy }
+		require.Error(t, e.deliver("stop0", "alice", "stop"), "back to the queue")
+		for _, id := range []string{"a", "b", "c", "d"} {
+			insert(id, "")
+		}
+		require.Error(t, e.deliver("stop1", "alice", "stop"), "other messages come between")
+		require.Error(t, e.deliver("stop2", "alice", "stop"), "the one before is back in the queue")
+		require.Equal(t, models.TurnReceived, e.turn("stop2").Status)
+		_, _, err := e.repos.Turn.Insert(e.rest(), &models.Turn{MessageID: "w", UserID: "alice", Channel: "chat"})
+		require.NoError(t, err)
+		require.Error(t, e.deliver("w", "alice", "status"))
+		require.Equal(t, models.TurnReceived, e.turn("w").Status)
+
+		busy, e.now = false, e.now.Add(4*time.Minute)
+		require.NoError(t, e.deliver("stop1", "alice", "stop"))
+		require.Len(t, e.messenger.Sent(), 1)
 	})
 }
 

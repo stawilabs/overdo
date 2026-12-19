@@ -19,6 +19,7 @@ const maxListedGoals = 5
 const (
 	deferredText  = "I couldn't think that through just now — try again in a minute."
 	slowDownText  = "You're sending a lot — give me a moment."
+	burstText     = "That was a lot at once. I'm answering the first ones; please send the rest again."
 	overQuotaText = "I've done all the thinking I can for today, but the simple things still work: " +
 		"“yes”, “no”, “done 45”, “status” or “stop”. Ask me the rest tomorrow."
 	givenUpText    = "Sorry, something went wrong with your message and I couldn't finish it. Could you send it again?"

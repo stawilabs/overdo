@@ -112,7 +112,7 @@ func countReturned(ctx context.Context, turn *models.Turn, err error) {
 
 // waits reports whether err only says that the person's other messages come first.
 func waits(err error) bool {
-	return errors.Is(err, errTooManyWait) || errors.Is(err, errPersonClaimed) || errors.Is(err, errTurnLeased)
+	return errors.Is(err, errPersonClaimed) || errors.Is(err, errTurnLeased)
 }
 
 func recordReply(ctx context.Context, turn *models.Turn) {

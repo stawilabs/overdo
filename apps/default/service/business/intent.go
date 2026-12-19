@@ -113,6 +113,8 @@ type Intent struct {
 type GoalRef struct {
 	ID    string
 	Title string
+	// Agreed is when the block that is agreed for the goal starts, if one is.
+	Agreed *time.Time
 }
 
 // TurnSummary is one earlier message of the conversation. Role is "user" or "overdo".
@@ -127,6 +129,8 @@ type InterpretInput struct {
 	Text string
 	// Awaiting is what the coach last asked for ("accept", "minutes", "timezone", "none", ...).
 	Awaiting string
+	// Offered is the time put to the person, when Awaiting is about a time.
+	Offered  *time.Time
 	Timezone string
 	Goals    []GoalRef
 	Recent   []TurnSummary

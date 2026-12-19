@@ -520,23 +520,21 @@ func latestBlock(events []*models.Event) (string, time.Time, time.Time) {
 	return "", time.Time{}, time.Time{}
 }
 
-// otherBlocks returns the blocks agreed for the person's other goals.
-func (p *Planner) otherBlocks(ctx context.Context, userID, goalID string) ([]calendar.TimeSlot, error) {
-	goals, err := p.Checkins.GoalsWithBlocks(ctx, userID, p.Now().Add(-business.MaxTaskMinutes*time.Minute))
+// agreedBlocks returns the blocks that are agreed and not over, by goal.
+func (p *Planner) agreedBlocks(ctx context.Context, userID string) (map[string]calendar.TimeSlot, error) {
+	now := p.Now()
+	goals, err := p.Checkins.GoalsWithBlocks(ctx, userID, now.Add(-business.MaxTaskMinutes*time.Minute))
 	if err != nil {
 		return nil, err
 	}
-	var blocks []calendar.TimeSlot
-	for _, other := range goals {
-		if other == goalID {
-			continue
-		}
-		events, listErr := p.Events.ListFromTasks(ctx, other)
+	blocks := map[string]calendar.TimeSlot{}
+	for _, goalID := range goals {
+		events, listErr := p.Events.ListFromTasks(ctx, goalID)
 		if listErr != nil {
 			return blocks, listErr
 		}
-		if task, start, end := agreedBlock(events); task != "" {
-			blocks = append(blocks, calendar.TimeSlot{Start: start, End: end})
+		if task, start, end := agreedBlock(events); task != "" && end.After(now) {
+			blocks[goalID] = calendar.TimeSlot{Start: start, End: end}
 		}
 	}
 	return blocks, nil

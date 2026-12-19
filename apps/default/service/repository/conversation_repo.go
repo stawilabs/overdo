@@ -154,7 +154,7 @@ func (r *conversationRepository) ClaimSlowdown(
 	res := r.Pool().DB(ctx, false).Table(models.Conversation{}.TableName()).
 		Where("user_id = ? AND deleted_at IS NULL", userID).
 		Where("slowdown_at IS NULL OR slowdown_at <= ? OR slowdown_message_id = ?", now.Add(-window), messageID).
-		Updates(map[string]any{"slowdown_at": now, "slowdown_message_id": messageID, columnModifiedAt: now})
+		Updates(map[string]any{"slowdown_at": now, "slowdown_message_id": messageID, columnModifiedAt: time.Now()})
 	if res.Error != nil {
 		return false, fmt.Errorf("claim slowdown: %w", res.Error)
 	}
@@ -216,6 +216,15 @@ type TurnRepository interface {
 	// whose lease still runs: those being worked on or waiting. Turns are
 	// ordered by arrival here and below.
 	ActiveBefore(ctx context.Context, t *models.Turn, now time.Time, window time.Duration) (int64, error)
+	// FollowsWaiting reports whether the latest of those unapplied turns, active or
+	// not, is active and was stored with intent.
+	FollowsWaiting(
+		ctx context.Context,
+		t *models.Turn,
+		intent string,
+		now time.Time,
+		window time.Duration,
+	) (bool, error)
 	// UnfinishedBefore returns the user's turns from the window before t that
 	// were understood but not applied, oldest first. Only turns of t's tenancy
 	// count, as the caller acts in that one.
@@ -392,6 +401,21 @@ func (r *turnRepository) ActiveBefore(
 		return 0, fmt.Errorf("count active turns: %w", err)
 	}
 	return n, nil
+}
+
+func (r *turnRepository) FollowsWaiting(
+	ctx context.Context,
+	t *models.Turn,
+	intent string,
+	now time.Time,
+	window time.Duration,
+) (bool, error) {
+	var last []*models.Turn
+	err := before(r.Pool().DB(ctx, false), t, window).Order("seq DESC").Limit(1).Find(&last).Error
+	if err != nil {
+		return false, fmt.Errorf("find the turn before: %w", err)
+	}
+	return len(last) == 1 && last[0].Intent == intent && !last[0].LeasedUntil.Before(now), nil
 }
 
 // before selects the user's unapplied turns from the window before t.

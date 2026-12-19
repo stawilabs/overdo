@@ -2,13 +2,48 @@ package conversation
 
 import (
 	"context"
+	"time"
+
+	"github.com/rs/xid"
 
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 )
 
+// asksToEnd reports whether awaiting waits for a yes to ending a goal. The state's
+// OfferedTaskID is then the last event of that goal, and OfferedAt when it was asked.
+func asksToEnd(awaiting string) bool {
+	return awaiting == awaitingComplete || awaiting == awaitingAbandon
+}
+
+// turnTo records what the conversation is about after something was said. Without next
+// that stays, but a question whether to end a goal is over: a later "ok" may answer
+// what was said since.
+func turnTo(state *models.ConversationState, next *focus) {
+	if next != nil {
+		state.FocusGoalID, state.Awaiting = next.goalID, next.awaiting
+		state.OfferedTaskID, state.OfferedAt = next.taskID, next.offeredAt
+	} else if asksToEnd(state.Awaiting) {
+		state.Awaiting, state.OfferedTaskID, state.OfferedAt = "", "", nil
+	}
+}
+
+// writtenAt is when hd's own message was written, as far as can be told: when Overdo
+// first saw it, or before that the time in its id, which the person's app chose.
+func writtenAt(hd *hold) time.Time {
+	seen := hd.turn.CreatedAt // in whole seconds, rounded down
+	if hd.fresh {
+		seen = hd.arrived
+	}
+	if id, err := xid.FromString(hd.messageID); err == nil && id.Time().Before(seen) {
+		return id.Time()
+	}
+	return seen
+}
+
 // answersEnding reads the answer to the question whether to end a goal, which is
-// about that goal only. It reports false when the message is about something else.
+// about that goal only. It reports false when the message is about something else. A
+// yes from before the question was meant for something else too, so it is asked again.
 func (p *plan) answersEnding(r *request, state *models.ConversationState) bool {
 	var kind string
 	switch state.Awaiting {
@@ -25,7 +60,8 @@ func (p *plan) answersEnding(r *request, state *models.ConversationState) bool {
 	}
 	switch in.Kind {
 	case business.IntentAccept, kind:
-		p.Intent.Kind, p.Sure, p.Seen = kind, true, state.OfferedTaskID
+		p.Intent.Kind, p.Seen = kind, state.OfferedTaskID
+		p.Sure = state.OfferedAt != nil && !r.written.Before(*state.OfferedAt)
 	case business.IntentReject:
 		p.Ask, p.Awaiting = "OK, “"+r.title(state.FocusGoalID)+"” stays open. "+askNextText, ""
 	default:
@@ -71,9 +107,10 @@ func (h *inboundHandler) endGoal(ctx context.Context, r *request) (*outcome, err
 			last = d.RecentEvents[n-1].GetID()
 		}
 		if !p.Sure || (p.Seen != "" && p.Seen != last) {
+			now := time.Now() // the clock of writtenAt
 			return &outcome{
 				text: endGoalText(kind, d.Goal.Title),
-				next: &focus{goalID: p.GoalID, awaiting: awaiting, taskID: last},
+				next: &focus{goalID: p.GoalID, awaiting: awaiting, taskID: last, offeredAt: &now},
 			}, nil
 		}
 	case d.Goal.Status != status: // otherwise an earlier try got this far
