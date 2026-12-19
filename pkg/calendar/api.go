@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"go.opentelemetry.io/otel/metric"
 )
 
 // ErrUnauthorized means the provider did not accept the access token. A new one
@@ -53,14 +55,15 @@ type api struct {
 	client  *http.Client
 	limiter *Limiter
 	breaker *Breaker
+	label   metric.MeasurementOption // the provider, for metrics
 }
 
 // newAPI uses client, which must not retry by itself: the limits here would not
 // see that. It does not follow redirects, for the same reason.
-func newAPI(client *http.Client, limiter *Limiter) *api {
+func newAPI(provider string, client *http.Client, limiter *Limiter) *api {
 	direct := *client
 	direct.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	return &api{client: &direct, limiter: limiter, breaker: &Breaker{}}
+	return &api{client: &direct, limiter: limiter, breaker: &Breaker{}, label: providerLabel(provider)}
 }
 
 // send makes one request, once the person's gate, the limiter and the breaker let
@@ -82,6 +85,7 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 	if err = a.limiter.Wait(ctx); err != nil {
 		return 0, nil, err
 	}
+	defer a.recordBreaker(ctx)
 	if wait := a.breaker.Allow(time.Now()); wait > 0 {
 		return 0, nil, &ThrottledError{RetryAfter: wait}
 	}
@@ -101,6 +105,7 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 	}
 	about, throttled := throttle(status, header, body)
 	if throttled {
+		throttledTotal.Add(ctx, 1, a.label)
 		wait, asked := RetryAfter(header, now)
 		if status == http.StatusServiceUnavailable {
 			a.breaker.Failure(now, admitted.person, wait)

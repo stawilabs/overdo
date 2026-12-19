@@ -8,10 +8,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/pitabwire/frame/v3/telemetry"
 	"github.com/pitabwire/frame/v3/workerpool"
 	"github.com/pitabwire/util"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric"
 
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
@@ -68,11 +68,7 @@ type MaintainerDeps struct {
 
 // Maintainer makes up for what got lost on the way and deletes what is old. What
 // it costs depends on how much there is of that, not on how many goals there are.
-type Maintainer struct {
-	MaintainerDeps
-
-	backlog telemetry.Gauge
-}
+type Maintainer struct{ MaintainerDeps }
 
 // Report says what a maintenance pass did, by step.
 type Report struct {
@@ -96,9 +92,7 @@ func NewMaintainer(deps MaintainerDeps) *Maintainer {
 	if deps.PassBudget == 0 {
 		deps.PassBudget = maintenancePassBudget
 	}
-	return &Maintainer{MaintainerDeps: deps, backlog: telemetry.NewBusinessMetrics("overdo").
-		Gauge("overdo_retention_backlog",
-			"Rows that the last maintenance pass did not get to, by step; 20 batches means at least that many")}
+	return &Maintainer{deps}
 }
 
 // maintenanceStep takes one batch. run returns how many rows it dealt with and
@@ -131,10 +125,18 @@ func (m *Maintainer) Run(ctx context.Context) (Report, error) {
 			errs = append(errs, fmt.Errorf("maintenance: %s: %w", s.name, err))
 		}
 	}
+	result := runSucceeded
+	if len(errs) > 0 {
+		result = runFailed
+	}
 	if pass.Err() != nil && ctx.Err() == nil {
+		result = runCutShort
 		// What was cut short is for the next pass, unless this one got nowhere.
 		report.More = all > 0
 		util.Log(ctx).Warn("maintenance ran out of time", "step", last)
+	}
+	if ctx.Err() == nil {
+		countRun(ctx, result)
 	}
 	util.Log(ctx).Info("maintenance ran", "done", report.Done, "left", report.Left)
 	return report, errors.Join(errs...)
@@ -153,7 +155,7 @@ func (m *Maintainer) step(ctx context.Context, s maintenanceStep, report *Report
 		}
 	}
 	report.Left[s.name] = left
-	m.backlog.Record(ctx, left, attribute.String("step", s.name))
+	retentionBacklog.Record(ctx, left, metric.WithAttributes(attribute.String("step", s.name)))
 	return done, more, err
 }
 

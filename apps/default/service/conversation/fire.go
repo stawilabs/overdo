@@ -95,19 +95,36 @@ type verdict struct {
 func (f *Firer) Fire(ctx context.Context, checkinID string, version uint) (string, error) {
 	c, err := f.Planner.Checkins.Get(ctx, checkinID)
 	if repository.IsNotFound(err) {
+		countCheckin(ctx, kindUnknown, FireStale)
 		return FireStale, nil
 	}
 	if err != nil {
+		countCheckin(ctx, kindUnknown, resultFailed)
 		return "", err
 	}
 	ctx = actAs(ctx, c.UserID, c.TenantID, c.PartitionID)
+	if c.Version == version { // what it came to was counted when it did
+		switch c.Status {
+		case models.CheckinSent:
+			return FireSent, f.afterStart(ctx, c)
+		case models.CheckinMissed:
+			return FireMissed, f.afterStart(ctx, c)
+		}
+	}
+	result, err := f.fireVersion(ctx, c, version)
 	switch {
-	case c.Version != version || c.Status == models.CheckinCancelled:
+	case err == nil || result == FireSent || result == FireMissed: // these stand, whatever came after
+		countCheckin(ctx, c.Kind, result)
+	case ctx.Err() == nil:
+		countCheckin(ctx, c.Kind, resultFailed)
+	}
+	return result, err
+}
+
+func (f *Firer) fireVersion(ctx context.Context, c *models.Checkin, version uint) (string, error) {
+	switch {
+	case c.Version != version:
 		return FireStale, nil
-	case c.Status == models.CheckinSent:
-		return FireSent, f.afterStart(ctx, c)
-	case c.Status == models.CheckinMissed:
-		return FireMissed, f.afterStart(ctx, c)
 	case c.Status != models.CheckinScheduled:
 		return FireStale, nil // calendar work that was begun without its timer
 	case c.Kind == models.CheckinCalendar && f.Calendar == nil:

@@ -195,3 +195,25 @@ queue and counts as in hand.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.
+
+### Metrics
+
+Frame exports them when a metrics exporter is configured (`OTEL_METRICS_EXPORTER`). Histograms are in seconds and end in
+`_seconds`. No label holds an id, a text or anything else that people or providers wrote.
+
+| Metric | Labels | What it tells |
+|---|---|---|
+| `overdo_turns_total` | `path` fast, llm, none; `intent`; `status` | Messages that were `replied`, `deferred`, `refused` or `dropped`; also deliveries that were `returned` to the queue after a failure or went back `waiting` for the person's other messages |
+| `overdo_reply_seconds` | `path` | From when Overdo first saw a message until its reply was handed over |
+| `overdo_inbound_lag_seconds` | | From when a message was written until Overdo first saw it. The time is the one in its id, which the sender chose: whole seconds, and left out when impossible |
+| `overdo_inbound_given_up_total` | `reason` undecodable, unaddressed, partition | Messages dropped for good before they became a turn |
+| `overdo_sends_total` | `outcome` sent, refused, failed | Tries to hand a message to the notification service |
+| `overdo_llm_seconds` | `op`, `outcome` ok, failed, unusable | Model calls, with their retries |
+| `overdo_checkins_total` | `kind`, `result` | Timers that were `scheduled`, and what became of those that fired. `failed` is one try |
+| `overdo_checkin_ingest_failures_total` | | Deliveries that could not be handed to Trustage |
+| `overdo_maintenance_runs_total` | `result` success, failure, out_of_time | Maintenance passes |
+| `overdo_retention_backlog` | `step` | What the last pass left |
+| `overdo_calendar_ops_total` | `provider`, `outcome` | Bookings and removals: `booked`, `cancelled`, why not, or `throttled` and `error`, which are tried again |
+| `overdo_calendar_throttled_total` | `provider` | Requests the provider answered with "not now" |
+| `overdo_calendar_breaker_open` | `provider` | 1 while the replica holds back its calls, as of its last one |
+| `overdo_calendar_waiting_seconds` | | How long calendar work has waited, each time it has to wait again |

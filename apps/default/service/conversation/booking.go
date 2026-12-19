@@ -159,6 +159,7 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 		wait = max(wait, throttled.RetryAfter)
 	}
 	wait += rand.N(wait / waitSpread) //nolint:gosec // spreads people, not security
+	calendarWaitingSeconds.Record(ctx, max(0, now.Sub(work.AgreedAt).Seconds()))
 	err := w.Planner.place(ctx, work, work.AgreedAt, now.Add(wait))
 	if errors.Is(err, repository.ErrConflict) {
 		return nil // another worker took over

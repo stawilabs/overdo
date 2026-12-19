@@ -33,6 +33,8 @@ type plan struct {
 	At     *time.Time `json:"at,omitempty"`
 	// Text is the message, kept so that the turn can be finished without it.
 	Text string `json:"text,omitempty"`
+	// Interpreted marks that the model read the message.
+	Interpreted bool `json:"interpreted,omitempty"`
 	// Ask, when set, is the question to put to the person instead of acting.
 	Ask string `json:"ask,omitempty"`
 	// Awaiting is what the coach waits for after asking, or still waits for

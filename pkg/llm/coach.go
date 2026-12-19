@@ -196,6 +196,8 @@ func (c *Coach) complete(ctx context.Context, op, model, system, user string, ou
 	ctx, span := tracer.Start(ctx, "llm."+op)
 	defer span.End()
 	span.SetAttributes(attribute.String("llm.model", model))
+	began, outcome := time.Now(), callUnusable
+	defer func() { recordCall(ctx, op, outcome, began) }()
 
 	params := openai.ChatCompletionNewParams{
 		Model: model,
@@ -215,6 +217,7 @@ func (c *Coach) complete(ctx context.Context, op, model, system, user string, ou
 
 	resp, err := c.client.Chat.Completions.New(ctx, params)
 	if err != nil {
+		outcome = callFailed
 		span.RecordError(err)
 		return fmt.Errorf("%s: chat completion: %w", op, err)
 	}
@@ -229,6 +232,7 @@ func (c *Coach) complete(ctx context.Context, op, model, system, user string, ou
 	if decodeErr := decodeJSONObject(resp.Choices[0].Message.Content, out); decodeErr != nil {
 		return fmt.Errorf("%s: %w", op, decodeErr)
 	}
+	outcome = callOK
 	return nil
 }
 

@@ -1,6 +1,7 @@
 package business
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -368,6 +369,7 @@ func (s *CalendarService) book(
 		util.Log(ctx).WithError(err).Warn("a calendar refused a booking for good", "goal_id", entry.GoalID)
 		reason = models.ReasonUnusable
 	case err != nil:
+		countFailedOp(ctx, entry.Provider, err)
 		return err
 	}
 	entry.Status, entry.ExternalEventID = models.CalendarStatusScheduled, externalID
@@ -377,6 +379,9 @@ func (s *CalendarService) book(
 	err = s.Entries.Save(ctx, entry)
 	if errors.Is(err, repository.ErrConflict) && externalID != "" {
 		return errors.Join(err, s.discard(ctx, entry))
+	}
+	if err == nil {
+		countCalendarOp(ctx, entry.Provider, cmp.Or(reason, opBooked))
 	}
 	return err
 }
@@ -494,22 +499,32 @@ func (s *CalendarService) remove(ctx context.Context, entry *models.CalendarEntr
 	if entry.Status == models.CalendarStatusBooking && s.Now().Sub(entry.ModifiedAt) < bookingLease {
 		return ErrBookingBusy
 	}
+	outcome := models.ReasonNotConnected
 	if conn, ok := s.connectionOf(entry, nil); ok {
+		outcome = opCancelled
 		err := conn.remove(conn.gated(ctx), entry)
 		switch {
 		case errors.Is(err, calendar.ErrUnusable), errors.Is(err, errRevokedBefore):
 			util.Log(ctx).WithError(err).Warn("a calendar event cannot be removed", "goal_id", entry.GoalID)
 			entry.Reason, entry.SettledAt = models.ReasonNotRemoved, nil
+			outcome = entry.Reason
 		case errors.Is(err, calendar.ErrRevoked):
 			entry.Reason, entry.SettledAt = models.ReasonDisconnected, nil
+			outcome = entry.Reason
 		case errors.Is(err, ErrCalendarNotConnected):
 			util.Log(ctx).Info("a calendar event stays, as the calendar is disconnected", "goal_id", entry.GoalID)
+			outcome = models.ReasonNotConnected
 		case err != nil:
+			countFailedOp(ctx, entry.Provider, err)
 			return err
 		}
 	}
 	entry.Status = models.CalendarStatusCancelled
-	return s.Entries.Save(ctx, entry)
+	err := s.Entries.Save(ctx, entry)
+	if err == nil {
+		countCalendarOp(ctx, entry.Provider, outcome)
+	}
+	return err
 }
 
 // untold reports whether the person has yet to learn something from an entry that

@@ -419,6 +419,7 @@ func (p *Planner) place(ctx context.Context, c *models.Checkin, at, due time.Tim
 	if err != nil {
 		return fmt.Errorf("%s: %w", c.Kind, err)
 	}
+	countCheckin(ctx, c.Kind, resultScheduled)
 	if err = p.handOn(ctx, stored); err != nil {
 		util.Log(ctx).WithError(err).Warn("could not hand on a check-in; maintenance will",
 			"checkin_id", stored.GetID(), "kind", c.Kind)

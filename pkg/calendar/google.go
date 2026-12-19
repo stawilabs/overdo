@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	googleName          = "google"
 	googleAuthURL       = "https://accounts.google.com/o/oauth2/v2/auth"
 	googleOAuthExchange = "https://oauth2.googleapis.com/token"
 	googleCalendarAPI   = "https://www.googleapis.com/calendar/v3"
@@ -41,12 +42,12 @@ func NewGoogleProvider(
 		redirectURI:  redirectURI,
 		tokenURL:     googleOAuthExchange,
 		apiURL:       googleCalendarAPI,
-		api:          newAPI(httpClient, limiter),
+		api:          newAPI(googleName, httpClient, limiter),
 	}
 }
 
 func (g *GoogleProvider) Name() string {
-	return "google"
+	return googleName
 }
 
 func (g *GoogleProvider) GetAuthURL(state, redirectURI string) string {

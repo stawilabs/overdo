@@ -96,6 +96,12 @@ func (m *messenger) deliver(ctx context.Context, userID, channel string, n *noti
 	n.Type, n.RouteId = channel, m.routes[channel]
 	n.OutBound, n.AutoRelease = true, true
 
+	err := m.send(ctx, n)
+	countSend(ctx, err)
+	return err
+}
+
+func (m *messenger) send(ctx context.Context, n *notificationv1.Notification) error {
 	stream, err := m.client.Send(ctx, &notificationv1.SendRequest{Data: []*notificationv1.Notification{n}})
 	if err != nil {
 		return sendError(err)

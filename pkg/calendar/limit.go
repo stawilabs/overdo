@@ -172,6 +172,13 @@ func (b *Breaker) Allow(now time.Time) time.Duration {
 	return 0
 }
 
+// Open reports whether the provider last turned out to refuse or fail everyone.
+func (b *Breaker) Open() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return !b.openUntil.IsZero()
+}
+
 // Success reports that the provider did what person's call asked for, which was sent
 // at sent. It closes the breaker unless it was sent before that opened.
 func (b *Breaker) Success(person string, sent time.Time) {

@@ -52,7 +52,11 @@ func (w *checkinIngester) Handle(ctx context.Context, _ map[string]string, body 
 	if err := json.Unmarshal(body, &timer); err != nil || timer.CheckinID == "" {
 		return fmt.Errorf("check-in timer: %w", queue.ErrDecode)
 	}
-	return retry(ctx, w.retryFor, timer.CheckinID, func() error { return w.ingest(ctx, timer) })
+	err := retry(ctx, w.retryFor, timer.CheckinID, func() error { return w.ingest(ctx, timer) })
+	if err != nil && ctx.Err() == nil {
+		count(ctx, ingestFailuresTotal)
+	}
+	return err
 }
 
 func (w *checkinIngester) ingest(ctx context.Context, timer CheckinTimer) error {

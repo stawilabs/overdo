@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	microsoftName          = "microsoft"
 	microsoftAuthURL       = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 	microsoftOAuthExchange = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 	microsoftGraphAPI      = "https://graph.microsoft.com/v1.0"
@@ -44,12 +45,12 @@ func NewMicrosoftProvider(
 		redirectURI:  redirectURI,
 		tokenURL:     microsoftOAuthExchange,
 		apiURL:       microsoftGraphAPI,
-		api:          newAPI(httpClient, limiter),
+		api:          newAPI(microsoftName, httpClient, limiter),
 	}
 }
 
 func (m *MicrosoftProvider) Name() string {
-	return "microsoft"
+	return microsoftName
 }
 
 func (m *MicrosoftProvider) GetAuthURL(state, redirectURI string) string {

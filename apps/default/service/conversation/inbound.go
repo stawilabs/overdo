@@ -128,6 +128,7 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 
 	n := &notificationv1.Notification{}
 	if err := proto.Unmarshal(body, n); err != nil {
+		countGivenUp(ctx, "undecodable")
 		return fmt.Errorf("inbound notification: %w", queue.ErrDecode)
 	}
 	messageID, userID := n.GetId(), n.GetSource().GetProfileId()
@@ -135,12 +136,14 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 		len(messageID) > maxMessageIDSize || len(userID) > maxUserIDSize {
 		util.Log(ctx).Info("dropped a notification that is not an inbound message from a known person",
 			"message_id", messageID)
+		countGivenUp(ctx, "unaddressed")
 		return nil
 	}
 	tenantID, partitionID := headers[headerTenantID], headers[headerPartitionID]
 	if !h.partitions[tenantID+"/"+partitionID] {
 		util.Log(ctx).Warn("dropped an inbound message from a partition conversations do not run in",
 			"message_id", messageID, "tenant_id", tenantID, "partition_id", partitionID)
+		countGivenUp(ctx, "partition")
 		return nil
 	}
 
@@ -148,7 +151,9 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 	m := &inbound{id: messageID, userID: userID, channel: n.GetType(), text: cleanText(n.GetData())}
 	hd := &hold{userID: userID, messageID: messageID, leases: map[string]time.Time{}}
 	defer h.release(ctx, hd, true)
-	return retry(ctx, h.RetryFor, messageID, func() error { return h.handleTurn(ctx, hd, m) })
+	err := retry(ctx, h.RetryFor, messageID, func() error { return h.handleTurn(ctx, hd, m) })
+	countReturned(ctx, hd.turn, err)
+	return err
 }
 
 // inbound is one delivery of a message.
@@ -169,6 +174,7 @@ func (h *inboundHandler) handleTurn(ctx context.Context, hd *hold, m *inbound) e
 	if err != nil {
 		return err
 	}
+	hd.turn = turn
 	if turn.Status == models.TurnReceived {
 		err = h.process(ctx, hd, turn, m.text)
 		h.release(ctx, hd, false)
@@ -200,6 +206,7 @@ func (h *inboundHandler) takeTurn(ctx context.Context, hd *hold, m *inbound) (*m
 			MessageID: m.id, UserID: m.userID, Channel: knownChannel(h.Routes, m.channel), LeasedUntil: until,
 		})
 		if created {
+			recordLag(ctx, m.id)
 			hd.leases[m.id] = until
 			return turn, nil
 		}
@@ -385,6 +392,12 @@ func (h *inboundHandler) reply(ctx context.Context, turn *models.Turn) error {
 		return err
 	}
 	// A conflict means another delivery already closed the turn.
+	if err == nil {
+		countTurn(ctx, turn, status)
+		if status != models.TurnRefused {
+			recordReply(ctx, turn)
+		}
+	}
 	util.Log(ctx).Info("conversation turn closed",
 		"message_id", turn.MessageID, "intent", turn.Intent, "status", status)
 	return nil
@@ -404,6 +417,7 @@ func (h *inboundHandler) slowDown(ctx context.Context, hd *hold, turn *models.Tu
 		return err
 	}
 	turn.Status = models.TurnDropped
+	countTurn(ctx, turn, models.TurnDropped)
 	return nil
 }
 
@@ -473,12 +487,12 @@ func (h *inboundHandler) understand(
 	if err != nil {
 		return nil, err
 	}
-	intent, err := h.interpret(ctx, hd, r, state)
+	intent, interpreted, err := h.interpret(ctx, hd, r, state)
 	if err != nil {
 		return nil, err
 	}
 	p := resolve(r, state, intent)
-	p.Text = r.text
+	p.Text, p.Interpreted = r.text, interpreted
 	raw, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("encode turn plan: %w", err)
@@ -486,19 +500,20 @@ func (h *inboundHandler) understand(
 	if err = h.Turns.SavePlan(ctx, turn.MessageID, hd.leases[turn.MessageID], raw); err != nil {
 		return nil, err
 	}
+	turn.Plan = raw
 	return p, nil
 }
 
 // interpret reads the message: simple replies directly, the rest with one
-// model call counted against the person's quota.
+// model call counted against the person's quota. It reports whether it made one.
 func (h *inboundHandler) interpret(
 	ctx context.Context,
 	hd *hold,
 	r *request,
 	state *models.ConversationState,
-) (*Intent, error) {
+) (*Intent, bool, error) {
 	if r.text == "" {
-		return business.Unclear(textOnlyText), nil
+		return business.Unclear(textOnlyText), false, nil
 	}
 	awaiting, unfinished := state.Awaiting, false
 	if awaiting == awaitingMinutesOpen {
@@ -508,14 +523,14 @@ func (h *inboundHandler) interpret(
 		if unfinished && intent.Minutes > 0 && !doneRe.MatchString(normalizeReply(r.text)) {
 			intent.Completed = false
 		}
-		return &intent, nil
+		return &intent, false, nil
 	}
 
 	if err := business.ReserveLLMCall(ctx, h.Usage, r.userID, h.DailyLLMCalls); err != nil {
 		if errors.Is(err, business.ErrRateLimited) {
-			return &Intent{Kind: intentOverQuota}, nil
+			return &Intent{Kind: intentOverQuota}, false, nil
 		}
-		return nil, err
+		return nil, false, err
 	}
 	if awaiting == "" {
 		awaiting = "none"
@@ -527,17 +542,17 @@ func (h *inboundHandler) interpret(
 		in.Goals = append(in.Goals, GoalRef{ID: g.GetID(), Title: g.Title})
 	}
 	if err := h.renew(ctx, hd); err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	intent, err := h.Interpreter.Interpret(ctx, in)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, true, ctx.Err()
 		}
 		util.Log(ctx).WithError(err).Warn("could not interpret a message")
-		return &Intent{Kind: models.TurnDeferred}, nil
+		return &Intent{Kind: models.TurnDeferred}, true, nil
 	}
-	return intent, nil
+	return intent, true, nil
 }
 
 // remember records the exchange and what the coach now waits for. The turn's
