@@ -384,7 +384,8 @@ func (b *bench) checkTurns(ctx context.Context, messages []*message, first, peop
 
 // fire has the check-in about a goal that stands still fired for each person, all at
 // once. It is planned for days from now; the service takes a timer that goes off as
-// the time it was set for.
+// the time it was set for. One whose goal saw something happen since it was planned is
+// set for later instead of sent, also if that was within the same second.
 func (b *bench) fire(ctx context.Context) error {
 	rows, err := b.db.Query(ctx, `SELECT id, user_id, version FROM checkins WHERE kind = 'stalled_checkin'
 		AND status = 'scheduled' AND user_id BETWEEN $1 AND $2`, person(b.from), person(b.from+b.people-1))
@@ -393,7 +394,7 @@ func (b *bench) fire(ctx context.Context) error {
 	}
 	type checkin struct {
 		ID, UserID string
-		Version    uint
+		Version    int64
 	}
 	due, err := pgx.CollectRows(rows, pgx.RowToStructByPos[checkin])
 	if err != nil {
@@ -402,8 +403,8 @@ func (b *bench) fire(ctx context.Context) error {
 	if len(due) == 0 {
 		return errors.New("these people have no check-in to fire")
 	}
+	ids, versions := make([]string, 0, len(due)), make([]int64, 0, len(due))
 	began, repeated := time.Now(), 0
-	people := make([]string, 0, len(due))
 	for _, c := range due {
 		body, _ := json.Marshal(map[string]any{"kind": "fire", "checkin_id": c.ID, "version": c.Version})
 		times := 1
@@ -415,32 +416,31 @@ func (b *bench) fire(ctx context.Context) error {
 				return err
 			}
 		}
-		people = append(people, c.UserID)
+		ids, versions = append(ids, c.ID), append(versions, c.Version)
 	}
-	open := b.await(ctx, people)
-	var last time.Time
-	two := 0
-	for _, p := range people {
-		if at, ok := b.fakes.finished(p); ok && at.After(last) {
-			last = at
+	var sent, later int
+	for done := false; !done; done = sent+later == len(due) || time.Since(began) > b.patience {
+		const look = 100 * time.Millisecond
+		time.Sleep(look)
+		err = b.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE c.status = 'sent'), count(*) FILTER (WHERE c.version > f.version)
+			FROM checkins c JOIN unnest($1::text[], $2::bigint[]) f (id, version) USING (id)`, ids, versions).
+			Scan(&sent, &later)
+		if err != nil {
+			return err
 		}
-		if different, _ := b.fakes.sends(p); different > 1 {
-			two++
-		}
 	}
-	const drain = 2 * time.Second // the repeats, and what is stored after sending
-	time.Sleep(drain)
-	var sent int
-	err = b.db.QueryRow(ctx, `SELECT count(*) FROM checkins WHERE kind = 'stalled_checkin' AND status = 'sent'
-		AND user_id BETWEEN $1 AND $2`, person(b.from), person(b.from+b.people-1)).Scan(&sent)
-	if err != nil {
-		return err
+	took := time.Since(began)
+	const repeats = 2 * time.Second
+	time.Sleep(repeats)
+	messages := 0
+	for _, c := range due {
+		different, _ := b.fakes.sends(c.UserID)
+		messages += different
 	}
-	took := last.Sub(began)
-	fmt.Fprintf(b.out, "fired %d check-ins (%d of them twice) at once: %d sent, %d open, %d people with two messages, "+
-		"done after %s, %.0f a minute\n", len(due), repeated, sent, open, two, took.Round(time.Millisecond),
-		float64(len(due)-open)/took.Minutes())
-	if open > 0 || two > 0 || sent != len(due) {
+	fmt.Fprintf(b.out, "fired %d check-ins (%d of them twice) at once: %d sent, %d set for later, %d messages; "+
+		"done after %s, %.0f a minute\n", len(due), repeated, sent, later, messages, took.Round(time.Millisecond),
+		float64(sent+later)/took.Minutes())
+	if sent+later != len(due) || messages != sent {
 		return errors.New("not all of it went well")
 	}
 	return nil
