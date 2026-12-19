@@ -161,7 +161,7 @@ func (s *CalendarService) connect(
 	if conn.RefreshToken, err = s.seal(tokens.RefreshToken); err != nil {
 		return fmt.Errorf("encrypt refresh token: %w", err)
 	}
-	conn.TokenType, conn.ExpiresAt = tokens.TokenType, tokens.ExpiresAt
+	conn.TokenType, conn.ExpiresAt, conn.ConnectedAt = tokens.TokenType, tokens.ExpiresAt, s.Now()
 	connected, err := s.Connections.Connect(ctx, conn)
 	if err != nil {
 		return err
@@ -169,6 +169,7 @@ func (s *CalendarService) connect(
 	if !connected {
 		return ErrLinkUnusable // disconnected, or connected anew, meanwhile
 	}
+	s.wake(ctx, conn.UserID)
 	util.Log(ctx).Info("calendar connected", "provider", string(conn.Provider))
 	return nil
 }
@@ -212,6 +213,7 @@ type connection struct {
 	provider   calendar.Provider
 	prefs      *models.UserPreferences // nil when only events are dealt with
 	calendarID string
+	since      time.Time // when it was connected; only from CalendarService.connection
 }
 
 // connection returns the calendar the person uses now, or ErrCalendarNotConnected.
@@ -228,13 +230,15 @@ func (s *CalendarService) connection(ctx context.Context, userID string) (*conne
 	if !ok {
 		return nil, ErrCalendarNotConnected
 	}
-	if _, err = s.Connections.GetByUserAndProvider(ctx, userID, name); err != nil {
+	stored, err := s.Connections.GetByUserAndProvider(ctx, userID, name)
+	if err != nil {
 		if repository.IsNotFound(err) {
 			return nil, ErrCalendarNotConnected
 		}
 		return nil, err
 	}
-	conn := &connection{service: s, userID: userID, name: name, provider: p, prefs: prefs, calendarID: "primary"}
+	conn := &connection{service: s, userID: userID, name: name, provider: p, prefs: prefs, calendarID: "primary",
+		since: stored.ConnectedAt}
 	if prefs.CalendarID != "" {
 		conn.calendarID = prefs.CalendarID
 	}

@@ -95,6 +95,18 @@ func (s *CalendarService) queue(ctx context.Context, op CalendarOp, work *models
 	return nil
 }
 
+// wake has what waits for the person's calendar looked at now. What cannot be queued
+// still has its timer.
+func (s *CalendarService) wake(ctx context.Context, userID string) {
+	waiting, err := s.Work.Wake(ctx, userID, s.Now())
+	for _, work := range waiting {
+		err = errors.Join(err, s.Resume(ctx, work))
+	}
+	if err != nil {
+		util.Log(ctx).WithError(err).Warn("calendar work waits on, though a calendar was connected")
+	}
+}
+
 // Finish notes that begun work is done. If there is more for it by now, that is
 // queued.
 func (s *CalendarService) Finish(ctx context.Context, begun *models.Checkin) error {
@@ -290,9 +302,9 @@ func (s *CalendarService) sync(ctx context.Context, goalID string) (*Booking, bo
 	for _, e := range entries {
 		if agreed != nil && e.TaskEventID == agreed.taskID {
 			entry = e
-		}
-		if agreed != nil && e.AcceptedEventID == agreed.acceptedID {
-			continue
+			if e.AcceptedEventID == agreed.acceptedID {
+				continue
+			}
 		}
 		if e.Live() && e.StartsAt.After(now) {
 			if err = s.remove(ctx, e); err != nil {
@@ -340,6 +352,9 @@ func (s *CalendarService) reserve(
 	if err != nil {
 		return false, err
 	}
+	if !agreed.start.After(s.Now()) && conn.since.After(agreed.start) {
+		return false, nil // there was no calendar to put it in
+	}
 	if entry == nil {
 		entry = &models.CalendarEntry{UserID: goal.UserID, GoalID: goal.GetID(), TaskEventID: agreed.taskID}
 		entry.CopyPartitionInfo(&goal.BaseModel)
@@ -379,20 +394,35 @@ func (s *CalendarService) book(
 	}
 	err = s.Entries.Save(ctx, entry)
 	if errors.Is(err, repository.ErrConflict) && externalID != "" {
-		return errors.Join(err, s.discard(ctx, entry))
+		if discardErr := s.discard(ctx, entry); discardErr != nil {
+			util.Log(ctx).WithError(discardErr).Error("an event that nobody wants stays in a calendar",
+				"goal_id", entry.GoalID, "provider", string(entry.Provider), "event_id", externalID)
+			return discardErr
+		}
 	}
 	return err
 }
 
-// discard leaves the event that was created for entry to be removed, in an entry of
-// its own, unless the stored entry is still for the same acceptance.
+// discard is leave, again for a while when that fails: nobody else knows the event.
 func (s *CalendarService) discard(ctx context.Context, entry *models.CalendarEntry) error {
+	for try := 1; ; try++ {
+		err := s.leave(ctx, entry)
+		if err == nil || try == syncTries || calendar.Pause(ctx, releasePause) != nil {
+			return err
+		}
+	}
+}
+
+// leave has the event that was created for entry removed by the next pass, with an
+// entry of its own, unless the stored entry has that event or is to find it.
+func (s *CalendarService) leave(ctx context.Context, entry *models.CalendarEntry) error {
 	entries, err := s.Entries.ListByGoal(ctx, entry.GoalID)
 	if err != nil {
 		return err
 	}
 	if slices.ContainsFunc(entries, func(e *models.CalendarEntry) bool {
-		return e.Live() && e.AcceptedEventID == entry.AcceptedEventID
+		return e.Live() && e.AcceptedEventID == entry.AcceptedEventID &&
+			(e.ExternalEventID == "" || e.ExternalEventID == entry.ExternalEventID)
 	}) {
 		return nil
 	}

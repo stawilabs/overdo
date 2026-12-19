@@ -27,8 +27,10 @@ const (
 	maxOtherWork = 2
 	// Work that has to wait does so for as long as it has been waiting, within these.
 	minWorkWait, maxWorkWait = time.Minute, 15 * time.Minute
-	// waitSpread is the share of a wait by which people's work is spread.
-	waitSpread = 4
+	// waitSpread is the share of a wait by which people's work is spread, up to
+	// maxWaitSpread.
+	waitSpread    = 4
+	maxWaitSpread = 3 * time.Minute
 	// answersWithin is how long after a yes its outcome still counts as an answer, for
 	// someone who does not want to be written to first.
 	answersWithin = 15 * time.Minute
@@ -166,7 +168,7 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 	if errors.As(why, &throttled) {
 		wait = max(wait, throttled.RetryAfter)
 	}
-	wait += rand.N(wait / waitSpread) //nolint:gosec // spreads people, not security
+	wait += rand.N(min(wait/waitSpread, maxWaitSpread)) //nolint:gosec // spreads people, not security
 	stored, err := w.Planner.store(ctx, work, work.AgreedAt, now.Add(wait))
 	if errors.Is(err, repository.ErrConflict) {
 		return nil // another worker took over

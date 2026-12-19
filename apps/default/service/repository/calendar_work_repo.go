@@ -27,6 +27,8 @@ const (
 	workedOnFor = 4 * time.Minute
 
 	workTries = 5
+	// wokenAtMost is how much of a person's work Wake returns.
+	wokenAtMost = 100
 )
 
 // CalendarWorkRepository keeps where the work on people's calendars is: one row for
@@ -53,6 +55,9 @@ type CalendarWorkRepository interface {
 	End(ctx context.Context, begun *models.Checkin, now time.Time) (bool, error)
 	// Return notes that the message for begun work goes back to the queue.
 	Return(ctx context.Context, begun *models.Checkin, now time.Time) error
+	// Wake makes all work of a person that waits for its timer due now, as if it had
+	// not waited yet, and returns it, for messages to be sent.
+	Wake(ctx context.Context, userID string, now time.Time) ([]*models.Checkin, error)
 }
 
 type calendarWorkRepository struct{ pool pool.Pool }
@@ -225,6 +230,25 @@ func (r *calendarWorkRepository) Return(ctx context.Context, begun *models.Check
 	return wrapWork("return calendar work", r.owned(ctx, begun, models.CheckinWorking).Updates(map[string]any{
 		columnStatus: models.CheckinQueued, columnIngestStatus: models.IngestDone, columnModifiedAt: now,
 	}).Error)
+}
+
+func (r *calendarWorkRepository) Wake(
+	ctx context.Context,
+	userID string,
+	now time.Time,
+) ([]*models.Checkin, error) {
+	waiting := func() *gorm.DB {
+		return r.pool.DB(ctx, false).Table(models.Checkin{}.TableName()).
+			Where("user_id = ? AND kind = ? AND status = ? AND deleted_at IS NULL",
+				userID, models.CheckinCalendar, models.CheckinScheduled)
+	}
+	// The version stays, so its timer stays good if the message gets lost.
+	if err := waiting().Updates(map[string]any{columnAgreedAt: now, "due_at": now}).Error; err != nil {
+		return nil, wrapWork("wake calendar work", err)
+	}
+	var rows []*models.Checkin
+	err := waiting().Limit(wokenAtMost).Find(&rows).Error
+	return rows, wrapWork("wake calendar work", err)
 }
 
 // owned selects the row of work as it was returned, while nobody has taken it since.

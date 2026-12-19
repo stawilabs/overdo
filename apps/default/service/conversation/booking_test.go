@@ -801,3 +801,34 @@ func (s *InboundSuite) TestWaitNeedsItsTimer() {
 		require.Len(t, e.google.events, 1)
 	})
 }
+
+// Connecting a calendar is a reason to look at once at what was waiting.
+func (s *InboundSuite) TestConnectingWakesWaitingWork() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		e.worker.Planner = e.planner
+		worker := conversation.NewBookingWorker(e.worker)
+		id, op := e.agreedBy("alice", models.CalendarProviderGoogle, "Write")
+		bobs, bobsOp := e.agreedBy("bob", models.CalendarProviderGoogle, "Read")
+		for goalID, body := range map[string][]byte{id: op, bobs: bobsOp} {
+			e.google.fail = []error{&calendar.ThrottledError{RetryAfter: 10 * time.Hour}}
+			require.NoError(t, worker.Handle(e.ctx, nil, body))
+			wait := e.waiting(goalID).DueAt.Sub(e.now)
+			require.GreaterOrEqual(t, wait, 10*time.Hour-time.Second)
+			require.LessOrEqual(t, wait, 10*time.Hour+3*time.Minute, "spread a little only")
+		}
+
+		authURL, err := e.cal.GetAuthURL("alice", models.CalendarProviderGoogle)
+		require.NoError(t, err)
+		parsed, err := url.Parse(authURL)
+		require.NoError(t, err)
+		e.now = e.now.Add(time.Minute)
+		require.NoError(t, e.cal.HandleOAuthCallback(
+			e.rest(), "alice", models.CalendarProviderGoogle, parsed.Query().Get("state"), "code"))
+		require.WithinDuration(t, e.now, e.waiting(id).DueAt, time.Millisecond)
+		require.Greater(t, e.waiting(bobs).DueAt.Sub(e.now), 9*time.Hour)
+		bodies := e.ops.take()
+		require.Len(t, bodies, 1)
+		require.NoError(t, worker.Handle(e.ctx, nil, bodies[0]))
+		require.Len(t, e.google.events, 1)
+	})
+}

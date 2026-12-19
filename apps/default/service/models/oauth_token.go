@@ -26,6 +26,8 @@ type OAuthToken struct {
 	PendingConnectID string `gorm:"column:pending_connect_id;not null;default:''"`
 	// ConnectID is the attempt that the stored tokens came from.
 	ConnectID string `gorm:"column:connect_id;not null;default:''"`
+	// ConnectedAt is when they were stored; 1970 for those from before it was kept.
+	ConnectedAt time.Time `gorm:"column:connected_at;not null;default:'1970-01-01 00:00:00+00'"`
 }
 
 // The statuses of a calendar connection.
