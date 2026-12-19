@@ -113,7 +113,8 @@ func (r *oauthTokenRepository) Prepare(
 // and provider, in a new row if they have none.
 func prepareConnection(db *gorm.DB, attempt *models.OAuthToken) error {
 	attempt.Status = models.ConnectionConnecting
-	attempt.ExpiresAt, attempt.NextAllowedAt = time.Unix(0, 0), time.Unix(0, 0)
+	never := time.Unix(0, 0)
+	attempt.ExpiresAt, attempt.NextAllowedAt, attempt.ConnectedAt = never, never, never
 	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(attempt)
 	if res.Error == nil && res.RowsAffected == 0 {
 		res = db.Table(models.OAuthToken{}.TableName()).
@@ -135,7 +136,7 @@ func (r *oauthTokenRepository) Connect(ctx context.Context, token *models.OAuthT
 			Updates(map[string]any{
 				columnStatus: models.ConnectionActive, columnAccessToken: token.AccessToken,
 				columnRefreshToken: token.RefreshToken, "token_type": token.TokenType, "expires_at": token.ExpiresAt,
-				columnPendingConnectID: "", "connect_id": token.ConnectID,
+				columnPendingConnectID: "", "connect_id": token.ConnectID, "connected_at": token.ConnectedAt,
 				columnModifiedAt: now,
 			})
 		if connected = res.RowsAffected == 1; res.Error != nil || !connected {

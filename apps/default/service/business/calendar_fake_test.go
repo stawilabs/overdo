@@ -190,12 +190,20 @@ func (f *fakeGoogle) count(request string) int {
 type opsQueue struct {
 	mu  sync.Mutex
 	err error
-	ops []business.CalendarOp
+	// during runs before anything is published.
+	during func()
+	ops    []business.CalendarOp
 }
 
-func (q *opsQueue) Publish(_ context.Context, ref string, payload any, _ ...map[string]string) error {
+func (q *opsQueue) Publish(ctx context.Context, ref string, payload any, _ ...map[string]string) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.during != nil {
+		q.during()
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if op, ok := payload.(business.CalendarOp); ok && ref == business.CalendarQueue && q.err == nil {
 		q.ops = append(q.ops, op)
 	}

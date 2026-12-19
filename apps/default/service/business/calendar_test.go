@@ -46,10 +46,18 @@ func (e *env) booker(ctx context.Context, t *testing.T) *booker {
 	authorize(t, b.cal)
 	_, err := e.prefs.Update(ctx, "alice", &business.PreferencesUpdate{WorkingDays: []int{0, 1, 2, 3, 4, 5, 6}})
 	require.NoError(t, err)
-	events := b.cal.Follow(e.repos.Event, true)
-	b.coach = business.NewCoachService(events, e.repos.Goal, e.repos.LLMUsage, e.llm, b.cal, 0)
-	b.goals = business.NewGoalService(e.repos.Goal, events)
+	b.noTimers(false)
 	return b
+}
+
+// noTimers is for a service without conversations.
+func (b *booker) noTimers(without bool) {
+	deps := b.cal.CalendarDeps
+	deps.NoTimers = without
+	b.cal = business.NewCalendarService(deps)
+	events := b.cal.Follow(b.repos.Event)
+	b.coach = business.NewCoachService(events, b.repos.Goal, b.repos.LLMUsage, b.llm, b.cal, 0)
+	b.goals = business.NewGoalService(b.repos.Goal, events)
 }
 
 // tomorrow is a time within working hours, which are from 9 to 17 in UTC.
@@ -210,6 +218,7 @@ func (s *Suite) TestAcceptEnqueuesExactSlot() {
 func (s *Suite) TestEndingWaitsForTheQueue() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		b := e.booker(ctx, t)
+		b.noTimers(true)
 		for name, end := range map[string]func(id string) error{
 			"rejected": func(id string) error { return b.coach.RejectProposal(ctx, "alice", id, "", "") },
 			"done":     func(id string) error { return b.coach.CompleteSession(ctx, "alice", id, "", 30, "", true) },
@@ -238,15 +247,75 @@ func (s *Suite) TestEndingWaitsForTheQueue() {
 		}
 
 		// With maintenance, it goes on.
+		b.noTimers(false)
 		id, _ := b.goal("maintained")
 		b.accept(id, tomorrow(10, 0))
 		require.Empty(t, b.book(id).Reason)
 		b.taken()
 		e.queue.err = errors.New("broker down")
-		events := b.cal.Follow(e.repos.Event, false)
-		coach := business.NewCoachService(events, e.repos.Goal, e.repos.LLMUsage, e.llm, b.cal, 0)
-		require.NoError(t, coach.RejectProposal(ctx, "alice", id, "", ""))
+		require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", ""))
 	})
+}
+
+// A request that ends between noting its message and sending it, with no chance to
+// take that back, does not keep the next one from sending it.
+func (s *Suite) TestUnsentMessageIsSentByTheRepeat() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		for _, without := range []bool{false, true} {
+			b.noTimers(without)
+			id, _ := b.goal(strconv.FormatBool(without))
+			at := tomorrow(10, 0)
+			request, cancel := context.WithCancel(ctx)
+			e.queue.during = cancel
+			_, err := b.coach.AcceptProposal(request, "alice", id, "", 30, &at)
+			require.ErrorIs(t, err, business.ErrTryAgain)
+			e.queue.during = nil
+			require.Empty(t, e.queue.take())
+			require.Equal(t, business.SchedulingPending, b.accept(id, at).Scheduling)
+			require.Len(t, e.queue.take(), 1)
+
+			b.accept(id, at)
+			require.Empty(t, e.queue.take(), "one that was sent is enough")
+
+			// Without conversations nothing brings back work that waits for a timer.
+			require.NoError(t, b.waits(id, models.IngestDone, time.Now().Add(time.Hour), time.Now()))
+			b.accept(id, at)
+			require.Len(t, e.queue.take(), map[bool]int{false: 0, true: 1}[without])
+		}
+
+		// The same for work whose timer is not there.
+		b.noTimers(false)
+		id, _ := b.goal("Read")
+		at := tomorrow(12, 0)
+		b.accept(id, at)
+		e.queue.take()
+		for _, c := range []struct {
+			ingest   string
+			due, set time.Duration
+			sent     int
+		}{
+			{models.IngestDone, time.Hour, -time.Hour, 0},
+			{models.IngestDone, -time.Hour, -time.Hour, 1},
+			{models.IngestPending, time.Hour, 0, 0},
+			{models.IngestPending, time.Hour, -time.Hour, 1},
+		} {
+			require.NoError(t, b.waits(id, c.ingest, time.Now().Add(c.due), time.Now().Add(c.set)))
+			b.accept(id, at)
+			require.Len(t, e.queue.take(), c.sent, "%+v", c)
+		}
+	})
+}
+
+// waits makes the work for a goal wait for a timer.
+func (b *booker) waits(goalID, ingest string, due, set time.Time) error {
+	return b.pool.DB(b.ctx, false).
+		Table(models.Checkin{}.TableName()).
+		Where("goal_id = ? AND kind = ?", goalID, models.CheckinCalendar).
+		Updates(map[string]any{
+			"status": models.CheckinScheduled, "ingest_status": ingest, "due_at": due, "modified_at": set,
+		}).
+		Error
 }
 
 // A step accepted for another time moves, and back again.
@@ -634,8 +703,14 @@ func (s *Suite) TestEventWithoutAnEntryIsRemoved() {
 					return nil // only the look-up so far
 				}
 				// Another worker, long after this one seemed to be gone.
-				entries[0].AcceptedEventID, entries[0].StartsAt = xid.New().String(), tomorrow(11, 0)
-				entries[0].Status, entries[0].ExternalEventID = models.CalendarStatusScheduled, "x"
+				b.accept(id, tomorrow(11, 0))
+				var latest *models.Event
+				latest, takeErr = e.repos.Event.LatestByGoalAndType(ctx, id, models.EventTaskAccepted)
+				if takeErr != nil {
+					return nil
+				}
+				entries[0].AcceptedEventID, entries[0].StartsAt = latest.GetID(), tomorrow(11, 0)
+				entries[0].EndsAt = tomorrow(11, 30)
 				takeErr = e.repos.CalendarEntry.Save(ctx, entries[0])
 			}
 			if method == http.MethodDelete && !failed {
@@ -654,7 +729,7 @@ func (s *Suite) TestEventWithoutAnEntryIsRemoved() {
 		require.Empty(t, b.book(id).Reason)
 		live := b.google.live()
 		require.Len(t, live, 1)
-		require.True(t, tomorrow(10, 0).Equal(live[0].Start), "what is agreed")
+		require.True(t, tomorrow(11, 0).Equal(live[0].Start), "what is agreed")
 	})
 }
 
@@ -785,6 +860,78 @@ func (s *Suite) TestPermanentAnswersEndTheBooking() {
 		authorize(t, b.cal)
 		b.accept(id, tomorrow(12, 15))
 		require.Empty(t, b.book(id).Reason)
+	})
+}
+
+// forgetfulEntries fails the first look at a goal's entries after one was taken over.
+type forgetfulEntries struct {
+	repository.CalendarEntryRepository
+
+	conflict, failed bool
+}
+
+func (f *forgetfulEntries) Save(ctx context.Context, entry *models.CalendarEntry) error {
+	err := f.CalendarEntryRepository.Save(ctx, entry)
+	f.conflict = f.conflict || errors.Is(err, repository.ErrConflict)
+	return err
+}
+
+func (f *forgetfulEntries) ListByGoal(ctx context.Context, goalID string) ([]*models.CalendarEntry, error) {
+	if f.conflict && !f.failed {
+		f.failed = true
+		return nil, errCrash
+	}
+	return f.CalendarEntryRepository.ListByGoal(ctx, goalID)
+}
+
+// An event is removed too if another worker gave up the same acceptance while it was
+// being created, and if the database fails just then.
+func (s *Suite) TestEventOfAnEndedBookingIsRemoved() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		id, _ := b.goal("Write")
+		b.accept(id, tomorrow(10, 0))
+		taken := false
+		var takeErr error
+		b.google.answer = func(method, _ string) *http.Response {
+			if method == http.MethodPost && !taken {
+				entries, err := e.repos.CalendarEntry.ListByGoal(ctx, id)
+				if taken = err == nil && len(entries) == 1 && entries[0].Version > 1; taken {
+					at := time.Now()
+					entries[0].Status, entries[0].Reason = models.CalendarStatusFailed, models.ReasonDayFull
+					entries[0].SettledAt = &at
+					takeErr = e.repos.CalendarEntry.Save(ctx, entries[0])
+				}
+			}
+			return nil
+		}
+		entries := &forgetfulEntries{CalendarEntryRepository: e.repos.CalendarEntry}
+		deps := b.cal.CalendarDeps
+		deps.Entries = entries
+		booking, err := business.NewCalendarService(deps).Sync(ctx, id)
+		require.NoError(t, err)
+		require.Nil(t, booking)
+		require.NoError(t, takeErr)
+		require.True(t, taken && entries.failed)
+		require.NotEmpty(t, b.google.events, "it was created")
+		require.Empty(t, b.google.live())
+	})
+}
+
+// Who connects a calendar after the agreed time hears nothing about that time.
+func (s *Suite) TestNoNewsOfATimeBeforeConnecting() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		require.NoError(t, b.cal.DisconnectAll(ctx, "alice"))
+		id, _ := b.goal("Write")
+		require.Equal(t, business.SchedulingNone, b.accept(id, tomorrow(10, 0)).Scheduling)
+		later := business.NewCalendarService(b.cal.CalendarDeps)
+		later.Now = func() time.Time { return tomorrow(10, 1) }
+		authorize(t, later)
+		booking, err := later.Sync(ctx, id)
+		require.NoError(t, err)
+		require.Nil(t, booking)
+		require.Empty(t, b.entries(id))
 	})
 }
 

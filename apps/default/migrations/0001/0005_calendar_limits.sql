@@ -14,9 +14,11 @@ ALTER TABLE oauth_tokens
     ADD COLUMN IF NOT EXISTS status          VARCHAR(20) NOT NULL DEFAULT 'active',
     ADD COLUMN IF NOT EXISTS next_allowed_at TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01 00:00:00+00',
     -- pending_connect_id is the one attempt to connect that may still store its tokens;
-    -- disconnecting clears it. connect_id is the attempt that stored the present ones.
+    -- disconnecting clears it. connect_id is the attempt that stored the present ones,
+    -- and connected_at when; it is 1970 for those from before this migration.
     ADD COLUMN IF NOT EXISTS pending_connect_id VARCHAR(50) NOT NULL DEFAULT '',
-    ADD COLUMN IF NOT EXISTS connect_id         VARCHAR(50) NOT NULL DEFAULT '';
+    ADD COLUMN IF NOT EXISTS connect_id         VARCHAR(50) NOT NULL DEFAULT '',
+    ADD COLUMN IF NOT EXISTS connected_at       TIMESTAMPTZ NOT NULL DEFAULT '1970-01-01 00:00:00+00';
 
 -- accepted_event_id is the acceptance an entry is for, reason and next_slot say what
 -- became of one without an event, and settled_at when the person was told.

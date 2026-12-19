@@ -52,7 +52,9 @@ A step that is accepted for a time is booked in the person's calendar shortly af
 "pending"`, or `"none"` when there is no calendar or no time. Overdo books exactly that time, or nothing: not when
 something else is there by then, outside the person's working hours, or as the fifth block of a day. A time can be agreed for up to 90 days ahead.
 When the provider refuses the calendar for good, the person is told, and nothing is tried again until they accept a
-time again. Accepting the step for another time moves the event. When the step is rejected, replaced or done, or its goal ends, its event is removed.
+time again. Accepting the step for another time moves the event.
+After switching between Google and Microsoft, a new time first removes the old event from the old calendar, so it is
+booked in the new one only once the old provider has answered. When the step is rejected, replaced or done, or its goal ends, its event is removed.
 Without conversations, a `503` on accept, on reject, on completing a step or on ending a goal means that the calendar work
 could not be queued: send the same request again.
 
@@ -163,7 +165,7 @@ From there Overdo sends the message, sets a later timer, or drops it:
   end. "resume", "quiet until Monday", setting the timezone or opening the conversation plans new ones.
 
 Once an hour Trustage calls `POST /internal/jobs/maintenance`, which queues maintenance: it hands on check-ins that got
-lost, plans those that could not be planned, and deletes messages, finished check-ins and usage counts older than 30 days.
+lost, plans those that could not be planned, queues calendar work that was left behind, and deletes messages, finished check-ins and usage counts older than 30 days.
 Each job does one batch of each, in at most 45 seconds, and queues the next one while there is more, until the next
 hour's run takes over. The metric `overdo_retention_backlog` is what the last batch left, by `step`. It counts to 100,000
 at most, which means at least that many.
@@ -189,13 +191,15 @@ The queue of calendar work, which is what to book, what to remove, and the messa
 nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=1000&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
-Each goal has at most one message waiting there and one worker, who does what came in meanwhile next. One delivery tries for about 20 seconds. Work that has to wait longer,
+Each goal has at most one message waiting there, however often the person asks, and one worker, who does what came in
+meanwhile next. Only a message that no worker has had for 10 minutes may be followed by another, as it may have got lost.
+One delivery tries for about 20 seconds. Work that has to wait longer,
 for a provider that is down, a person's limits or because three others of the same person are going on, is taken off the
 queue and brought back by the timers of check-ins: after a minute at first, then less often, every 15 minutes at most, or
-when the provider allows it. So nobody's work holds up anyone else's. `consumer_max_ack_pending` is how many messages all
+when the provider allows it, and at once when the person connects a calendar. So nobody's work holds up anyone else's. `consumer_max_ack_pending` is how many messages all
 replicas together have in hand at most, with those whose replica died until they are delivered again; more replicas do not
 raise it. A message is usually in hand for a few seconds. With `CONVERSATIONS_ENABLED=false` there are no timers: work that has to wait stays on the
-queue and counts as in hand.
+queue and counts as in hand. It comes again after 5 minutes, then 15, then every hour.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

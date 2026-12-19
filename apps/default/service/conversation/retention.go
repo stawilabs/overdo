@@ -23,6 +23,7 @@ const (
 	StepRepublish = "republish"
 	StepRearm     = "rearm"
 	StepReplan    = "replan"
+	StepRequeue   = "requeue"
 	StepCalendar  = "calendar"
 	StepDelete    = "delete"
 )
@@ -201,6 +202,14 @@ func (m *Maintainer) steps(now time.Time) []maintenanceStep {
 		return steps
 	}
 	return append(steps, maintenanceStep{
+		// Calendar work whose message got lost, or that a worker left behind.
+		name: StepRequeue,
+		run: func(ctx context.Context) (int64, bool, error) {
+			rows, err := m.Calendar.Work.Left(ctx, stuck, m.Batch)
+			return each(ctx, m, rows, err, m.Calendar.QueueAgain)
+		},
+		left: func(ctx context.Context) (int64, error) { return m.Calendar.Work.CountLeft(ctx, stuck, limit) },
+	}, maintenanceStep{
 		// Goals whose calendar was not told of what happened. They are only queued here,
 		// so another batch would find the same ones; the next run sees what is left.
 		name: StepCalendar,

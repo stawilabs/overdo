@@ -409,6 +409,19 @@ func (p *Planner) schedule(
 // on. While c is live and at is the time it was for, it keeps its message id: that
 // message may be out already. Otherwise it will be another message.
 func (p *Planner) place(ctx context.Context, c *models.Checkin, at, due time.Time) error {
+	stored, err := p.store(ctx, c, at, due)
+	if err != nil {
+		return err
+	}
+	if err = p.handOn(ctx, stored); err != nil {
+		util.Log(ctx).WithError(err).Warn("could not hand on a check-in; maintenance will",
+			"checkin_id", stored.GetID(), "kind", c.Kind)
+	}
+	return nil
+}
+
+// store is place without handing on the timer.
+func (p *Planner) store(ctx context.Context, c *models.Checkin, at, due time.Time) (*models.Checkin, error) {
 	next := *c
 	next.AgreedAt, next.DueAt = wholeSecond(at), wholeSecond(due)
 	messageID := ""
@@ -417,14 +430,10 @@ func (p *Planner) place(ctx context.Context, c *models.Checkin, at, due time.Tim
 	}
 	stored, err := p.Checkins.Schedule(ctx, &next, messageID)
 	if err != nil {
-		return fmt.Errorf("%s: %w", c.Kind, err)
+		return nil, fmt.Errorf("%s: %w", c.Kind, err)
 	}
 	countCheckin(ctx, c.Kind, resultScheduled)
-	if err = p.handOn(ctx, stored); err != nil {
-		util.Log(ctx).WithError(err).Warn("could not hand on a check-in; maintenance will",
-			"checkin_id", stored.GetID(), "kind", c.Kind)
-	}
-	return nil
+	return stored, nil
 }
 
 // handOn puts c's current version on the queue to Trustage.

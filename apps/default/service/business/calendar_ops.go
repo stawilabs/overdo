@@ -82,14 +82,30 @@ func (s *CalendarService) Requeue(ctx context.Context, op CalendarOp) error {
 }
 
 func (s *CalendarService) queue(ctx context.Context, op CalendarOp, work *models.Checkin) error {
-	needed, err := s.Work.Queue(ctx, work, s.Now())
-	if err != nil || !needed {
+	queued, err := s.Work.Queue(ctx, work, s.Now(), s.NoTimers)
+	if err != nil || queued == nil {
 		return err
 	}
 	if err = s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
-		return fmt.Errorf("queue calendar work: %w", errors.Join(err, s.Work.Unqueue(ctx, work)))
+		return fmt.Errorf("queue calendar work: %w", err)
+	}
+	if err = s.Work.Queued(ctx, queued); err != nil {
+		// It was sent. The next request sends another, which does no harm.
+		util.Log(ctx).WithError(err).Warn("could not note that calendar work is queued", "id", queued.GoalID)
 	}
 	return nil
+}
+
+// wake has what waits for the person's calendar looked at now. What cannot be queued
+// still has its timer.
+func (s *CalendarService) wake(ctx context.Context, userID string) {
+	waiting, err := s.Work.Wake(ctx, userID, s.Now())
+	for _, work := range waiting {
+		err = errors.Join(err, s.Resume(ctx, work))
+	}
+	if err != nil {
+		util.Log(ctx).WithError(err).Warn("calendar work waits on, though a calendar was connected")
+	}
 }
 
 // Finish notes that begun work is done. If there is more for it by now, that is
@@ -102,17 +118,26 @@ func (s *CalendarService) Finish(ctx context.Context, begun *models.Checkin) err
 	return s.Resume(ctx, begun)
 }
 
+// QueueAgain queues work that was left behind.
+func (s *CalendarService) QueueAgain(ctx context.Context, work *models.Checkin) error {
+	return s.queue(ctx, opOf(work), work)
+}
+
 // Resume queues the work that waited for its time.
 func (s *CalendarService) Resume(ctx context.Context, work *models.Checkin) error {
-	op := CalendarOp{UserID: work.UserID, GoalID: work.GoalID}
-	if work.SlotKey == models.CalendarSlotLink {
-		op.GoalID, op.LinkID = "", work.GoalID
-	}
 	// It stays scheduled until it is begun, so that maintenance sees it if this is lost.
-	if err := s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
+	if err := s.Queue.Publish(ctx, CalendarQueue, opOf(work)); err != nil {
 		return fmt.Errorf("queue calendar work again: %w", err)
 	}
 	return nil
+}
+
+// opOf is the message for work.
+func opOf(work *models.Checkin) CalendarOp {
+	if work.SlotKey == models.CalendarSlotLink {
+		return CalendarOp{UserID: work.UserID, LinkID: work.GoalID}
+	}
+	return CalendarOp{UserID: work.UserID, GoalID: work.GoalID}
 }
 
 // Work is the row that says where the work of op is.
@@ -128,16 +153,15 @@ func (op CalendarOp) Work() *models.Checkin {
 
 // Follow returns events with the calendar following them: when a step or a goal
 // ends, the event that is to come for it is removed. What cannot be queued is left
-// to maintenance. Without that, strict has nothing stored then, and the error is
-// ErrTryAgain.
-func (s *CalendarService) Follow(events repository.EventRepository, strict bool) repository.EventRepository {
-	return &followedEvents{EventRepository: events, calendar: s, strict: strict}
+// to maintenance. With NoTimers there is none: then nothing is stored, and the error
+// is ErrTryAgain.
+func (s *CalendarService) Follow(events repository.EventRepository) repository.EventRepository {
+	return &followedEvents{EventRepository: events, calendar: s}
 }
 
 type followedEvents struct {
 	repository.EventRepository
 	calendar *CalendarService
-	strict   bool
 }
 
 // Append implements repository.EventRepository.
@@ -145,7 +169,7 @@ func (r *followedEvents) Append(ctx context.Context, event *models.Event) error 
 	ends := slices.Contains(repository.BlockEndingEvents, event.Type)
 	// A session comes before the event that its step is done, and must not be stored
 	// twice.
-	if r.strict && (ends || event.Type == models.EventSessionCompleted) {
+	if r.calendar.NoTimers && (ends || event.Type == models.EventSessionCompleted) {
 		if err := r.calendar.queueRemoval(ctx, event.UserID, event.GoalID); err != nil {
 			return fmt.Errorf("%w: %w", ErrTryAgain, err)
 		}
@@ -288,9 +312,9 @@ func (s *CalendarService) sync(ctx context.Context, goalID string) (*Booking, bo
 	for _, e := range entries {
 		if agreed != nil && e.TaskEventID == agreed.taskID {
 			entry = e
-		}
-		if agreed != nil && e.AcceptedEventID == agreed.acceptedID {
-			continue
+			if e.AcceptedEventID == agreed.acceptedID {
+				continue
+			}
 		}
 		if e.Live() && e.StartsAt.After(now) {
 			if err = s.remove(ctx, e); err != nil {
@@ -338,6 +362,9 @@ func (s *CalendarService) reserve(
 	if err != nil {
 		return false, err
 	}
+	if !agreed.start.After(s.Now()) && conn.since.After(agreed.start) {
+		return false, nil // there was no calendar to put it in
+	}
 	if entry == nil {
 		entry = &models.CalendarEntry{UserID: goal.UserID, GoalID: goal.GetID(), TaskEventID: agreed.taskID}
 		entry.CopyPartitionInfo(&goal.BaseModel)
@@ -378,7 +405,11 @@ func (s *CalendarService) book(
 	}
 	err = s.Entries.Save(ctx, entry)
 	if errors.Is(err, repository.ErrConflict) && externalID != "" {
-		return errors.Join(err, s.discard(ctx, entry))
+		if discardErr := s.discard(ctx, entry); discardErr != nil {
+			util.Log(ctx).WithError(discardErr).Error("an event that nobody wants stays in a calendar",
+				"goal_id", entry.GoalID, "provider", string(entry.Provider), "event_id", externalID)
+			return discardErr
+		}
 	}
 	if err == nil {
 		countCalendarOp(ctx, entry.Provider, cmp.Or(reason, opBooked))
@@ -386,15 +417,26 @@ func (s *CalendarService) book(
 	return err
 }
 
-// discard leaves the event that was created for entry to be removed, in an entry of
-// its own, unless the stored entry is still for the same acceptance.
+// discard is leave, again for a while when that fails: nobody else knows the event.
 func (s *CalendarService) discard(ctx context.Context, entry *models.CalendarEntry) error {
+	for try := 1; ; try++ {
+		err := s.leave(ctx, entry)
+		if err == nil || try == syncTries || calendar.Pause(ctx, releasePause) != nil {
+			return err
+		}
+	}
+}
+
+// leave has the event that was created for entry removed by the next pass, with an
+// entry of its own, unless the stored entry has that event or is to find it.
+func (s *CalendarService) leave(ctx context.Context, entry *models.CalendarEntry) error {
 	entries, err := s.Entries.ListByGoal(ctx, entry.GoalID)
 	if err != nil {
 		return err
 	}
 	if slices.ContainsFunc(entries, func(e *models.CalendarEntry) bool {
-		return e.Live() && e.AcceptedEventID == entry.AcceptedEventID
+		return e.Live() && e.AcceptedEventID == entry.AcceptedEventID &&
+			(e.ExternalEventID == "" || e.ExternalEventID == entry.ExternalEventID)
 	}) {
 		return nil
 	}

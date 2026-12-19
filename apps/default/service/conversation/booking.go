@@ -27,8 +27,10 @@ const (
 	maxOtherWork = 2
 	// Work that has to wait does so for as long as it has been waiting, within these.
 	minWorkWait, maxWorkWait = time.Minute, 15 * time.Minute
-	// waitSpread is the share of a wait by which people's work is spread.
-	waitSpread = 4
+	// waitSpread is the share of a wait by which people's work is spread, up to
+	// maxWaitSpread.
+	waitSpread    = 4
+	maxWaitSpread = 3 * time.Minute
 	// answersWithin is how long after a yes its outcome still counts as an answer, for
 	// someone who does not want to be written to first.
 	answersWithin = 15 * time.Minute
@@ -86,13 +88,21 @@ func (w *bookingWorker) Handle(ctx context.Context, _ map[string]string, body []
 		id, what = op.LinkID, w.tellConnected
 	}
 	var work *models.Checkin
+	var failed error
 	err := retry(ctx, w.RetryFor, id, func() error {
 		var err error
-		work, err = w.begin(ctx, op)
+		if work, err = w.begin(ctx, op); err != nil {
+			failed = err
+		}
 		return err
 	})
-	if err != nil || work == nil {
+	if err != nil {
 		return err
+	}
+	if work == nil {
+		// A try that failed may have been stored all the same. Then the worker who has it
+		// is this one, so the message has to come again, once the work is free.
+		return failed
 	}
 	ctx = actAs(ctx, work.UserID, work.TenantID, work.PartitionID)
 	if err = w.room(ctx, work); err == nil {
@@ -117,13 +127,13 @@ func (w *bookingWorker) begin(ctx context.Context, op business.CalendarOp) (*mod
 	if op.LinkID != "" {
 		link, err := w.Calendar.Link(ctx, op.LinkID)
 		if err != nil {
-			return nil, unlessGone(err)
+			return nil, w.unlessGone(ctx, op, err)
 		}
 		op.UserID, of = link.UserID, link.BaseModel
 	} else {
 		goal, err := w.Goals.GetByID(ctx, op.GoalID)
 		if err != nil {
-			return nil, unlessGone(err)
+			return nil, w.unlessGone(ctx, op, err)
 		}
 		op.UserID, of = goal.UserID, goal.BaseModel
 	}
@@ -132,9 +142,11 @@ func (w *bookingWorker) begin(ctx context.Context, op business.CalendarOp) (*mod
 	return w.Calendar.Work.Begin(ctx, work, w.Now())
 }
 
-func unlessGone(err error) error {
+// unlessGone returns err, unless it says that what op is about is gone: then the work
+// is over, so that nothing queues it again.
+func (w *bookingWorker) unlessGone(ctx context.Context, op business.CalendarOp, err error) error {
 	if repository.IsNotFound(err) {
-		return nil
+		return w.Calendar.Work.Drop(ctx, op.Work(), w.Now())
 	}
 	return err
 }
@@ -158,16 +170,21 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 	if errors.As(why, &throttled) {
 		wait = max(wait, throttled.RetryAfter)
 	}
-	wait += rand.N(wait / waitSpread) //nolint:gosec // spreads people, not security
+	wait += rand.N(min(wait/waitSpread, maxWaitSpread)) //nolint:gosec // spreads people, not security
 	metrics().calendarWaitingSeconds.Record(ctx, max(0, now.Sub(work.AgreedAt).Seconds()))
-	err := w.Planner.place(ctx, work, work.AgreedAt, now.Add(wait))
+	stored, err := w.Planner.store(ctx, work, work.AgreedAt, now.Add(wait))
 	if errors.Is(err, repository.ErrConflict) {
 		return nil // another worker took over
 	}
-	if err == nil {
-		util.Log(ctx).WithError(why).Info("calendar work waits", "id", work.GoalID, "wait", wait.String())
+	if err != nil {
+		return err
 	}
-	return err
+	// Without its timer the message has to come again.
+	if err = w.Planner.handOn(ctx, stored); err != nil {
+		return err
+	}
+	util.Log(ctx).WithError(why).Info("calendar work waits", "id", work.GoalID, "wait", wait.String())
+	return nil
 }
 
 func (w *bookingWorker) sync(ctx context.Context, goalID string) error {
