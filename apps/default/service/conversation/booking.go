@@ -86,13 +86,21 @@ func (w *bookingWorker) Handle(ctx context.Context, _ map[string]string, body []
 		id, what = op.LinkID, w.tellConnected
 	}
 	var work *models.Checkin
+	var failed error
 	err := retry(ctx, w.RetryFor, id, func() error {
 		var err error
-		work, err = w.begin(ctx, op)
+		if work, err = w.begin(ctx, op); err != nil {
+			failed = err
+		}
 		return err
 	})
-	if err != nil || work == nil {
+	if err != nil {
 		return err
+	}
+	if work == nil {
+		// A try that failed may have been stored all the same. Then the worker who has it
+		// is this one, so the message has to come again, once the work is free.
+		return failed
 	}
 	ctx = actAs(ctx, work.UserID, work.TenantID, work.PartitionID)
 	if err = w.room(ctx, work); err == nil {

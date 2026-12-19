@@ -495,6 +495,24 @@ func (e *calendarEnv) agreedBy(user string, provider models.CalendarProvider, ti
 	return goal.GetID(), body
 }
 
+// connectingLink has alice use a link, and returns its id and the message about it.
+func (e *calendarEnv) connectingLink() (string, []byte) {
+	e.t.Helper()
+	link, err := e.cal.CreateStartLink(e.rest(), "alice", models.CalendarProviderGoogle)
+	require.NoError(e.t, err)
+	token, err := url.Parse(link)
+	require.NoError(e.t, err)
+	stored, err := e.cal.StartLink(e.ctx, token.Query().Get("t"))
+	require.NoError(e.t, err)
+	ok, err := e.repos.StartToken.Claim(e.ctx, stored, e.now)
+	require.NoError(e.t, err)
+	require.True(e.t, ok)
+	require.NoError(e.t, e.cal.Requeue(e.rest(), business.CalendarOp{UserID: "alice", LinkID: stored.GetID()}))
+	op := e.ops.bodies[0]
+	e.ops.bodies = nil
+	return stored.GetID(), op
+}
+
 func (e *calendarEnv) waiting(goalID string) *models.Checkin {
 	e.t.Helper()
 	goal, err := e.repos.Goal.GetByID(e.ctx, goalID)
@@ -609,20 +627,9 @@ func (s *InboundSuite) TestOnePersonsWorkIsCapped() {
 		require.Len(t, e.google.events, 1)
 
 		// The same for a message about a calendar that is still being connected.
-		link, err := e.cal.CreateStartLink(e.rest(), "alice", models.CalendarProviderGoogle)
-		require.NoError(t, err)
-		token, err := url.Parse(link)
-		require.NoError(t, err)
-		stored, err := e.cal.StartLink(e.ctx, token.Query().Get("t"))
-		require.NoError(t, err)
-		ok, err := e.repos.StartToken.Claim(e.ctx, stored, e.now)
-		require.NoError(t, err)
-		require.True(t, ok)
-		require.NoError(t, e.cal.Requeue(e.rest(), business.CalendarOp{UserID: "alice", LinkID: stored.GetID()}))
-		op = e.ops.bodies[0]
-		e.ops.bodies = nil
+		link, op := e.connectingLink()
 		require.NoError(t, conversation.NewBookingWorker(e.worker).Handle(e.ctx, nil, op))
-		c = e.workOf("alice", stored.GetID())
+		c = e.workOf("alice", link)
 		require.Equal(t, models.CheckinScheduled, c.Status)
 		require.NoError(t, e.cal.Resume(e.ctx, c))
 		require.JSONEq(t, string(op), string(e.ops.bodies[0]))
@@ -741,5 +748,39 @@ func (s *InboundSuite) TestGoneWorkerIsReplaced() {
 		more, err = rows.End(e.ctx, third, later)
 		require.NoError(t, err)
 		require.False(t, more)
+	})
+}
+
+// lostAnswers stores the first Begin, but says that it failed.
+type lostAnswers struct {
+	repository.CalendarWorkRepository
+
+	lost bool
+}
+
+func (w *lostAnswers) Begin(ctx context.Context, work *models.Checkin, now time.Time) (*models.Checkin, error) {
+	begun, err := w.CalendarWorkRepository.Begin(ctx, work, now)
+	if !w.lost {
+		w.lost = true
+		return nil, errors.New("connection reset")
+	}
+	return begun, err
+}
+
+// A worker that took up work without learning of it does not leave it to itself.
+func (s *InboundSuite) TestBegunWithoutAnAnswer() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		e.worker.Planner, e.worker.RetryFor = e.planner, 10*time.Second
+		worker := conversation.NewBookingWorker(e.worker)
+		id, booking := e.agreedBy("alice", models.CalendarProviderGoogle, "Write")
+		link, notice := e.connectingLink()
+		for goalOrLink, op := range map[string][]byte{id: booking, link: notice} {
+			e.cal.Work = &lostAnswers{CalendarWorkRepository: e.repos.CalendarWork}
+			require.ErrorContains(t, worker.Handle(e.ctx, nil, op), "connection reset")
+			e.now = e.now.Add(5 * time.Minute) // when the queue delivers it again
+			require.NoError(t, worker.Handle(e.ctx, nil, op))
+			require.Equal(t, models.CheckinCancelled, e.workOf("alice", goalOrLink).Status)
+		}
+		require.Len(t, e.google.events, 1)
 	})
 }
