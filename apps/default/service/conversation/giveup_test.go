@@ -90,9 +90,14 @@ func (s *InboundSuite) TestMessagesThatKeepFailingDoNotStopTheQueue() {
 			"alice waits for what cannot be done for others")
 		require.Equal(t, "alice", e.messenger.Sent()[0].userID)
 		require.GreaterOrEqual(t, messenger.tries.Load(), int64(4), "they were tried again before")
-		require.Equal(t, models.TurnRefused, e.turn("m1").Status)
-		require.Equal(t, int64(2), int64(metrictest.Since(t, before,
-			"overdo_inbound_given_up_total")[`overdo_inbound_given_up_total{reason="failing"}`]))
+		// One of them giving up its place is enough for alice; the other follows.
+		require.Eventually(t, func() bool {
+			return int64(metrictest.Since(t, before,
+				"overdo_inbound_given_up_total")[`overdo_inbound_given_up_total{reason="failing"}`]) == 2
+		}, 10*time.Second, 50*time.Millisecond, "both are given up")
+		for _, id := range []string{"m1", "m2"} {
+			require.Equal(t, models.TurnRefused, e.turn(id).Status)
+		}
 	})
 }
 
