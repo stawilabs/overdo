@@ -863,8 +863,6 @@ func (s *Suite) TestPermanentAnswersEndTheBooking() {
 	})
 }
 
-// A time that passes before it could be booked is said to have passed, unless the
-// event is there after all.
 // forgetfulEntries fails the first look at a goal's entries after one was taken over.
 type forgetfulEntries struct {
 	repository.CalendarEntryRepository
@@ -937,6 +935,8 @@ func (s *Suite) TestNoNewsOfATimeBeforeConnecting() {
 	})
 }
 
+// A time that passes before it could be booked is said to have passed, unless the
+// event is there after all.
 func (s *Suite) TestTooLateToBook() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		b := e.booker(ctx, t)

@@ -52,7 +52,9 @@ A step that is accepted for a time is booked in the person's calendar shortly af
 "pending"`, or `"none"` when there is no calendar or no time. Overdo books exactly that time, or nothing: not when
 something else is there by then, outside the person's working hours, or as the fifth block of a day. A time can be agreed for up to 90 days ahead.
 When the provider refuses the calendar for good, the person is told, and nothing is tried again until they accept a
-time again. Accepting the step for another time moves the event. When the step is rejected, replaced or done, or its goal ends, its event is removed.
+time again. Accepting the step for another time moves the event.
+After switching between Google and Microsoft, a new time first removes the old event from the old calendar, so it is
+booked in the new one only once the old provider has answered. When the step is rejected, replaced or done, or its goal ends, its event is removed.
 Without conversations, a `503` on accept, on reject, on completing a step or on ending a goal means that the calendar work
 could not be queued: send the same request again.
 
