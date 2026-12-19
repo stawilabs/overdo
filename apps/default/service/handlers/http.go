@@ -74,6 +74,9 @@ func writeServiceError(w http.ResponseWriter, r *http.Request, err error) {
 		writeError(w, http.StatusConflict, publicMessage(err))
 	case errors.Is(err, business.ErrRateLimited):
 		writeError(w, http.StatusTooManyRequests, publicMessage(err))
+	case errors.Is(err, business.ErrTryAgain):
+		util.Log(r.Context()).WithError(err).Warn("request not finished")
+		writeError(w, http.StatusServiceUnavailable, "that is not finished yet, please retry")
 	case errors.Is(err, business.ErrUnavailable):
 		util.Log(r.Context()).WithError(err).Warn("dependency unavailable")
 		writeError(w, http.StatusServiceUnavailable, "the coach is temporarily unavailable, please retry")

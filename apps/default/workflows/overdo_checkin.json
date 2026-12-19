@@ -1,0 +1,80 @@
+{
+  "version": "1.2",
+  "name": "overdo_checkin",
+  "description": "Keeps the time of one scheduled version of an Overdo check-in: waits until due_at and tells Overdo once. Overdo decides then whether there is still something to say; a check-in that has to wait longer is another event, so an instance never loops. The call is made once: Trustage does not act on retry and on_failure yet, so there are none. When Overdo cannot be reached, its maintenance sets a new timer.",
+  "input": {
+    "checkin_id": "the check-in",
+    "version": "which schedule of it this is; Overdo ignores all but the current one",
+    "due_at": "RFC 3339 timestamp"
+  },
+  "config": {
+    "owner": "overdo"
+  },
+  "triggers": [
+    {
+      "event_type": "overdo.checkin.scheduled"
+    }
+  ],
+  "steps": [
+    {
+      "id": "waiting",
+      "type": "sequence",
+      "name": "WAITING: until the check-in is due",
+      "sequence": {
+        "steps": [
+          {
+            "id": "waiting_until_due",
+            "type": "delay",
+            "delay": {
+              "until": "timestamp(payload.due_at)"
+            },
+            "on_success": "firing"
+          }
+        ]
+      }
+    },
+    {
+      "id": "firing",
+      "type": "sequence",
+      "name": "FIRING: Overdo puts it on its own queue, which keeps it until it is done",
+      "sequence": {
+        "steps": [
+          {
+            "id": "firing_call",
+            "type": "call",
+            "call": {
+              "action": "http.request",
+              "input": {
+                "url": "${SERVICE_ENDPOINT}/internal/checkins/fire",
+                "method": "POST",
+                "auth": {
+                  "mode": "service"
+                },
+                "body": {
+                  "checkin_id": "{{ payload.checkin_id }}",
+                  "version": "{{ payload.version }}"
+                }
+              }
+            },
+            "on_success": "end"
+          }
+        ]
+      }
+    },
+    {
+      "id": "end",
+      "type": "call",
+      "name": "END: instance terminal",
+      "call": {
+        "action": "log.entry",
+        "input": {
+          "level": "info",
+          "message": "overdo check-in timer done",
+          "data": {
+            "instance_id": "{{ metadata.instance_id }}"
+          }
+        }
+      }
+    }
+  ]
+}

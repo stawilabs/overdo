@@ -1,9 +1,9 @@
 package business
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -21,14 +21,23 @@ type CoachProvider interface {
 	ProposeNextAction(ctx context.Context, input *CoachInput) (*TaskProposal, error)
 	GenerateEncouragement(ctx context.Context, input *CoachInput) (string, error)
 	ReviewAndImprove(ctx context.Context, input *CoachInput, review *ReviewAnswers) (*ReviewImprovement, error)
+	// Interpret reads one chat message and returns what it asks for, already
+	// normalized (see Intent.Normalize). It makes one LLM call but does not
+	// reserve quota: the caller reserves it first, as the quota belongs to the turn.
+	Interpret(ctx context.Context, input *InterpretInput) (*Intent, error)
 }
 
-// WorkScheduler places an accepted task on the user's calendar.
+// MaxDaysAhead is how far ahead a time can be agreed.
+const MaxDaysAhead = 90
+
+// WorkScheduler puts agreed steps in people's calendars.
 type WorkScheduler interface {
-	// ScheduleWorkSession returns ErrCalendarNotConnected when the user has no calendar connected.
-	ScheduleWorkSession(ctx context.Context, userID, goalID, goalTitle, taskEventID, taskTitle string,
-		durationMinutes int) (*models.CalendarEntry, error)
-	CancelForTask(ctx context.Context, userID, taskEventID string) error
+	// Enqueue has op carried out later, and reports false when the person has no
+	// calendar connected. Repeating it has no further effect.
+	Enqueue(ctx context.Context, op CalendarOp) (bool, error)
+	// NotBooked reports whether booking what was agreed with the event acceptedID was
+	// given up.
+	NotBooked(ctx context.Context, goalID, acceptedID string) (bool, error)
 }
 
 // CoachInput assembles all context for the LLM.
@@ -39,6 +48,9 @@ type CoachInput struct {
 	Signals      *models.DerivedSignals
 	RecentEvents []*models.Event
 	UserMessage  string
+	// UndoneStep is the step the user last agreed to, if its time has passed and
+	// they have not done it.
+	UndoneStep string
 }
 
 // TaskProposal is the LLM's suggested next action.
@@ -65,12 +77,19 @@ type ReviewImprovement struct {
 	EstimatedMinutes int    `json:"estimated_minutes"`
 }
 
+// Whether the time of an accepted step goes into a calendar.
+const (
+	SchedulingPending = "pending" // it is being booked
+	SchedulingNone    = "none"    // there is no time, or no calendar
+)
+
 // AcceptResult reports what accepting a proposal did.
 type AcceptResult struct {
-	TaskEventID string                `json:"task_event_id"`
-	Scheduled   *models.CalendarEntry `json:"scheduled,omitempty"`
-	// ScheduleError explains why a connected calendar could not be updated.
-	ScheduleError string `json:"schedule_error,omitempty"`
+	TaskEventID string `json:"task_event_id"`
+	// ScheduledAt is the time the user agreed to, when they gave one.
+	ScheduledAt *time.Time `json:"scheduled_at"`
+	// Scheduling is one of the Scheduling values.
+	Scheduling string `json:"scheduling"`
 }
 
 // GoalDashboard aggregates all goal data for display.
@@ -114,23 +133,13 @@ const (
 	mediumEffortMinutes = 30
 	risingMomentumDays  = 3
 	steadyMomentumDays  = 7
-	quotaWindow         = 24 * time.Hour
 )
-
-// llmMeteredEvents are the events written exactly once per LLM call: one per
-// success (a review's call ends in a task.proposed) and coach.llm_failed per
-// failure, so calls that fail still count. Counting them enforces the per-user
-// daily quota without extra state.
-var llmMeteredEvents = []string{
-	models.EventTaskProposed,
-	models.EventEncouragementGenerated,
-	models.EventLLMFailed,
-}
 
 // CoachService coordinates between projections, events, and the LLM.
 type CoachService struct {
 	eventRepo  repository.EventRepository
 	goalRepo   repository.GoalRepository
+	usage      repository.LLMUsageRepository
 	coach      CoachProvider
 	scheduler  WorkScheduler
 	dailyQuota int
@@ -141,6 +150,7 @@ type CoachService struct {
 func NewCoachService(
 	eventRepo repository.EventRepository,
 	goalRepo repository.GoalRepository,
+	usage repository.LLMUsageRepository,
 	coach CoachProvider,
 	scheduler WorkScheduler,
 	dailyQuota int,
@@ -148,6 +158,7 @@ func NewCoachService(
 	return &CoachService{
 		eventRepo:  eventRepo,
 		goalRepo:   goalRepo,
+		usage:      usage,
 		coach:      coach,
 		scheduler:  scheduler,
 		dailyQuota: dailyQuota,
@@ -164,6 +175,10 @@ func (s *CoachService) ProposeNextAction(
 		return nil, invalidf("message must be at most %d characters", MaxMessageChars)
 	}
 
+	if replayed, replayErr := s.replayedProposal(ctx, userID, goalID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
+
 	goal, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID)
 	if err != nil {
 		return nil, err
@@ -171,7 +186,7 @@ func (s *CoachService) ProposeNextAction(
 	if activeErr := requireActive(goal); activeErr != nil {
 		return nil, activeErr
 	}
-	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := ReserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return nil, quotaErr
 	}
 
@@ -201,14 +216,50 @@ func (s *CoachService) ProposeNextAction(
 	return proposal, nil
 }
 
-// AcceptProposal accepts the goal's open proposal and, when the user has a
-// calendar connected, schedules it. Accepting an already accepted proposal is
-// a no-op that returns the existing schedule state.
+// replayedProposal returns the proposal a redelivered turn already stored, or
+// nil when this turn has not proposed yet. It never calls the LLM.
+func (s *CoachService) replayedProposal(ctx context.Context, userID, goalID string) (*TaskProposal, error) {
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventTaskProposed)
+	if err != nil || stored == nil {
+		return nil, err
+	}
+	if stored.GoalID != goalID {
+		return nil, fmt.Errorf("%w: this turn already proposed for a different goal", ErrConflict)
+	}
+	var payload models.TaskProposedPayload
+	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
+		return nil, fmt.Errorf("decode replayed proposal: %w", unmarshalErr)
+	}
+	return &TaskProposal{
+		TaskEventID:      stored.GetID(),
+		NextAction:       payload.Description,
+		EstimatedMinutes: payload.EstimatedMinutes,
+		Rationale:        payload.Rationale,
+	}, nil
+}
+
+// AcceptProposal accepts the goal's open proposal. A taskEventID names the one
+// that was answered: if another is open by now it returns ErrProposalChanged
+// and changes nothing. An agreed time goes into the user's calendar, if they have
+// one connected. Accepting an accepted proposal again changes only what is given
+// and different: the time or the duration. When the agreed time could not be booked,
+// it is agreed on anew.
 func (s *CoachService) AcceptProposal(
 	ctx context.Context,
-	userID, goalID string,
+	userID, goalID, taskEventID string,
 	durationMinutes int,
+	scheduledAt *time.Time,
 ) (*AcceptResult, error) {
+	// A redelivered turn gets its stored outcome, even if the time has since passed.
+	if replayed, replayErr := s.replayedAccept(ctx, userID, goalID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
+	if scheduledAt != nil && !scheduledAt.After(time.Now()) {
+		return nil, ErrTimePassed
+	}
+	if scheduledAt != nil && scheduledAt.After(time.Now().AddDate(0, 0, MaxDaysAhead)) {
+		return nil, ErrTooFarAhead
+	}
 	if durationMinutes != 0 && (durationMinutes < MinTaskMinutes || durationMinutes > MaxTaskMinutes) {
 		return nil, invalidf("duration_minutes must be between %d and %d", MinTaskMinutes, MaxTaskMinutes)
 	}
@@ -227,65 +278,114 @@ func (s *CoachService) AcceptProposal(
 	}
 	task := CurrentTask(allEvents)
 	if task.Proposal == nil {
-		return nil, fmt.Errorf("%w: there is no open proposal to accept", ErrConflict)
+		return nil, fmt.Errorf("%w to accept", ErrNoOpenProposal)
 	}
-	taskEventID := task.Proposal.GetID()
-	result := &AcceptResult{TaskEventID: taskEventID}
+	if taskEventID != "" && taskEventID != task.Proposal.GetID() {
+		return nil, ErrProposalChanged
+	}
+
+	accepted := models.TaskAcceptedPayload{
+		TaskEventID: task.Proposal.GetID(), DurationMinutes: durationMinutes, ScheduledAt: scheduledAt,
+	}
+	earlier, known := models.TaskAcceptedPayload{
+		DurationMinutes: cmp.Or(decodeProposal(task.Proposal).EstimatedMinutes, minEstimateMinutes),
+	}, false
 	if task.Accepted {
+		var last *models.Event
+		last, earlier = lastAccepted(allEvents, task.Proposal)
+		if known, err = s.stands(ctx, last, &earlier); err != nil {
+			return nil, err
+		}
+	}
+	if accepted.DurationMinutes == 0 {
+		accepted.DurationMinutes = earlier.DurationMinutes
+	}
+	if accepted.ScheduledAt == nil {
+		accepted.ScheduledAt = earlier.ScheduledAt
+	}
+	if !known || accepted.DurationMinutes != earlier.DurationMinutes ||
+		(scheduledAt != nil && (earlier.ScheduledAt == nil || !scheduledAt.Equal(*earlier.ScheduledAt))) {
+		if _, err = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskAccepted, &accepted); err != nil {
+			return nil, err
+		}
+	}
+	return s.schedule(ctx, userID, goalID, &accepted)
+}
+
+// stands reports whether accepting the same again adds nothing to the event last.
+func (s *CoachService) stands(
+	ctx context.Context,
+	last *models.Event,
+	accepted *models.TaskAcceptedPayload,
+) (bool, error) {
+	if last == nil || s.scheduler == nil || accepted.ScheduledAt == nil || !accepted.ScheduledAt.After(time.Now()) {
+		return true, nil
+	}
+	notBooked, err := s.scheduler.NotBooked(ctx, last.GoalID, last.GetID())
+	return !notBooked, err
+}
+
+// schedule has the time that was accepted booked, also when that was done before:
+// whoever did may not have got this far.
+func (s *CoachService) schedule(
+	ctx context.Context,
+	userID, goalID string,
+	accepted *models.TaskAcceptedPayload,
+) (*AcceptResult, error) {
+	result := &AcceptResult{
+		TaskEventID: accepted.TaskEventID, ScheduledAt: accepted.ScheduledAt, Scheduling: SchedulingNone,
+	}
+	if s.scheduler == nil || accepted.ScheduledAt == nil || !accepted.ScheduledAt.After(time.Now()) {
 		return result, nil
 	}
-
-	proposed := decodeProposal(task.Proposal)
-	if durationMinutes == 0 {
-		durationMinutes = proposed.EstimatedMinutes
+	queued, err := s.scheduler.Enqueue(ctx, CalendarOp{
+		UserID: userID, GoalID: goalID, TaskEventID: accepted.TaskEventID,
+		Start: accepted.ScheduledAt, Minutes: accepted.DurationMinutes,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: the step is accepted, but not in the calendar yet: %w", ErrTryAgain, err)
 	}
-	if durationMinutes == 0 {
-		durationMinutes = minEstimateMinutes
+	if queued {
+		result.Scheduling = SchedulingPending
 	}
-
-	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskAccepted,
-		&models.TaskAcceptedPayload{DurationMinutes: durationMinutes, TaskEventID: taskEventID}); appendErr != nil {
-		return nil, appendErr
-	}
-
-	if s.scheduler == nil {
-		return result, nil
-	}
-
-	entry, schedErr := s.scheduler.ScheduleWorkSession(ctx, userID, goalID, goal.Title, taskEventID,
-		proposed.Description, durationMinutes)
-	switch {
-	case errors.Is(schedErr, ErrCalendarNotConnected):
-		// Nothing to schedule into; the task is still accepted.
-	case schedErr != nil:
-		// The task stays accepted; the calendar is a reminder surface, not the source of truth.
-		util.Log(ctx).WithError(schedErr).Warn("calendar scheduling failed", "goal_id", goalID)
-		result.ScheduleError = "could not add this task to your calendar"
-		_, _ = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventCalendarSyncFailed,
-			map[string]string{"task_event_id": taskEventID})
-	case entry != nil:
-		result.Scheduled = entry
-		_, _ = appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventCalendarCreated,
-			&models.CalendarCreatedPayload{
-				Provider:    string(entry.Provider),
-				ExternalID:  entry.ExternalEventID,
-				TaskEventID: taskEventID,
-				StartsAt:    entry.StartsAt.Format(time.RFC3339),
-				EndsAt:      entry.EndsAt.Format(time.RFC3339),
-			})
-	}
-
 	return result, nil
 }
 
-// RejectProposal rejects the goal's open proposal.
-func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reason string) error {
+// replayedAccept returns what a redelivered turn already accepted, or nil when
+// this turn has not accepted anything yet.
+func (s *CoachService) replayedAccept(ctx context.Context, userID, goalID string) (*AcceptResult, error) {
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventTaskAccepted)
+	if err != nil || stored == nil {
+		return nil, err
+	}
+	if stored.GoalID != goalID {
+		return nil, fmt.Errorf("%w: this turn already accepted for a different goal", ErrConflict)
+	}
+	var payload models.TaskAcceptedPayload
+	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
+		return nil, fmt.Errorf("decode replayed acceptance: %w", unmarshalErr)
+	}
+	return s.schedule(ctx, userID, goalID, &payload)
+}
+
+// RejectProposal rejects the goal's open proposal, provided it is taskEventID
+// when that is given (ErrProposalChanged otherwise).
+func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, taskEventID, reason string) error {
 	reason = strings.TrimSpace(reason)
 	if utf8.RuneCountInString(reason) > MaxMessageChars {
 		return invalidf("reason must be at most %d characters", MaxMessageChars)
 	}
 
 	if _, err := loadOwnedGoal(ctx, s.goalRepo, userID, goalID); err != nil {
+		return err
+	}
+	if replayed, err := replayedEvent(
+		ctx,
+		s.eventRepo,
+		userID,
+		models.EventTaskRejected,
+	); err != nil ||
+		replayed != nil {
 		return err
 	}
 
@@ -295,27 +395,25 @@ func (s *CoachService) RejectProposal(ctx context.Context, userID, goalID, reaso
 	}
 	task := CurrentTask(allEvents)
 	if task.Proposal == nil {
-		return fmt.Errorf("%w: there is no open proposal to reject", ErrConflict)
+		return fmt.Errorf("%w to reject", ErrNoOpenProposal)
 	}
-	taskEventID := task.Proposal.GetID()
+	if taskEventID != "" && taskEventID != task.Proposal.GetID() {
+		return ErrProposalChanged
+	}
+	taskEventID = task.Proposal.GetID()
 
 	if _, appendErr := appendGoalEvent(ctx, s.eventRepo, userID, goalID, models.EventTaskRejected,
 		map[string]string{"reason": reason, "task_event_id": taskEventID}); appendErr != nil {
 		return appendErr
 	}
-
-	if task.Accepted && s.scheduler != nil {
-		if cancelErr := s.scheduler.CancelForTask(ctx, userID, taskEventID); cancelErr != nil {
-			util.Log(ctx).WithError(cancelErr).Warn("failed to cancel calendar entry", "task_event_id", taskEventID)
-		}
-	}
 	return nil
 }
 
-// CompleteSession records a completed work session, optionally completing the open task.
+// CompleteSession records a completed work session, optionally completing the
+// task worked on: taskEventID, or the open one when that is empty.
 func (s *CoachService) CompleteSession(
 	ctx context.Context,
-	userID, goalID string,
+	userID, goalID, taskEventID string,
 	durationMinutes int,
 	notes string,
 	taskCompleted bool,
@@ -336,8 +434,10 @@ func (s *CoachService) CompleteSession(
 		return activeErr
 	}
 
-	var taskEventID string
-	if taskCompleted {
+	if !taskCompleted {
+		taskEventID = ""
+	}
+	if taskCompleted && taskEventID == "" {
 		allEvents, listErr := s.eventRepo.ListAllByGoal(ctx, goalID)
 		if listErr != nil {
 			return fmt.Errorf("load goal events: %w", listErr)
@@ -402,7 +502,7 @@ func (s *CoachService) GetEncouragement(ctx context.Context, userID, goalID stri
 	if err != nil {
 		return "", err
 	}
-	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+	if quotaErr := ReserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return "", quotaErr
 	}
 
@@ -473,40 +573,83 @@ func assembleCoachInput(
 		return nil, fmt.Errorf("load goal events: %w", err)
 	}
 	progress, effort := BuildProjections(goal.GetID(), allEvents)
+	now := time.Now()
 
 	return &CoachInput{
 		Goal:         goal,
 		Progress:     progress,
 		Effort:       effort,
-		Signals:      computeSignals(progress, effort, time.Now()),
+		Signals:      computeSignals(progress, effort, now),
 		RecentEvents: tail(allEvents, recentEventsLimit),
 		UserMessage:  userMessage,
+		UndoneStep:   undoneStep(allEvents, now),
 	}, nil
 }
 
-// checkQuota enforces the per-user rolling-24h LLM call limit.
-// llmFailed meters a failed LLM call against the user's quota and returns
-// ErrUnavailable. Metering is best effort: the caller gets the LLM error either way.
+// undoneStep returns the step that was last agreed to, unless a step was
+// completed since, the user set it aside, or its block is yet to end.
+func undoneStep(events []*models.Event, now time.Time) string {
+	proposals := map[string]*models.Event{}
+	var open, agreed *models.Event
+	for _, e := range events {
+		switch e.Type {
+		case models.EventTaskProposed:
+			open = e
+			proposals[e.GetID()] = e
+		case models.EventTaskAccepted:
+			var accepted models.TaskAcceptedPayload
+			if json.Unmarshal(e.Payload, &accepted) != nil {
+				continue
+			}
+			agreed = open
+			if accepted.TaskEventID != "" {
+				agreed = proposals[accepted.TaskEventID]
+			}
+			length := time.Duration(accepted.DurationMinutes) * time.Minute
+			if at := accepted.ScheduledAt; at != nil && now.Before(at.Add(length)) {
+				agreed = nil
+			}
+		case models.EventTaskCompleted:
+			agreed = nil
+		case models.EventTaskRejected, models.EventTaskSkipped:
+			if agreed != nil && answers(e, agreed) {
+				agreed = nil
+			}
+		}
+	}
+	if agreed == nil {
+		return ""
+	}
+	return decodeProposal(agreed).Description
+}
+
+// llmFailed records a failed LLM call and returns ErrUnavailable. The call
+// already counted against the quota when it was reserved. Recording is best
+// effort: the caller gets the LLM error either way.
 func llmFailed(ctx context.Context, eventRepo repository.EventRepository, userID, goalID, op string, err error) error {
 	util.Log(ctx).WithError(err).Error("LLM call failed", "operation", op, "goal_id", goalID)
 	if _, appendErr := appendGoalEvent(ctx, eventRepo, userID, goalID, models.EventLLMFailed,
 		map[string]string{"operation": op}); appendErr != nil {
-		util.Log(ctx).WithError(appendErr).Warn("could not meter failed LLM call")
+		util.Log(ctx).WithError(appendErr).Warn("could not record failed LLM call")
 	}
 	return fmt.Errorf("%w: %s: %w", ErrUnavailable, op, err)
 }
 
-func checkQuota(ctx context.Context, eventRepo repository.EventRepository, userID string, quota int) error {
+// ReserveLLMCall takes one of the user's LLM calls for today (UTC) before the
+// call is made, so failed calls count too. Every LLM call goes through it.
+func ReserveLLMCall(ctx context.Context, usage repository.LLMUsageRepository, userID string, quota int) error {
 	if quota <= 0 {
+		noteModelCall(ctx)
 		return nil
 	}
-	used, err := eventRepo.CountByUserTypesSince(ctx, userID, llmMeteredEvents, time.Now().Add(-quotaWindow))
+	ok, err := usage.Reserve(ctx, userID, time.Now().UTC(), quota)
 	if err != nil {
 		return fmt.Errorf("check llm quota: %w", err)
 	}
-	if used >= int64(quota) {
+	if !ok {
 		return fmt.Errorf("%w: daily coaching limit of %d reached", ErrRateLimited, quota)
 	}
+	noteModelCall(ctx)
 	return nil
 }
 

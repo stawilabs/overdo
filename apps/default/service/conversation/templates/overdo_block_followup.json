@@ -1,0 +1,7 @@
+{
+  "name": "overdo_block_followup",
+  "language": "en",
+  "data": {
+    "text": "How did it go with “{{.goal}}”? The step was: {{.step}}.\nIf you got to it, reply with the minutes, like “30”. If not, that's fine: say “next” and we'll find something smaller."
+  }
+}

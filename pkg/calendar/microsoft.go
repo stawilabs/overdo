@@ -1,8 +1,8 @@
 package calendar
 
 import (
+	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,10 +12,14 @@ import (
 )
 
 const (
+	microsoftName          = "microsoft"
 	microsoftAuthURL       = "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
 	microsoftOAuthExchange = "https://login.microsoftonline.com/common/oauth2/v2.0/token"
 	microsoftGraphAPI      = "https://graph.microsoft.com/v1.0"
 	microsoftScopes        = "Calendars.ReadWrite offline_access"
+
+	// maxGraphPages bounds how much of a calendar is read for one question.
+	maxGraphPages = 10
 )
 
 // MicrosoftProvider implements the Provider interface for Microsoft 365 Calendar.
@@ -23,27 +27,36 @@ type MicrosoftProvider struct {
 	clientID     string
 	clientSecret string
 	redirectURI  string
-	httpClient   *http.Client
+	tokenURL     string
+	apiURL       string
+	api          *api
 }
 
-// NewMicrosoftProvider creates a Microsoft Calendar provider.
-func NewMicrosoftProvider(clientID, clientSecret, redirectURI string, httpClient *http.Client) *MicrosoftProvider {
+// NewMicrosoftProvider creates a Microsoft Calendar provider. All its requests go
+// through limiter. httpClient must not retry by itself.
+func NewMicrosoftProvider(
+	clientID, clientSecret, redirectURI string,
+	httpClient *http.Client,
+	limiter *Limiter,
+) *MicrosoftProvider {
 	return &MicrosoftProvider{
 		clientID:     clientID,
 		clientSecret: clientSecret,
 		redirectURI:  redirectURI,
-		httpClient:   httpClient,
+		tokenURL:     microsoftOAuthExchange,
+		apiURL:       microsoftGraphAPI,
+		api:          newAPI(microsoftName, httpClient, limiter),
 	}
 }
 
 func (m *MicrosoftProvider) Name() string {
-	return "microsoft"
+	return microsoftName
 }
 
-func (m *MicrosoftProvider) GetAuthURL(state string) string {
+func (m *MicrosoftProvider) GetAuthURL(state, redirectURI string) string {
 	params := url.Values{
 		formKeyClientID:     {m.clientID},
-		formKeyRedirectURI:  {m.redirectURI},
+		formKeyRedirectURI:  {cmp.Or(redirectURI, m.redirectURI)},
 		formKeyResponseType: {responseTypeCode},
 		formKeyScope:        {microsoftScopes},
 		"state":             {state},
@@ -51,15 +64,15 @@ func (m *MicrosoftProvider) GetAuthURL(state string) string {
 	return microsoftAuthURL + "?" + params.Encode()
 }
 
-func (m *MicrosoftProvider) ExchangeCode(ctx context.Context, code string) (*OAuthTokens, error) {
+func (m *MicrosoftProvider) ExchangeCode(ctx context.Context, code, redirectURI string) (*OAuthTokens, error) {
 	data := url.Values{
 		formKeyCode:         {code},
 		formKeyClientID:     {m.clientID},
 		formKeyClientSecret: {m.clientSecret},
-		formKeyRedirectURI:  {m.redirectURI},
+		formKeyRedirectURI:  {cmp.Or(redirectURI, m.redirectURI)},
 		formKeyGrantType:    {grantTypeAuthCode},
 	}
-	return exchangeOAuthToken(ctx, m.httpClient, microsoftOAuthExchange, data)
+	return m.api.token(ctx, m.tokenURL, data)
 }
 
 func (m *MicrosoftProvider) RefreshToken(ctx context.Context, refreshToken string) (*OAuthTokens, error) {
@@ -70,82 +83,67 @@ func (m *MicrosoftProvider) RefreshToken(ctx context.Context, refreshToken strin
 		formKeyGrantType:    {grantTypeRefreshToken},
 		formKeyScope:        {microsoftScopes},
 	}
-	return exchangeOAuthToken(ctx, m.httpClient, microsoftOAuthExchange, data)
+	return m.api.refresh(ctx, m.tokenURL, data)
 }
 
-func (m *MicrosoftProvider) ListCalendars(ctx context.Context, tokens *OAuthTokens) ([]ExternalCalendar, error) {
-	body, err := authorizedGET(ctx, m.httpClient, microsoftGraphAPI+"/me/calendars", tokens.AccessToken)
-	if err != nil {
-		return nil, fmt.Errorf("list calendars: %w", err)
-	}
-
-	var result struct {
-		Value []struct {
-			ID   string `json:"id"`
-			Name string `json:"name"`
-		} `json:"value"`
-	}
-	if decodeErr := json.Unmarshal(body, &result); decodeErr != nil {
-		return nil, fmt.Errorf("decode calendars: %w", decodeErr)
-	}
-
-	calendars := make([]ExternalCalendar, 0, len(result.Value))
-	for _, item := range result.Value {
-		calendars = append(calendars, ExternalCalendar{ID: item.ID, Name: item.Name})
-	}
-
-	return calendars, nil
+// graphEvent is the part of Graph's event that is read here.
+type graphEvent struct {
+	ID            string        `json:"id"`
+	TransactionID string        `json:"transactionId"`
+	ShowAs        string        `json:"showAs"`
+	IsCancelled   bool          `json:"isCancelled"`
+	Start         graphDateTime `json:"start"`
+	End           graphDateTime `json:"end"`
 }
 
-// BusyPeriods lists the user's non-free events through Graph's calendarView.
-// Graph returns times as zone-less local strings in the zone named by the
-// Prefer header, so UTC is requested explicitly.
+// BusyPeriods lists the user's non-free events.
 func (m *MicrosoftProvider) BusyPeriods(ctx context.Context, tokens *OAuthTokens, _ string,
 	start time.Time, end time.Time) ([]TimeSlot, error) {
+	events, err := m.view(ctx, tokens, start, end)
+	if err != nil {
+		return nil, err
+	}
+	var busy []TimeSlot
+	for _, item := range events {
+		if item.IsCancelled || item.ShowAs == "free" {
+			continue
+		}
+		s, sErr := item.Start.UTC()
+		e, eErr := item.End.UTC()
+		if sErr != nil || eErr != nil {
+			return nil, fmt.Errorf("parse event time: %w", errors.Join(sErr, eErr))
+		}
+		busy = append(busy, TimeSlot{Start: s, End: e})
+	}
+	return busy, nil
+}
+
+// view lists the user's events in a range through Graph's calendarView, each
+// occurrence of a recurring one by itself.
+func (m *MicrosoftProvider) view(ctx context.Context, tokens *OAuthTokens, start, end time.Time) ([]graphEvent, error) {
 	query := url.Values{
 		"startDateTime": {start.UTC().Format(time.RFC3339)},
 		"endDateTime":   {end.UTC().Format(time.RFC3339)},
-		"$select":       {"start,end,showAs,isCancelled"},
+		"$select":       {"id,transactionId,start,end,showAs,isCancelled"},
 		"$top":          {"500"},
 	}
-	apiURL := microsoftGraphAPI + "/me/calendarView?" + query.Encode()
-
-	var busy []TimeSlot
-	for apiURL != "" {
-		body, err := authorizedGETWithHeaders(ctx, m.httpClient, apiURL, tokens.AccessToken,
-			map[string]string{"Prefer": `outlook.timezone="UTC"`})
-		if err != nil {
+	var events []graphEvent
+	next := m.apiURL + "/me/calendarView?" + query.Encode()
+	for range maxGraphPages {
+		var page struct {
+			Value    []graphEvent `json:"value"`
+			NextLink string       `json:"@odata.nextLink"`
+		}
+		if err := m.api.call(ctx, http.MethodGet, next, tokens.AccessToken, nil, &page, http.StatusOK); err != nil {
 			return nil, fmt.Errorf("calendar view: %w", err)
 		}
-
-		var page struct {
-			Value []struct {
-				ShowAs      string        `json:"showAs"`
-				IsCancelled bool          `json:"isCancelled"`
-				Start       graphDateTime `json:"start"`
-				End         graphDateTime `json:"end"`
-			} `json:"value"`
-			NextLink string `json:"@odata.nextLink"`
+		events = append(events, page.Value...)
+		if page.NextLink == "" {
+			return events, nil
 		}
-		if decodeErr := json.Unmarshal(body, &page); decodeErr != nil {
-			return nil, fmt.Errorf("decode calendar view: %w", decodeErr)
-		}
-
-		for _, item := range page.Value {
-			if item.IsCancelled || item.ShowAs == "free" {
-				continue
-			}
-			s, sErr := item.Start.UTC()
-			e, eErr := item.End.UTC()
-			if sErr != nil || eErr != nil {
-				return nil, fmt.Errorf("parse event time: %w", errors.Join(sErr, eErr))
-			}
-			busy = append(busy, TimeSlot{Start: s, End: e})
-		}
-		apiURL = page.NextLink
+		next = page.NextLink
 	}
-
-	return busy, nil
+	return nil, fmt.Errorf("%w: calendar view has too many events", ErrUnusable)
 }
 
 // graphDateTime is Graph's dateTimeTimeZone resource.
@@ -165,76 +163,69 @@ func (d graphDateTime) UTC() (time.Time, error) {
 	return time.ParseInLocation(graphLayout, d.DateTime, time.UTC)
 }
 
-func (m *MicrosoftProvider) CreateEvent(ctx context.Context, tokens *OAuthTokens, _ string,
+// CreateEvent implements Provider. Graph drops a repeated request with the same
+// transactionId. Its documentation does not say what it answers then, so a conflict
+// is looked into.
+func (m *MicrosoftProvider) CreateEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 	event *Event) (string, error) {
-	payload := microsoftEventBody(event)
-
-	status, body, err := authorizedJSONRequest(
-		ctx, m.httpClient, http.MethodPost, microsoftGraphAPI+"/me/events", tokens.AccessToken, payload,
-	)
+	if event.IdempotencyKey == "" {
+		return "", errNoKey
+	}
+	var created graphEvent
+	err := m.api.call(ctx, http.MethodPost, m.apiURL+"/me/events", tokens.AccessToken, map[string]any{
+		"transactionId": event.IdempotencyKey,
+		"subject":       event.Title,
+		"body":          map[string]string{"contentType": "text", "content": event.Description},
+		jsonKeyStart:    inUTC(event.Start),
+		jsonKeyEnd:      inUTC(event.End),
+	}, &created, http.StatusCreated, http.StatusOK)
+	if hasStatus(err, http.StatusConflict) {
+		found, findErr := m.FindEvent(ctx, tokens, calendarID, event)
+		if findErr != nil {
+			return "", findErr
+		}
+		if found == "" {
+			return "", ErrEventRemoved
+		}
+		return found, nil
+	}
 	if err != nil {
 		return "", fmt.Errorf("create event: %w", err)
 	}
-	if status != http.StatusCreated && status != http.StatusOK {
-		return "", fmt.Errorf("create event failed (%d): %s", status, body)
+	if created.ID == "" {
+		return "", errors.New("create event: the answer has no id")
 	}
-
-	var result struct {
-		ID string `json:"id"`
-	}
-	if decodeErr := json.Unmarshal(body, &result); decodeErr != nil {
-		return "", fmt.Errorf("decode created event: %w", decodeErr)
-	}
-
-	return result.ID, nil
+	return created.ID, nil
 }
 
-func (m *MicrosoftProvider) UpdateEvent(ctx context.Context, tokens *OAuthTokens, _ string,
-	externalEventID string, event *Event) error {
-	payload := microsoftEventBody(event)
-
-	apiURL := fmt.Sprintf("%s/me/events/%s", microsoftGraphAPI, url.PathEscape(externalEventID))
-	status, body, err := authorizedJSONRequest(
-		ctx, m.httpClient, http.MethodPatch, apiURL, tokens.AccessToken, payload,
-	)
+// FindEvent implements Provider. Graph does not document a filter on transactionId,
+// so this looks at what is there at the time of the event.
+func (m *MicrosoftProvider) FindEvent(ctx context.Context, tokens *OAuthTokens, _ string,
+	event *Event) (string, error) {
+	events, err := m.view(ctx, tokens, event.Start, event.End)
 	if err != nil {
-		return fmt.Errorf("update event: %w", err)
+		return "", err
 	}
-	if status != http.StatusOK {
-		return fmt.Errorf("update event failed (%d): %s", status, body)
+	for _, item := range events {
+		if item.TransactionID == event.IdempotencyKey && !item.IsCancelled {
+			return item.ID, nil
+		}
 	}
-
-	return nil
+	return "", nil
 }
 
+// DeleteEvent implements Provider.
 func (m *MicrosoftProvider) DeleteEvent(ctx context.Context, tokens *OAuthTokens, _ string,
 	externalEventID string) error {
-	apiURL := fmt.Sprintf("%s/me/events/%s", microsoftGraphAPI, url.PathEscape(externalEventID))
-	status, body, err := authorizedJSONRequest(
-		ctx, m.httpClient, http.MethodDelete, apiURL, tokens.AccessToken, nil,
-	)
+	err := m.api.call(ctx, http.MethodDelete, m.apiURL+"/me/events/"+url.PathEscape(externalEventID),
+		tokens.AccessToken, nil, nil,
+		http.StatusNoContent, http.StatusOK, http.StatusNotFound, http.StatusGone)
 	if err != nil {
 		return fmt.Errorf("delete event: %w", err)
 	}
-
-	if status != http.StatusNoContent && status != http.StatusOK {
-		return fmt.Errorf("delete event failed (%d): %s", status, body)
-	}
-
 	return nil
 }
 
-func microsoftEventBody(event *Event) map[string]any {
-	return map[string]any{
-		"subject": event.Title,
-		"body":    map[string]string{"contentType": "text", "content": event.Description},
-		jsonKeyStart: map[string]string{
-			jsonKeyDateTime: event.Start.UTC().Format(graphLayout),
-			jsonKeyTimeZone: timeZoneUTC,
-		},
-		jsonKeyEnd: map[string]string{
-			jsonKeyDateTime: event.End.UTC().Format(graphLayout),
-			jsonKeyTimeZone: timeZoneUTC,
-		},
-	}
+func inUTC(t time.Time) map[string]string {
+	return map[string]string{jsonKeyDateTime: t.UTC().Format(graphLayout), jsonKeyTimeZone: timeZoneUTC}
 }

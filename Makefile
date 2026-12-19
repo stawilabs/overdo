@@ -6,7 +6,7 @@ GIT_SHA=$(shell git rev-parse --short HEAD 2>/dev/null || echo "dev")
 VERSION=$(shell git describe --tags --always 2>/dev/null || echo "dev")
 
 tests:
-	go test -race ./... -coverprofile=coverage.out
+	go test -race -timeout 25m ./... -coverprofile=coverage.out
 
 format:
 	find . -name '*.go' -exec goimports -w {} +

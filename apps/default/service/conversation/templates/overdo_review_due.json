@@ -1,0 +1,7 @@
+{
+  "name": "overdo_review_due",
+  "language": "en",
+  "data": {
+    "text": "Let's take a quick look back at “{{.goal}}”. What's one thing that would make the next stretch easier?\nOne sentence is plenty."
+  }
+}

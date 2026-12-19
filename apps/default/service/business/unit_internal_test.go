@@ -122,3 +122,79 @@ func TestWorkingWindows(t *testing.T) {
 	_, err = WorkingWindows(prefs, now, 4)
 	require.Error(t, err)
 }
+
+func TestNextWindowStart(t *testing.T) {
+	nairobi, err := time.LoadLocation("Africa/Nairobi")
+	require.NoError(t, err)
+	prefs := &models.UserPreferences{
+		Timezone: "Africa/Nairobi", WorkingHoursStart: "09:00", WorkingHoursEnd: "17:00",
+		WorkingDays: []int{1, 2, 3, 4, 5},
+	}
+	at := func(day, hour, minute int) time.Time { return time.Date(2026, 12, day, hour, minute, 0, 0, nairobi) }
+
+	tests := []struct {
+		name      string
+		now, want time.Time
+		minutes   int
+	}{
+		{"early on a working day", at(17, 6, 0), at(17, 9, 0), 45},
+		{"just before the window", at(17, 8, 50), at(17, 9, 15), 45},
+		{"during the window", at(17, 12, 0), at(17, 12, 15), 45},
+		{"at the next quarter hour", at(17, 12, 1), at(17, 12, 30), 45},
+		{"just fits", at(17, 16, 0), at(17, 16, 15), 45},
+		{"no longer fits", at(17, 16, 1), at(18, 9, 0), 45},
+		{"longer than a day", at(17, 12, 0), at(18, 9, 0), 600},
+		{"in the evening", at(17, 22, 0), at(18, 9, 0), 45},
+		{"over the weekend", at(18, 18, 0), at(21, 9, 0), 45},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := NextWindowStart(prefs, tt.now, time.Duration(tt.minutes)*time.Minute, nil)
+			require.True(t, ok)
+			require.True(t, tt.want.Equal(got), "got %s", got)
+		})
+	}
+
+	prefs.WorkingDays = nil
+	_, ok := NextWindowStart(prefs, at(17, 6, 0), time.Hour, nil)
+	require.False(t, ok, "no working days, no suggestion")
+}
+
+func TestUndoneStep(t *testing.T) {
+	now := time.Now()
+	event := func(id, eventType, payload string) *models.Event {
+		e := &models.Event{Type: eventType, Payload: []byte(payload)}
+		e.ID = id
+		return e
+	}
+	proposed := func(id, step string) *models.Event {
+		return event(id, models.EventTaskProposed, `{"description":"`+step+`"}`)
+	}
+	accepted := func(id string, at time.Time) *models.Event {
+		return event("", models.EventTaskAccepted,
+			`{"task_event_id":"`+id+`","duration_minutes":30,"scheduled_at":"`+at.Format(time.RFC3339)+`"}`)
+	}
+	about := func(eventType, id string) *models.Event {
+		return event("", eventType, `{"task_event_id":"`+id+`"}`)
+	}
+	run, walk := proposed("a", "run"), proposed("b", "walk")
+	past := accepted("a", now.Add(-time.Hour))
+
+	for name, tt := range map[string]struct {
+		events []*models.Event
+		want   string
+	}{
+		"only offered":             {[]*models.Event{run}, ""},
+		"its time has passed":      {[]*models.Event{run, past}, "run"},
+		"agreed without a time":    {[]*models.Event{run, about(models.EventTaskAccepted, "a")}, "run"},
+		"its block is still on":    {[]*models.Event{run, accepted("a", now.Add(-10*time.Minute))}, ""},
+		"its block is to come":     {[]*models.Event{run, accepted("a", now.Add(time.Hour))}, ""},
+		"done":                     {[]*models.Event{run, past, about(models.EventTaskCompleted, "a")}, ""},
+		"another was offered":      {[]*models.Event{run, past, walk}, "run"},
+		"that one was turned down": {[]*models.Event{run, past, walk, about(models.EventTaskRejected, "b")}, "run"},
+		"that one was done":        {[]*models.Event{run, past, walk, about(models.EventTaskCompleted, "b")}, ""},
+		"set aside":                {[]*models.Event{run, past, about(models.EventTaskSkipped, "a")}, ""},
+	} {
+		t.Run(name, func(t *testing.T) { require.Equal(t, tt.want, undoneStep(tt.events, now)) })
+	}
+}

@@ -1,0 +1,37 @@
+{
+  "version": "1.0",
+  "name": "overdo_maintenance",
+  "description": "Hourly: Overdo hands on check-ins that got lost on the way, plans those that are missing, and deletes messages, finished check-ins and usage counts older than 30 days. Each run takes batches within a time budget; the next one goes on from there.",
+  "config": {
+    "owner": "overdo"
+  },
+  "schedules": [
+    {
+      "name": "overdo_maintenance.hourly",
+      "cron_expr": "17 * * * *",
+      "timezone": "UTC"
+    }
+  ],
+  "timeout": "10m",
+  "on_error": {
+    "strategy": "fail"
+  },
+  "steps": [
+    {
+      "id": "maintain",
+      "type": "call",
+      "name": "Make one maintenance pass",
+      "timeout": "5m",
+      "call": {
+        "action": "http.request",
+        "input": {
+          "url": "${SERVICE_ENDPOINT}/internal/jobs/maintenance",
+          "method": "POST",
+          "auth": {
+            "mode": "service"
+          }
+        }
+      }
+    }
+  ]
+}

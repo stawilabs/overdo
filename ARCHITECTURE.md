@@ -617,7 +617,7 @@ Every state change in the system is an event. Events are immutable and append-on
 | `calendar.event_created` | `{ provider, external_id, starts_at, ends_at }` | Calendar entry created |
 | `calendar.event_updated` | `{ external_id, starts_at?, ends_at? }` | Calendar entry moved |
 | `calendar.event_deleted` | `{ external_id }` | Calendar entry removed |
-| `calendar.sync_failed` | `{ provider, error }` | Calendar API error |
+| `calendar.sync_failed` | `{ task_event_id, reason, next_slot? }` | An agreed time was not booked |
 
 ### 5.6 Review Events
 
@@ -801,7 +801,7 @@ interface CalendarProvider {
 
 ### 8.2 Google Calendar Implementation
 
-- OAuth2 scopes: `https://www.googleapis.com/auth/calendar.events`, `https://www.googleapis.com/auth/calendar.readonly`
+- OAuth2 scopes: `https://www.googleapis.com/auth/calendar.events`, `https://www.googleapis.com/auth/calendar.freebusy`
 - Uses Google Calendar API v3
 - FreeBusy API for slot finding
 - Event creation with `conferenceData` excluded (keep it simple)
@@ -810,62 +810,36 @@ interface CalendarProvider {
 
 - OAuth2 scopes: `Calendars.ReadWrite`
 - Uses Microsoft Graph API v1.0
-- `/me/calendar/getSchedule` for free/busy
+- `/me/calendarView` for free/busy
 - `/me/events` for CRUD
 
-### 8.4 Slot-Finding Algorithm
+### 8.4 Suggesting a Time
 
-```
-FindNextFreeSlot(duration, workingHours, searchWindow):
-    1. Get user's working hours and working days from preferences
-    2. Generate candidate slots:
-       - Start from tomorrow (never today — give the user breathing room)
-       - For each working day in search window (default: 7 days):
-           - Generate 30-minute-aligned slots within working hours
-           - Filter slots where end <= working_hours_end
-    3. Get busy times from calendar provider (FreeBusy API)
-    4. Remove candidate slots that overlap with busy times
-    5. Return first available slot of >= requested duration
-    6. If no slot found in window, extend window by 7 days (max 28 days)
-    7. If still no slot, return error: "No available slots found"
-```
-
-**Design notes**:
-- 30-minute alignment keeps calendars tidy
-- "Tomorrow, not today" prevents stress scheduling
-- Search window prevents unbounded API calls
-- The algorithm is intentionally simple — no priority scoring, no slot optimization
+A proposal comes with the first time that is free in the person's calendar, within their working hours, at least 15
+minutes ahead and on a day with fewer than 4 of Overdo's events. The search covers `SCHEDULER_SEARCH_WINDOW_DAYS`. When
+the calendar does not answer within 2 seconds, only the working hours count. Nothing is booked before the person agrees.
 
 ### 8.5 Calendar Sync Flow
 
 ```
-TaskAccepted event
-  → CalendarSyncer event handler
-      → Load user preferences (timezone, working hours)
-      → Load OAuth tokens for user's provider
-      → Call FindFreeSlots on provider
-      → Call CreateEvent on provider
-      → Persist CalendarEntry to calendar_entries table
-      → Emit calendar.event_created event
-
-WorkSessionCompleted event
-  → CalendarSyncer event handler
-      → Update calendar_entries status to 'completed'
-      → (Optional) Update calendar event description with outcome
-
-TaskSkipped / TaskRejected event
-  → CalendarSyncer event handler
-      → Call DeleteEvent on provider
-      → Update calendar_entries status to 'cancelled'
-      → Emit calendar.event_deleted event
+task.accepted with a time, or an event that ends a step or goal
+  -> message on the queue overdo.calendar.ops (hourly maintenance queues what was missed)
+      -> remove Overdo's own events of steps that are not agreed any more
+      -> reserve a calendar_entries row with status 'booking'
+      -> check working hours, the day's 4 events and the calendar at exactly the agreed time
+      -> create the event with an id made from the acceptance and the start, so that a repeat is the same event
+      -> status 'scheduled' and calendar.event_created, or 'failed' and calendar.sync_failed with a reason
+      -> tell the person, with the next free time if theirs is taken; then the entry is settled
 ```
+
+Each step can be repeated, so a crash anywhere is made good by the next delivery.
 
 ### 8.6 Token Refresh Strategy
 
 - Store encrypted tokens in `oauth_tokens` table
 - Before each API call, check `expires_at`
 - If expired (or within 5-minute buffer), refresh automatically
-- If refresh fails (revoked), mark token as invalid and notify user
+- If refresh fails (revoked), delete the tokens, mark the connection `revoked` and notify user
 - User must re-authorize via OAuth flow
 
 ---

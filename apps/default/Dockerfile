@@ -53,5 +53,6 @@ WORKDIR /
 
 COPY --from=builder /app/binary /overdo
 COPY --from=builder /app/apps/default/migrations /migrations
+COPY --from=builder /app/apps/default/workflows /workflows
 
 ENTRYPOINT ["/overdo"]

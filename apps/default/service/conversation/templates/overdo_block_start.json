@@ -1,0 +1,7 @@
+{
+  "name": "overdo_block_start",
+  "language": "en",
+  "data": {
+    "text": "It's time for “{{.goal}}”: {{.step}}.\nWhen you're done, reply with the minutes you put in, like “30”."
+  }
+}

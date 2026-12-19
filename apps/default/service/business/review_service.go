@@ -2,6 +2,8 @@ package business
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -15,6 +17,7 @@ import (
 type ReviewService struct {
 	eventRepo  repository.EventRepository
 	goalRepo   repository.GoalRepository
+	usage      repository.LLMUsageRepository
 	coach      CoachProvider
 	dailyQuota int
 }
@@ -23,12 +26,14 @@ type ReviewService struct {
 func NewReviewService(
 	eventRepo repository.EventRepository,
 	goalRepo repository.GoalRepository,
+	usage repository.LLMUsageRepository,
 	coach CoachProvider,
 	dailyQuota int,
 ) *ReviewService {
 	return &ReviewService{
 		eventRepo:  eventRepo,
 		goalRepo:   goalRepo,
+		usage:      usage,
 		coach:      coach,
 		dailyQuota: dailyQuota,
 	}
@@ -45,7 +50,8 @@ func (s *ReviewService) StartReview(ctx context.Context, userID, goalID string) 
 }
 
 // SubmitReview stores the answers, asks the coach for one improvement, and
-// records the improvement and its next action as the goal's open proposal.
+// records the improvement and its next action as the goal's open proposal. It
+// returns ErrReviewSaved when only the first of these worked.
 func (s *ReviewService) SubmitReview(
 	ctx context.Context,
 	userID, goalID string,
@@ -62,7 +68,10 @@ func (s *ReviewService) SubmitReview(
 	if activeErr := requireActive(goal); activeErr != nil {
 		return nil, activeErr
 	}
-	if quotaErr := checkQuota(ctx, s.eventRepo, userID, s.dailyQuota); quotaErr != nil {
+	if replayed, replayErr := s.replayedReview(ctx, userID, goalID); replayErr != nil || replayed != nil {
+		return replayed, replayErr
+	}
+	if quotaErr := ReserveLLMCall(ctx, s.usage, userID, s.dailyQuota); quotaErr != nil {
 		return nil, quotaErr
 	}
 
@@ -83,7 +92,8 @@ func (s *ReviewService) SubmitReview(
 
 	improvement, err := s.coach.ReviewAndImprove(ctx, input, answers)
 	if err != nil {
-		return nil, llmFailed(ctx, s.eventRepo, userID, goalID, "review and improve", err)
+		return nil, fmt.Errorf("%w: %w", ErrReviewSaved,
+			llmFailed(ctx, s.eventRepo, userID, goalID, "review and improve", err))
 	}
 	improvement.EstimatedMinutes = clampEstimate(improvement.EstimatedMinutes)
 
@@ -109,6 +119,32 @@ func (s *ReviewService) SubmitReview(
 
 	util.Log(ctx).Info("review completed", "goal_id", goalID)
 	return improvement, nil
+}
+
+// replayedReview returns the improvement a redelivered turn already stored, or
+// nil when this turn has not finished its review yet. It never calls the LLM.
+func (s *ReviewService) replayedReview(ctx context.Context, userID, goalID string) (*ReviewImprovement, error) {
+	task, err := replayedEvent(ctx, s.eventRepo, userID, models.EventTaskProposed)
+	if err != nil || task == nil {
+		return nil, err
+	}
+	stored, err := replayedEvent(ctx, s.eventRepo, userID, models.EventReviewImprovementProposed)
+	if err != nil || stored == nil {
+		return nil, err
+	}
+	if stored.GoalID != goalID {
+		return nil, fmt.Errorf("%w: this turn already reviewed a different goal", ErrConflict)
+	}
+	var payload models.ReviewImprovementPayload
+	if unmarshalErr := json.Unmarshal(stored.Payload, &payload); unmarshalErr != nil {
+		return nil, fmt.Errorf("decode replayed review: %w", unmarshalErr)
+	}
+	return &ReviewImprovement{
+		TaskEventID:      task.GetID(),
+		ProcessChange:    payload.ProcessChange,
+		NextAction:       payload.NextAction,
+		EstimatedMinutes: payload.EstimatedMinutes,
+	}, nil
 }
 
 func validateReview(a *ReviewAnswers) error {
