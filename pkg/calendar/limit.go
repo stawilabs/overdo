@@ -7,6 +7,7 @@ import (
 	"maps"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,16 +130,24 @@ func Backoff(attempt int) time.Duration {
 }
 
 // Breaker stops calls to a provider that throttles or fails all of them. It opens
-// after 5 failures in a row within a minute, when 3 different people were refused
+// after 5 failures in a row within a minute, not all for the same person, when 3
+// different people were refused
 // within a minute, or when the provider says that it refuses the whole app. A
 // minute later, or up to 5 when the provider asked for longer, it lets one call
 // through, which closes it if it succeeds. What is about one person only counts for
 // their backoff.
 type Breaker struct {
 	mu        sync.Mutex
-	failures  []time.Time // the latest ones in a row, at most breakerFailures
-	openUntil time.Time   // zero while closed
+	failures  []failure // the latest ones in a row, at most breakerFailures
+	openUntil time.Time // zero while closed
+	openedAt  time.Time
 	people    map[string]refusals
+}
+
+// failure is a call for a person that failed on the provider's side.
+type failure struct {
+	at     time.Time
+	person string
 }
 
 // refusals are those of one person.
@@ -163,28 +172,33 @@ func (b *Breaker) Allow(now time.Time) time.Duration {
 	return 0
 }
 
-// Success reports that the provider did what person's call asked for.
-func (b *Breaker) Success(person string) {
+// Success reports that the provider did what person's call asked for, which was sent
+// at sent. It closes the breaker unless it was sent before that opened.
+func (b *Breaker) Success(person string, sent time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	delete(b.people, person)
-	b.failures = nil
-	if !b.openUntil.IsZero() {
-		b.openUntil, b.people = time.Time{}, nil
+	if b.openUntil.IsZero() {
+		b.failures = nil
+		return
+	}
+	if sent.After(b.openedAt) {
+		b.openUntil, b.failures, b.people = time.Time{}, nil, nil
 	}
 }
 
-// Failure reports a call that failed on the provider's side, and what it asked to
-// wait if it did.
-func (b *Breaker) Failure(now time.Time, retryAfter time.Duration) {
+// Failure reports a call for person that failed on the provider's side, and what it
+// asked to wait if it did.
+func (b *Breaker) Failure(now time.Time, person string, retryAfter time.Duration) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if len(b.failures) == breakerFailures {
 		b.failures = b.failures[1:]
 	}
-	b.failures = append(b.failures, now)
+	b.failures = append(b.failures, failure{now, person})
+	several := slices.ContainsFunc(b.failures, func(f failure) bool { return f.person != person })
 	if !b.openUntil.IsZero() ||
-		(len(b.failures) == breakerFailures && now.Sub(b.failures[0]) <= breakerWindow) {
+		(len(b.failures) == breakerFailures && several && now.Sub(b.failures[0].at) <= breakerWindow) {
 		b.open(now, retryAfter)
 	}
 }
@@ -225,6 +239,7 @@ func (b *Breaker) Refused(now time.Time, person string, about scope, retryAfter 
 
 // open has everyone wait.
 func (b *Breaker) open(now time.Time, retryAfter time.Duration) {
+	b.openedAt = now
 	until := now.Add(min(max(breakerPause, retryAfter), breakerMaxPause))
 	if until.After(b.openUntil) {
 		b.openUntil = until

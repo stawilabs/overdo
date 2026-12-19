@@ -214,13 +214,21 @@ func (q *opsQueue) take() []business.CalendarOp {
 // replica returns a calendar service as one more replica would have it: it shares
 // only the database with the others.
 func (e *env) replica(google *fakeGoogle, minInterval time.Duration) *business.CalendarService {
+	return e.limitedReplica(google, minInterval, calendar.NewLimiter(1000, 1))
+}
+
+func (e *env) limitedReplica(
+	google *fakeGoogle,
+	minInterval time.Duration,
+	limiter *calendar.Limiter,
+) *business.CalendarService {
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: e.repos.CalendarEntry, Connections: e.repos.OAuthToken, Preferences: e.repos.UserPreferences,
 		Goals: e.repos.Goal, Events: e.repos.Event, Queue: e.queue,
 		StartTokens: e.repos.StartToken, PublicURL: "https://overdo.test/overdo/calendar",
 		Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 			models.CalendarProviderGoogle: calendar.NewGoogleProvider("id", "secret", "https://overdo.test/cb",
-				&http.Client{Transport: google, Timeout: 5 * time.Second}, calendar.NewLimiter(1000, 1)),
+				&http.Client{Transport: google, Timeout: 5 * time.Second}, limiter),
 		},
 		EncryptionKey: bytes.Repeat([]byte{7}, 32),
 		StateSigner:   business.NewOAuthStateSigner(bytes.Repeat([]byte{9}, 32), time.Minute),

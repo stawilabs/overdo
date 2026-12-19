@@ -923,6 +923,64 @@ func (s *Suite) TestCallsForOnePersonAreSpaced() {
 			// Less the time between taking the turn and sending.
 			require.Greater(t, google.began[i].Sub(google.began[i-1]), interval/2)
 		}
+
+		// A call that had to wait for its replica's limiter counts from then on.
+		limiter := calendar.NewLimiter(1/(3*interval).Seconds(), 1)
+		require.NoError(t, limiter.Wait(ctx))
+		busy, idle := e.limitedReplica(google, interval, limiter), e.replica(google, interval)
+		before := len(google.began)
+		_, err := busy.SuggestSlot(ctx, "alice", 30)
+		require.NoError(t, err)
+		_, err = idle.SuggestSlot(ctx, "alice", 30)
+		require.NoError(t, err)
+		require.Greater(t, google.began[before+1].Sub(google.began[before]), interval*9/10)
+	})
+}
+
+// releasesFail is a database that is away for a while when a call ends.
+type releasesFail struct {
+	repository.OAuthTokenRepository
+	left int
+}
+
+func (r *releasesFail) ReleaseCall(
+	ctx context.Context, userID, provider string, reservedUntil, next time.Time,
+) error {
+	if r.left > 0 {
+		r.left--
+		return errCrash
+	}
+	return r.OAuthTokenRepository.ReleaseCall(ctx, userID, provider, reservedUntil, next)
+}
+
+// What the provider asked for reaches the other replicas also when storing it fails
+// at first.
+func (s *Suite) TestRetryAfterIsStoredInTheEnd() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		google := newFakeGoogle()
+		authorize(t, e.replica(google, time.Millisecond))
+		google.answer = func(string, string) *http.Response {
+			return status(http.StatusTooManyRequests, "Retry-After", "3600")
+		}
+		deps := e.replica(google, time.Millisecond).CalendarDeps
+		deps.Connections = &releasesFail{e.repos.OAuthToken, 2}
+		var throttled *calendar.ThrottledError
+		_, err := business.NewCalendarService(deps).SuggestSlot(ctx, "alice", 30)
+		require.ErrorAs(t, err, &throttled)
+		row, err := e.repos.OAuthToken.Get(ctx, "alice", models.CalendarProviderGoogle)
+		require.NoError(t, err)
+		require.Greater(t, time.Until(row.NextAllowedAt), 59*time.Minute)
+
+		// Without such a wish the call's lease is enough.
+		google.answer = nil
+		require.NoError(t, e.repos.OAuthToken.ReleaseCall(ctx, "alice", "google", row.NextAllowedAt, time.Now()))
+		failing := &releasesFail{e.repos.OAuthToken, 1}
+		deps.Connections = failing
+		began := time.Now()
+		_, err = business.NewCalendarService(deps).SuggestSlot(ctx, "alice", 30)
+		require.NoError(t, err)
+		require.Zero(t, failing.left)
+		require.Less(t, time.Since(began), 400*time.Millisecond)
 	})
 }
 

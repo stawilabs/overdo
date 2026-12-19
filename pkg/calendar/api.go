@@ -23,8 +23,9 @@ var ErrUnauthorized = errors.New("calendar provider refused the access token")
 var ErrUnusable = errors.New("the calendar cannot be used")
 
 // Gate admits one request for one person's calendar and waits for its turn. Leave
-// ends the request; retryAfter is what the provider asked to wait, 0 for nothing.
-type Gate func(ctx context.Context) (leave func(retryAfter time.Duration), err error)
+// ends that; sent is when the request was sent, zero if it was not, and retryAfter
+// what the provider asked to wait, 0 for nothing.
+type Gate func(ctx context.Context) (leave func(sent time.Time, retryAfter time.Duration), err error)
 
 type gateKey struct{}
 
@@ -75,8 +76,9 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 	if err != nil {
 		return 0, nil, err
 	}
+	var sent time.Time
 	var retryAfter time.Duration
-	defer func() { leave(retryAfter) }()
+	defer func() { leave(sent, retryAfter) }()
 	if err = a.limiter.Wait(ctx); err != nil {
 		return 0, nil, err
 	}
@@ -84,23 +86,24 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 		return 0, nil, &ThrottledError{RetryAfter: wait}
 	}
 
+	sent = time.Now()
 	status, header, body, err := a.roundTrip(req)
 	now := time.Now()
 	switch {
 	case err != nil:
 		if ctx.Err() == nil {
-			a.breaker.Failure(now, 0)
+			a.breaker.Failure(now, admitted.person, 0)
 		}
 		return 0, nil, err
 	case status >= http.StatusInternalServerError && status != http.StatusServiceUnavailable:
-		a.breaker.Failure(now, 0)
+		a.breaker.Failure(now, admitted.person, 0)
 		return status, nil, statusError(status, body)
 	}
 	about, throttled := throttle(status, header, body)
 	if throttled {
 		wait, asked := RetryAfter(header, now)
 		if status == http.StatusServiceUnavailable {
-			a.breaker.Failure(now, wait)
+			a.breaker.Failure(now, admitted.person, wait)
 		}
 		inARow := a.breaker.Refused(now, admitted.person, about, wait)
 		if !asked {
@@ -111,7 +114,7 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 	}
 	if status < http.StatusBadRequest || slices.Contains(
 		[]int{http.StatusNotFound, http.StatusConflict, http.StatusGone}, status) {
-		a.breaker.Success(admitted.person)
+		a.breaker.Success(admitted.person, sent)
 	}
 	// Any other refusal is about this person or this request, and tells nothing of
 	// how the provider is.

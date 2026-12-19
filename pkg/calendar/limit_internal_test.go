@@ -81,8 +81,8 @@ func TestBackoffBounds(t *testing.T) {
 func TestBreakerOpensAndRecovers(t *testing.T) {
 	now := time.Date(2026, 3, 2, 9, 0, 0, 0, time.UTC)
 	fail := func(b *Breaker, n int) {
-		for range n {
-			b.Failure(now, 0)
+		for i := range n {
+			b.Failure(now, string(rune('a'+i%2)), 0)
 		}
 	}
 	allowed := func(b *Breaker) bool { return b.Allow(now) == 0 }
@@ -90,7 +90,7 @@ func TestBreakerOpensAndRecovers(t *testing.T) {
 	b := &Breaker{}
 	fail(b, 4)
 	require.True(t, allowed(b))
-	b.Success("a")
+	b.Success("a", now)
 	fail(b, 4)
 	require.True(t, allowed(b), "only failures in a row count")
 	now = now.Add(61 * time.Second)
@@ -108,19 +108,20 @@ func TestBreakerOpensAndRecovers(t *testing.T) {
 	fail(b, 1)
 	require.Equal(t, time.Minute, b.Allow(now), "still down")
 
+	b.Success("a", now.Add(-time.Second))
+	require.False(t, allowed(b), "a call from before it opened tells nothing")
 	now = now.Add(time.Minute)
 	require.True(t, allowed(b))
 	now = now.Add(time.Minute)
 	require.True(t, allowed(b), "a probe that never reported is followed by another")
-	b.Success("a")
+	b.Success("a", now)
 	require.True(t, allowed(b))
 	require.True(t, allowed(b), "recovered")
 
-	for range 5 {
-		b.Failure(now, 4*time.Minute)
-	}
+	fail(b, 4)
+	b.Failure(now, "a", 4*time.Minute)
 	require.Equal(t, 4*time.Minute, b.Allow(now), "the provider may ask for longer")
-	b.Failure(now, 20*time.Hour)
+	b.Failure(now, "a", 20*time.Hour)
 	require.Equal(t, 5*time.Minute, b.Allow(now), "but everyone waits for 5 minutes at most")
 	now = now.Add(5 * time.Minute)
 	require.True(t, allowed(b), "then one call finds out")
@@ -143,7 +144,7 @@ func TestBreakerTellsPeopleApart(t *testing.T) {
 	b.Refused(now, "c", scopeUnclear, 0)
 	require.Zero(t, b.Allow(now), "the others were refused too long ago")
 	b.Refused(now, "d", scopeUnclear, 0)
-	b.Success("x")
+	b.Success("x", now)
 	b.Refused(now, "e", scopeUnclear, 23*time.Hour)
 	require.Equal(t, 5*time.Minute, b.Allow(now), "three people within a minute")
 
@@ -153,7 +154,7 @@ func TestBreakerTellsPeopleApart(t *testing.T) {
 	require.Equal(t, time.Minute, b.Allow(now), "that does not tell how the provider is")
 	now = now.Add(time.Minute)
 	require.Zero(t, b.Allow(now))
-	b.Success("g")
+	b.Success("g", now)
 	b.Refused(now, "h", scopeUnclear, 0)
 	require.Zero(t, b.Allow(now), "recovered, and counted anew")
 

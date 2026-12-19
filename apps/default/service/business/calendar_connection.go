@@ -23,6 +23,8 @@ const (
 	// gatePatience is how long a call waits for another one for the same person.
 	gatePatience = 5 * time.Second
 	gatePoll     = 250 * time.Millisecond
+	// releasePause is how long after a failure a call is released again.
+	releasePause = 500 * time.Millisecond
 )
 
 // ErrCalendarNotConnected means the user has no usable calendar connection.
@@ -35,7 +37,7 @@ var errRevokedBefore = fmt.Errorf("%w before", calendar.ErrRevoked)
 var errConnectionChanged = errors.New("the calendar connection changed meanwhile")
 
 // gated returns a context for calls to provider on behalf of userID. They are made
-// one at a time on all replicas, at least MinInterval apart, and not before the
+// one at a time on all replicas, sent at least MinInterval apart, and not before the
 // provider allows it. What a call leaves is stored under ctx, even when a context
 // derived from it has ended.
 func (s *CalendarService) gated(
@@ -45,7 +47,7 @@ func (s *CalendarService) gated(
 ) context.Context {
 	name := string(provider)
 	lease := s.CallTimeout + calendar.LimiterPatience + callMargin
-	return calendar.WithGate(ctx, userID, func(callCtx context.Context) (func(time.Duration), error) {
+	return calendar.WithGate(ctx, userID, func(callCtx context.Context) (func(time.Time, time.Duration), error) {
 		giveUpAt := time.Now().Add(gatePatience + s.MinInterval)
 		for {
 			// As precise as the database keeps it, since the release has to match it.
@@ -55,14 +57,8 @@ func (s *CalendarService) gated(
 				return nil, err
 			}
 			if ok {
-				return func(retryAfter time.Duration) {
-					next := began.Add(s.MinInterval)
-					if asked := time.Now().Add(retryAfter); retryAfter > 0 && asked.After(next) {
-						next = asked
-					}
-					if relErr := s.Connections.ReleaseCall(ctx, userID, name, began.Add(lease), next); relErr != nil {
-						util.Log(ctx).WithError(relErr).Warn("could not release a calendar call")
-					}
+				return func(sent time.Time, retryAfter time.Duration) {
+					s.release(ctx, userID, name, began.Add(lease), sent, retryAfter)
 				}, nil
 			}
 			row, err := s.Connections.Get(callCtx, userID, provider)
@@ -83,6 +79,36 @@ func (s *CalendarService) gated(
 			}
 		}
 	})
+}
+
+// release lets the next call for the person go ahead MinInterval after this one was
+// sent, or when the provider allows it again. Nobody else calls until reservedUntil
+// if that cannot be stored, which is only too short when the provider asked for
+// more: then it is tried until that time.
+func (s *CalendarService) release(
+	ctx context.Context,
+	userID, provider string,
+	reservedUntil, sent time.Time,
+	retryAfter time.Duration,
+) {
+	now := time.Now()
+	next := now
+	if !sent.IsZero() {
+		next = sent.Add(s.MinInterval)
+	}
+	if asked := now.Add(retryAfter); retryAfter > 0 && asked.After(next) {
+		next = asked
+	}
+	for {
+		err := s.Connections.ReleaseCall(ctx, userID, provider, reservedUntil, next)
+		if err == nil {
+			return
+		}
+		util.Log(ctx).WithError(err).Warn("could not release a calendar call")
+		if !next.After(reservedUntil) || time.Now().After(reservedUntil) || calendar.Pause(ctx, releasePause) != nil {
+			return
+		}
+	}
 }
 
 // HandleOAuthCallback verifies that callerID started the flow named by state,

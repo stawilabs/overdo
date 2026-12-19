@@ -96,8 +96,8 @@ func (f *fakeProvider) ctx() context.Context { return f.as("alice") }
 
 // as returns a context for calls on behalf of person.
 func (f *fakeProvider) as(person string) context.Context {
-	return WithGate(f.t.Context(), person, func(context.Context) (func(time.Duration), error) {
-		return func(wait time.Duration) { f.waits = append(f.waits, wait) }, nil
+	return WithGate(f.t.Context(), person, func(context.Context) (func(time.Time, time.Duration), error) {
+		return func(_ time.Time, wait time.Duration) { f.waits = append(f.waits, wait) }, nil
 	})
 }
 
@@ -316,18 +316,20 @@ func TestThrottleMapsRetryAfter(t *testing.T) {
 
 func second[T any](_ T, err error) error { return err }
 
-// After five failures in a row nothing is sent, whatever the call and the person.
+// After five failures in a row for several people nothing is sent, whatever the call and the person.
 func TestBreakerStopsRequests(t *testing.T) {
 	f, g, _ := newFake(t)
 	f.script(answer{status: 500})
-	for range 5 {
+	for range 8 {
 		require.Error(t, g.DeleteEvent(f.ctx(), tokens, "primary", "e"))
 	}
+	require.Len(t, f.got, 8, "it may be about one person's calendar")
+	require.Error(t, g.DeleteEvent(f.as("bob"), tokens, "primary", "e"))
 	_, err := g.RefreshToken(f.ctx(), "r")
 	var throttledErr *ThrottledError
 	require.ErrorAs(t, err, &throttledErr)
 	require.InDelta(t, time.Minute, throttledErr.RetryAfter, float64(5*time.Second))
-	require.Len(t, f.got, 5)
+	require.Len(t, f.got, 9)
 
 	probe := func(say answer) {
 		g.api.breaker.openUntil = time.Now()
@@ -418,7 +420,7 @@ func TestEveryRequestIsLimited(t *testing.T) {
 	require.Len(t, f.got, 1, "a redirect would be a request of its own")
 
 	shut := errors.New("not now")
-	refuse := WithGate(t.Context(), "alice", func(context.Context) (func(time.Duration), error) { return nil, shut })
+	refuse := WithGate(t.Context(), "alice", func(context.Context) (func(time.Time, time.Duration), error) { return nil, shut })
 	f.script(answer{status: 200, body: `{"access_token":"a"}`})
 	for _, p := range []Provider{g, m} {
 		require.ErrorIs(t, second(p.ExchangeCode(refuse, "c", "")), shut)
