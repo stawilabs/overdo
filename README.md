@@ -61,11 +61,28 @@ Calls to Google and Microsoft stay within their limits whatever the number of re
 | Variable | Purpose |
 |---|---|
 | `GOOGLE_CALENDAR_QPS`, `MICROSOFT_CALENDAR_QPS` | Requests a second to the provider from all replicas together (`10`). Google allows a project 10,000 a minute |
-| `MAX_REPLICAS` | The most replicas that ever run at once (`5`): the autoscaler's maximum **plus** the surge of a rolling update. Each replica takes that share of the quota, so a number that is too low breaks the limit |
+| `MAX_REPLICAS` | The most replicas that ever run at once (`5`): the autoscaler's maximum **plus** the surge of a rolling update **plus** the pods that are still shutting down, which finish their calls and which Kubernetes does not count; twice the autoscaler's maximum plus the surge is always enough. Each replica takes that share of the quota, so a number that is too low breaks the limit |
 | `CALENDAR_USER_MIN_INTERVAL` | The least time between two calls for one person (`1s`, which is also the minimum) |
 | `CALENDAR_HTTP_TIMEOUT` | Timeout of each call (`15s`, at most that) |
 | `QUEUE_CALENDAR_OPS_URI` | Overdo's own queue of bookings to make and remove, which it publishes to and consumes; same rules as the inbound queue below |
 | `CALENDAR_PUBLIC_URL` | Where browsers reach `/calendar`, like `https://api.example.org/overdo/calendar`. With conversations on, people can then say "connect my calendar" |
+
+### Going back to v0.1.1
+
+`v0.1.1` does not know `oauth_tokens.status`, nor the limits above. It takes every row for a connection, also those that a
+person ended or a provider refused, which are kept without tokens now: accepting a step then answers that it could not be
+added to the calendar, until the person connects again. Before going back, hide those rows:
+
+```sql
+UPDATE oauth_tokens SET deleted_at = NOW() WHERE refresh_token = '' AND deleted_at IS NULL;
+```
+
+When it stores new tokens in a row, it leaves `status` as it was. If the rows were not hidden, do this after upgrading again,
+or those people count as not connected:
+
+```sql
+UPDATE oauth_tokens SET status = 'active' WHERE refresh_token <> '' AND status <> 'active' AND deleted_at IS NULL;
+```
 
 ## Conversations
 

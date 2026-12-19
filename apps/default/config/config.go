@@ -102,8 +102,9 @@ type Config struct {
 	GoogleCalendarQPS    float64 `env:"GOOGLE_CALENDAR_QPS"    envDefault:"10"`
 	MicrosoftCalendarQPS float64 `env:"MICROSOFT_CALENDAR_QPS" envDefault:"10"`
 	// MaxReplicas is the most replicas that ever run at once: the autoscaler's
-	// maximum plus the surge of a rolling update. Each takes that share of a quota,
-	// so a number that is too low breaks the provider's limits.
+	// maximum plus the surge of a rolling update plus those still shutting down. Each
+	// takes that share of a quota, so a number that is too low breaks the provider's
+	// limits.
 	MaxReplicas int `env:"MAX_REPLICAS" envDefault:"5"`
 	// CalendarPublicURL is where browsers reach the pages that connect a calendar from
 	// a conversation, like https://api.example.org/overdo/calendar. Empty turns that off. The
