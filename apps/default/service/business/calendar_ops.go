@@ -117,24 +117,32 @@ func (op CalendarOp) Work() *models.Checkin {
 
 // Follow returns events with the calendar following them: when a step or a goal
 // ends, the event that is to come for it is removed. What cannot be queued is left
-// to maintenance.
-func (s *CalendarService) Follow(events repository.EventRepository) repository.EventRepository {
-	return &followedEvents{EventRepository: events, calendar: s}
+// to maintenance. Without that, strict has nothing stored then, and the error is
+// ErrTryAgain.
+func (s *CalendarService) Follow(events repository.EventRepository, strict bool) repository.EventRepository {
+	return &followedEvents{EventRepository: events, calendar: s, strict: strict}
 }
 
 type followedEvents struct {
 	repository.EventRepository
 	calendar *CalendarService
+	strict   bool
 }
 
 // Append implements repository.EventRepository.
 func (r *followedEvents) Append(ctx context.Context, event *models.Event) error {
-	if err := r.EventRepository.Append(ctx, event); err != nil {
+	ends := slices.Contains(repository.BlockEndingEvents, event.Type)
+	// A session comes before the event that its step is done, and must not be stored
+	// twice.
+	if r.strict && (ends || event.Type == models.EventSessionCompleted) {
+		if err := r.calendar.queueRemoval(ctx, event.UserID, event.GoalID); err != nil {
+			return fmt.Errorf("%w: %w", ErrTryAgain, err)
+		}
+	}
+	if err := r.EventRepository.Append(ctx, event); err != nil || !ends {
 		return err
 	}
-	if !slices.Contains(repository.BlockEndingEvents, event.Type) {
-		return nil
-	}
+	// Once more, as a worker that was quick has not seen the event.
 	if err := r.calendar.queueRemoval(ctx, event.UserID, event.GoalID); err != nil {
 		util.Log(ctx).WithError(err).Error("could not queue calendar work; maintenance will", "goal_id", event.GoalID)
 	}

@@ -46,7 +46,7 @@ func (e *env) booker(ctx context.Context, t *testing.T) *booker {
 	authorize(t, b.cal)
 	_, err := e.prefs.Update(ctx, "alice", &business.PreferencesUpdate{WorkingDays: []int{0, 1, 2, 3, 4, 5, 6}})
 	require.NoError(t, err)
-	events := b.cal.Follow(e.repos.Event)
+	events := b.cal.Follow(e.repos.Event, true)
 	b.coach = business.NewCoachService(events, e.repos.Goal, e.repos.LLMUsage, e.llm, b.cal, 0)
 	b.goals = business.NewGoalService(e.repos.Goal, events)
 	return b
@@ -201,6 +201,50 @@ func (s *Suite) TestAcceptEnqueuesExactSlot() {
 		require.NoError(t, err)
 		require.Equal(t, business.SchedulingNone, result.Scheduling, "no time, nothing to book")
 		require.Empty(t, e.queue.take())
+	})
+}
+
+// Without maintenance, what ends a step is refused while its event cannot be queued
+// for removal, and making the request again does all of it.
+func (s *Suite) TestEndingWaitsForTheQueue() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		for name, end := range map[string]func(id string) error{
+			"rejected": func(id string) error { return b.coach.RejectProposal(ctx, "alice", id, "", "") },
+			"done":     func(id string) error { return b.coach.CompleteSession(ctx, "alice", id, "", 30, "", true) },
+			"goal completed": func(id string) error {
+				_, err := b.goals.TransitionGoal(ctx, "alice", id, models.GoalStatusCompleted, "")
+				return err
+			},
+		} {
+			id, _ := b.goal(name)
+			b.accept(id, tomorrow(10, 0))
+			require.Empty(t, b.book(id).Reason, name)
+			b.taken()
+			e.queue.err = errors.New("broker down")
+			require.ErrorIs(t, end(id), business.ErrTryAgain, name)
+			e.queue.err = nil
+			require.NoError(t, end(id), name)
+			require.NotEmpty(t, b.taken(), name)
+			require.Nil(t, b.book(id), name)
+			require.Empty(t, b.google.live(), name)
+			require.LessOrEqual(t, b.count(id, models.EventSessionCompleted), 1, name)
+			if name == "goal completed" {
+				require.Equal(t, 1, b.count(id, models.EventGoalCompleted))
+				require.NoError(t, end(id))
+				require.Equal(t, 1, b.count(id, models.EventGoalCompleted))
+			}
+		}
+
+		// With maintenance, it goes on.
+		id, _ := b.goal("maintained")
+		b.accept(id, tomorrow(10, 0))
+		require.Empty(t, b.book(id).Reason)
+		b.taken()
+		e.queue.err = errors.New("broker down")
+		events := b.cal.Follow(e.repos.Event, false)
+		coach := business.NewCoachService(events, e.repos.Goal, e.repos.LLMUsage, e.llm, b.cal, 0)
+		require.NoError(t, coach.RejectProposal(ctx, "alice", id, "", ""))
 	})
 }
 

@@ -231,13 +231,10 @@ func (s *GoalService) TransitionGoal(
 	return goal, nil
 }
 
-// recordMissedTransition adds the event of the goal's current status when ctx
-// is a turn and the goal's history does not lead to that status: an earlier
-// delivery died between the two writes.
+// recordMissedTransition adds the event of the goal's current status when the
+// goal's history does not lead to that status: an earlier request ended between the
+// two writes.
 func (s *GoalService) recordMissedTransition(ctx context.Context, goal *models.Goal, reason string) error {
-	if _, ok := TurnKeyFrom(ctx); !ok {
-		return nil
-	}
 	events, err := s.eventRepo.ListAllByGoal(ctx, goal.GetID())
 	if err != nil {
 		return fmt.Errorf("load goal events: %w", err)

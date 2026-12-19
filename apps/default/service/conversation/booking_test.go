@@ -146,7 +146,7 @@ func (s *InboundSuite) withCalendar(fn func(t *testing.T, e *calendarEnv)) {
 			SearchDays: 7, MinInterval: time.Millisecond, CallTimeout: time.Second, Now: now,
 		})
 		e.coach = business.NewCoachService(
-			e.cal.Follow(e.events), e.repos.Goal, e.repos.LLMUsage, e.llm, e.cal, 0)
+			e.cal.Follow(e.events, false), e.repos.Goal, e.repos.LLMUsage, e.llm, e.cal, 0)
 		e.deps.Coach, e.deps.Calendar = e.coach, e.cal
 		e.handler = conversation.NewInboundHandler(e.deps)
 		e.worker = conversation.BookingDeps{

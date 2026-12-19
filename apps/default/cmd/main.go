@@ -93,7 +93,7 @@ func main() {
 	if cfg.CalendarEnabled() {
 		calSvc = buildCalendarService(ctx, &cfg, repos, svc.QueueManager())
 		scheduler = calSvc
-		repos.Event = calSvc.Follow(repos.Event)
+		repos.Event = calSvc.Follow(repos.Event, !cfg.ConversationsEnabled)
 	}
 
 	goalSvc := business.NewGoalService(repos.Goal, repos.Event)

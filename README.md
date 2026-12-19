@@ -53,7 +53,8 @@ A step that is accepted for a time is booked in the person's calendar shortly af
 something else is there by then, outside the person's working hours, or as the fifth block of a day. A time can be agreed for up to 90 days ahead.
 When the provider refuses the calendar for good, the person is told, and nothing is tried again. Accepting the step
 again for another time moves it. When the step is rejected, replaced or done, or its goal ends, its event is removed.
-Without conversations, a `503` on accept means that nothing was queued: send the same request again.
+Without conversations, a `503` on accept, on reject, on completing a step or on ending a goal means that the calendar work
+could not be queued: send the same request again.
 
 Calls to Google and Microsoft stay within their limits whatever the number of replicas:
 
