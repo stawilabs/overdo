@@ -2,7 +2,9 @@ package business
 
 import (
 	"cmp"
+	"maps"
 	"math"
+	"slices"
 	"strings"
 	"time"
 )
@@ -144,6 +146,13 @@ func IsWrite(kind string) bool { return intentKinds[kind] }
 func ValidKind(kind string) bool {
 	_, ok := intentKinds[kind]
 	return ok
+}
+
+// KindsBesides returns all kinds but the given ones.
+func KindsBesides(kinds ...string) []string {
+	return slices.DeleteFunc(slices.Collect(maps.Keys(intentKinds)), func(kind string) bool {
+		return slices.Contains(kinds, kind)
+	})
 }
 
 // Unclear returns an intent that asks the person question (a default when empty).

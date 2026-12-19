@@ -64,8 +64,8 @@ func (s *NATSSuite) TestDocumentedURIRedeliversAfterAWait() {
 	require.NoError(t, err)
 	uris := regexp.MustCompile(`nats://\S+\?\S+`).FindAllString(string(readme), -1)
 	require.Contains(t, uris[3], "consumer_max_ack_pending=1000")
-	s.redelivers(uris[0])
-	s.redelivers(uris[3])
+	s.redelivers(uris[0], "5m", time.Second, time.Second, time.Second)
+	s.redelivers(uris[3], "5m,15m,1h", time.Second, 2*time.Second, 2*time.Second)
 }
 
 // Every message is taken at once, when there are more than may be in hand and when
@@ -128,10 +128,15 @@ func (s *NATSSuite) replica(uri string, worker *failing) *frame.Service {
 	return svc
 }
 
-func (s *NATSSuite) redelivers(uri string) {
+// redelivers checks the times between deliveries, with backoff shortened to seconds.
+func (s *NATSSuite) redelivers(uri, backoff string, waits ...time.Duration) {
 	t := s.T()
-	require.Contains(t, uri, "consumer_backoff=5m,15m,1h&")
-	uri = strings.Replace(uri, "consumer_backoff=5m,15m,1h&", "consumer_backoff=1s,2s&", 1)
+	require.Contains(t, uri, "consumer_backoff="+backoff+"&")
+	short := "1s"
+	if strings.Contains(backoff, ",") {
+		short = "1s,2s"
+	}
+	uri = strings.Replace(uri, "consumer_backoff="+backoff+"&", "consumer_backoff="+short+"&", 1)
 	documented, err := url.Parse(uri)
 	require.NoError(t, err)
 	server, err := url.Parse(s.Resources()[0].GetDS(t.Context()).String())
@@ -153,7 +158,7 @@ func (s *NATSSuite) redelivers(uri string) {
 		}
 	}
 	last := next()
-	for i, want := range []time.Duration{time.Second, 2 * time.Second, 2 * time.Second} {
+	for i, want := range waits {
 		at := next()
 		t.Logf("redelivery %d after %s", i+1, at.Sub(last))
 		require.Greater(t, at.Sub(last), want-200*time.Millisecond)

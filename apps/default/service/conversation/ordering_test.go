@@ -3,6 +3,7 @@ package conversation_test
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -620,6 +621,30 @@ func (s *InboundSuite) TestMessagesThatWaitedKeepTheirPlace() {
 		busy, e.now = false, e.now.Add(4*time.Minute)
 		require.NoError(t, e.deliver("stop1", "alice", "stop"))
 		require.Len(t, e.messenger.Sent(), 1)
+	})
+}
+
+// A stop that comes back after newer messages is still done, unless one of those
+// ended the silence it asks for.
+func (s *InboundSuite) TestLateStopIsStillHeard() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		status := func() string {
+			conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+			require.NoError(t, err)
+			return conv.Status
+		}
+		e.fail.busy = func(id string) bool { return strings.HasPrefix(id, "stop") }
+		require.Error(t, e.deliver("stop1", "alice", "stop"))
+		require.Error(t, e.deliver("stop2", "alice", "stop"))
+		e.say("alice", "status")
+		e.fail.busy = nil
+		require.NoError(t, e.deliver("stop1", "alice", "stop"))
+		require.Equal(t, models.ConversationStopped, status())
+		require.Equal(t, models.TurnReplied, e.turn("stop1").Status)
+		e.say("alice", "resume")
+		require.NoError(t, e.deliver("stop2", "alice", "stop"))
+		require.Equal(t, models.ConversationActive, status())
 	})
 }
 

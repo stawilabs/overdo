@@ -340,7 +340,12 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 		text = p.Text
 	}
 	// Doing an old message now could undo what a newer one did.
-	late, err := h.Turns.NewerApplied(ctx, turn, models.TurnDeferred, intentSlowDown, intentOverQuota, intentBurst)
+	idle := []string{models.TurnDeferred, intentSlowDown, intentOverQuota, intentBurst}
+	if stopOrNone(text) != "" {
+		// Only what ends a silence says that this one is not wanted any more.
+		idle = append(idle, business.KindsBesides(business.IntentResume, business.IntentPause)...)
+	}
+	late, err := h.Turns.NewerApplied(ctx, turn, idle...)
 	if err != nil {
 		return err
 	}
