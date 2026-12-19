@@ -92,15 +92,26 @@ func (r *oauthTokenRepository) Prepare(
 	provider models.CalendarProvider,
 	connectID string,
 ) error {
-	err := r.pool.DB(ctx, false).Clauses(clause.OnConflict{DoNothing: true}).Create(&models.OAuthToken{
-		UserID: userID, Provider: provider, Status: models.ConnectionConnecting,
-		ExpiresAt: time.Unix(0, 0), NextAllowedAt: time.Unix(0, 0),
-	}).Error
-	if err != nil {
-		return fmt.Errorf("prepare calendar connection: %w", err)
+	return prepareConnection(r.pool.DB(ctx, false), &models.OAuthToken{
+		UserID: userID, Provider: provider, PendingConnectID: connectID,
+	})
+}
+
+// prepareConnection makes attempt's PendingConnectID the pending one of its person
+// and provider, in a new row if they have none.
+func prepareConnection(db *gorm.DB, attempt *models.OAuthToken) error {
+	attempt.Status = models.ConnectionConnecting
+	attempt.ExpiresAt, attempt.NextAllowedAt = time.Unix(0, 0), time.Unix(0, 0)
+	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(attempt)
+	if res.Error == nil && res.RowsAffected == 0 {
+		res = db.Table(models.OAuthToken{}.TableName()).
+			Where("user_id = ? AND provider = ? AND deleted_at IS NULL", attempt.UserID, attempt.Provider).
+			Updates(map[string]any{columnPendingConnectID: attempt.PendingConnectID, columnModifiedAt: time.Now()})
 	}
-	_, err = r.change(ctx, userID, provider, "", map[string]any{columnPendingConnectID: connectID})
-	return err
+	if res.Error != nil {
+		return fmt.Errorf("prepare calendar connection: %w", res.Error)
+	}
+	return nil
 }
 
 func (r *oauthTokenRepository) Connect(ctx context.Context, token *models.OAuthToken) (bool, error) {

@@ -101,11 +101,8 @@ func (s *CalendarService) BeginLink(ctx context.Context, token string) (string, 
 }
 
 // ClaimLink uses up the link that state is from, if secret is from the browser that
-// began with it, and returns it. It ends the person's other links too.
-//
-// The attempt to connect is made the pending one before the link is claimed. Whoever
-// disconnects ends the links first and the pending attempts after that, so a claim
-// that succeeded is always among those.
+// began with it, and returns it. The attempt to connect is the pending one then. It
+// ends the person's other links too.
 func (s *CalendarService) ClaimLink(ctx context.Context, state, secret string) (*models.CalendarStartToken, error) {
 	st, err := s.StateSigner.verify(state)
 	if err != nil || st.Link == "" || !hmac.Equal([]byte(st.Browser), []byte(hashOf(secret))) {
@@ -122,10 +119,7 @@ func (s *CalendarService) ClaimLink(ctx context.Context, state, secret string) (
 	if link.UserID != st.UserID || string(link.Provider) != st.Provider {
 		return nil, ErrLinkUnusable
 	}
-	if err = s.Connections.Prepare(ctx, link.UserID, link.Provider, link.GetID()); err != nil {
-		return nil, err
-	}
-	claimed, err := s.StartTokens.Claim(ctx, st.Link, now)
+	claimed, err := s.StartTokens.Claim(ctx, link, now)
 	if err != nil {
 		return nil, err
 	}

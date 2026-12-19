@@ -18,6 +18,7 @@ import (
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
+	"github.com/pitabwire/frame/v3/security"
 	"github.com/pitabwire/util"
 	"github.com/rs/xid"
 	"github.com/stretchr/testify/require"
@@ -124,6 +125,37 @@ func (c *hookedConnections) Connect(ctx context.Context, token *models.OAuthToke
 	return ok, err
 }
 
+// hookedLinks calls a hook before and after each step of using a link.
+type hookedLinks struct {
+	repository.CalendarStartTokenRepository
+
+	step func(name string)
+}
+
+func (l *hookedLinks) at(name string) {
+	if l.step != nil {
+		l.step(name)
+	}
+}
+
+func (l *hookedLinks) GetUsable(ctx context.Context, hash string, now time.Time) (*models.CalendarStartToken, error) {
+	link, err := l.CalendarStartTokenRepository.GetUsable(ctx, hash, now)
+	l.at("read")
+	return link, err
+}
+
+func (l *hookedLinks) Claim(ctx context.Context, link *models.CalendarStartToken, now time.Time) (bool, error) {
+	ok, err := l.CalendarStartTokenRepository.Claim(ctx, link, now)
+	l.at("claimed")
+	return ok, err
+}
+
+func (l *hookedLinks) EndAll(ctx context.Context, userID string, now time.Time) error {
+	err := l.CalendarStartTokenRepository.EndAll(ctx, userID, now)
+	l.at("others ended")
+	return err
+}
+
 // browserEnv is alice's conversation and the pages that connect her calendar.
 type browserEnv struct {
 	t         *testing.T
@@ -133,6 +165,7 @@ type browserEnv struct {
 	messenger *fakeMessenger
 	queue     *opsQueue
 	conns     *hookedConnections
+	links     *hookedLinks
 	cal       *business.CalendarService
 	mux       *http.ServeMux
 	now       time.Time
@@ -179,8 +212,9 @@ func (s *BrowserSuite) run(fn func(t *testing.T, e *browserEnv)) {
 			mux:   http.NewServeMux(), now: time.Now(),
 		}
 		e.conns = &hookedConnections{OAuthTokenRepository: e.repos.OAuthToken}
+		e.links = &hookedLinks{CalendarStartTokenRepository: e.repos.StartToken}
 		e.cal = business.NewCalendarService(business.CalendarDeps{
-			Connections: e.conns, Queue: e.queue, Preferences: e.repos.UserPreferences, StartTokens: e.repos.StartToken,
+			Connections: e.conns, Queue: e.queue, Preferences: e.repos.UserPreferences, StartTokens: e.links,
 			Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 				models.CalendarProviderGoogle: e.provider,
 			},
@@ -201,7 +235,9 @@ func (s *BrowserSuite) run(fn func(t *testing.T, e *browserEnv)) {
 // link returns the token of a new link for alice.
 func (e *browserEnv) link() string {
 	e.t.Helper()
-	link, err := e.cal.CreateStartLink(e.ctx, "alice", models.CalendarProviderGoogle)
+	// The inbound worker acts for her in the same way.
+	claims := &security.AuthenticationClaims{TenantID: "tenant", PartitionID: "partition"}
+	link, err := e.cal.CreateStartLink(claims.ClaimsToContext(e.ctx), "alice", models.CalendarProviderGoogle)
 	require.NoError(e.t, err)
 	token, ok := strings.CutPrefix(link, publicURL+"/start?t=")
 	require.True(e.t, ok, link)
@@ -496,6 +532,75 @@ func (s *BrowserSuite) TestDisconnectEndsLinks() {
 		require.True(t, e.connected())
 		require.NoError(t, e.work())
 		require.Len(t, e.messenger.sent, 1)
+	})
+}
+
+// Whoever comes second with a link does not bring back the attempt of who came first.
+func (s *BrowserSuite) TestLosingCallbackChangesNothing() {
+	s.run(func(t *testing.T, e *browserEnv) {
+		token := e.link()
+		state, cookie := e.begin(token)
+		secondState, secondCookie := e.begin(token)
+
+		read, goOn, second := make(chan struct{}), make(chan struct{}), make(chan int, 1)
+		e.links.step = func(string) {
+			e.links.step = nil
+			close(read)
+			<-goOn
+		}
+		go func() { second <- e.callback(secondState, secondCookie).StatusCode }()
+		<-read
+		e.provider.during = func() {
+			require.NoError(t, e.cal.DisconnectAll(e.ctx, "alice"))
+			close(goOn)
+			require.Equal(t, http.StatusBadRequest, <-second)
+		}
+		require.Equal(t, http.StatusBadRequest, e.callback(state, cookie).StatusCode)
+		require.False(t, e.connected(), "she had disconnected")
+	})
+}
+
+// A disconnect between any two steps of connecting wins.
+func (s *BrowserSuite) TestDisconnectBetweenSteps() {
+	s.run(func(t *testing.T, e *browserEnv) {
+		var steps []string
+		for reached := true; reached; {
+			state, cookie := e.begin(e.link())
+			reached = false
+			seen := 0
+			step := func(name string) {
+				if seen++; reached || seen <= len(steps) {
+					return
+				}
+				reached = true
+				steps = append(steps, name)
+				require.NoError(t, e.cal.DisconnectAll(e.ctx, "alice"))
+			}
+			e.links.step = step
+			e.provider.during = func() { step("exchanged") }
+			e.conns.before = func() error { step("about to store"); return nil }
+			e.conns.after = func() { step("stored") }
+			resp := e.callback(state, cookie)
+			e.links.step, e.provider.during, e.conns.before, e.conns.after = nil, nil, nil, nil
+			require.Equal(t, !reached, e.connected(), steps)
+			if !reached {
+				require.Equal(t, http.StatusOK, resp.StatusCode)
+			}
+		}
+		require.Equal(t, []string{"read", "claimed", "others ended", "exchanged", "about to store", "stored"}, steps)
+	})
+}
+
+// A connection belongs to the tenant and partition of the conversation the link is
+// from, as the browser brings neither.
+func (s *BrowserSuite) TestConnectionKeepsThePartition() {
+	s.run(func(t *testing.T, e *browserEnv) {
+		state, cookie := e.begin(e.link())
+		require.Equal(t, http.StatusOK, e.callback(state, cookie).StatusCode)
+		stored, err := e.repos.OAuthToken.GetByUserAndProvider(e.ctx, "alice", models.CalendarProviderGoogle)
+		require.NoError(t, err)
+		require.Equal(t, "tenant", stored.TenantID)
+		require.Equal(t, "partition", stored.PartitionID)
 	})
 }
 

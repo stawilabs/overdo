@@ -17,8 +17,9 @@ type CalendarStartTokenRepository interface {
 	// GetUsable returns the token with that hash if it can be used at now, or a
 	// not-found error.
 	GetUsable(ctx context.Context, hash string, now time.Time) (*models.CalendarStartToken, error)
-	// Claim uses the token up, and reports whether it was still usable at now.
-	Claim(ctx context.Context, hash string, now time.Time) (bool, error)
+	// Claim uses link up and makes it the pending attempt to connect, both or neither.
+	// It reports whether the link was still usable at now.
+	Claim(ctx context.Context, link *models.CalendarStartToken, now time.Time) (bool, error)
 	// EndAll ends every unused link of the person.
 	EndAll(ctx context.Context, userID string, now time.Time) error
 	// GetByID returns a link, used or not, or a not-found error.
@@ -39,8 +40,9 @@ func (r *calendarStartTokenRepository) Create(ctx context.Context, token *models
 	return nil
 }
 
-func (r *calendarStartTokenRepository) usable(ctx context.Context, hash string, now time.Time) *gorm.DB {
-	return r.pool.DB(ctx, false).Table(models.CalendarStartToken{}.TableName()).
+// usableLink selects the link with that hash if it can be used at now.
+func usableLink(db *gorm.DB, hash string, now time.Time) *gorm.DB {
+	return db.Table(models.CalendarStartToken{}.TableName()).
 		Where("token_hash = ? AND used_at IS NULL AND expires_at > ? AND deleted_at IS NULL", hash, now)
 }
 
@@ -50,18 +52,33 @@ func (r *calendarStartTokenRepository) GetUsable(
 	now time.Time,
 ) (*models.CalendarStartToken, error) {
 	token := &models.CalendarStartToken{}
-	if err := r.usable(ctx, hash, now).First(token).Error; err != nil {
+	if err := usableLink(r.pool.DB(ctx, false), hash, now).First(token).Error; err != nil {
 		return nil, fmt.Errorf("get calendar link: %w", err)
 	}
 	return token, nil
 }
 
-func (r *calendarStartTokenRepository) Claim(ctx context.Context, hash string, now time.Time) (bool, error) {
-	res := r.usable(ctx, hash, now).Updates(map[string]any{"used_at": now, columnModifiedAt: time.Now()})
-	if res.Error != nil {
-		return false, fmt.Errorf("claim calendar link: %w", res.Error)
+// Claim is one transaction, so that whoever ends the links and then the attempts of
+// the person gets this one: before it, as a link, or after it, as an attempt.
+func (r *calendarStartTokenRepository) Claim(
+	ctx context.Context,
+	link *models.CalendarStartToken,
+	now time.Time,
+) (bool, error) {
+	claimed := false
+	err := r.pool.DB(ctx, false).Transaction(func(tx *gorm.DB) error {
+		res := usableLink(tx, link.TokenHash, now).Updates(map[string]any{"used_at": now, columnModifiedAt: time.Now()})
+		if claimed = res.RowsAffected == 1; res.Error != nil || !claimed {
+			return res.Error
+		}
+		attempt := &models.OAuthToken{UserID: link.UserID, Provider: link.Provider, PendingConnectID: link.GetID()}
+		attempt.CopyPartitionInfo(&link.BaseModel)
+		return prepareConnection(tx, attempt)
+	})
+	if err != nil {
+		return false, fmt.Errorf("claim calendar link: %w", err)
 	}
-	return res.RowsAffected == 1, nil
+	return claimed, nil
 }
 
 func (r *calendarStartTokenRepository) EndAll(ctx context.Context, userID string, now time.Time) error {

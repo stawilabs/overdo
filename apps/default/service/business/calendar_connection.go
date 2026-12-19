@@ -158,8 +158,8 @@ func (s *CalendarService) connect(
 // Disconnect forgets the user's stored tokens for provider. Links that were not used
 // and attempts to connect that are under way, with any provider, come to nothing.
 func (s *CalendarService) Disconnect(ctx context.Context, userID string, provider models.CalendarProvider) error {
-	// In this order nobody gets past: whoever has not used a link yet cannot any more,
-	// and whoever has was pending before that.
+	// In this order nobody gets past: a link that is not used yet cannot be any more,
+	// and one that is used became the pending attempt with that.
 	if err := s.StartTokens.EndAll(ctx, userID, s.Now()); err != nil {
 		return err
 	}
