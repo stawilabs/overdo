@@ -1,6 +1,7 @@
 package conversation_test
 
 import (
+	"context"
 	"maps"
 	"regexp"
 	"slices"
@@ -16,6 +17,7 @@ import (
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/conversation"
 	"stawi.org/overdo/apps/default/service/models"
+	"stawi.org/overdo/apps/default/service/repository"
 	"stawi.org/overdo/pkg/calendar"
 	"stawi.org/overdo/pkg/metrictest"
 )
@@ -215,6 +217,34 @@ func (s *InboundSuite) TestWaitingCalendarWorkIsRecorded() {
 		require.NoError(t, e.work())
 		require.Equal(t, metrictest.Values{`overdo_calendar_waiting_seconds{}`: 1},
 			metrictest.Since(t, before, "overdo_calendar_waiting_seconds"))
+	})
+}
+
+// replacedWork gives each piece of work to a second worker right after the first.
+type replacedWork struct {
+	repository.CalendarWorkRepository
+}
+
+func (w replacedWork) Begin(ctx context.Context, work *models.Checkin, now time.Time) (*models.Checkin, error) {
+	begun, err := w.CalendarWorkRepository.Begin(ctx, work, now)
+	if err == nil {
+		_, err = w.CalendarWorkRepository.Begin(ctx, work, now.Add(5*time.Minute))
+	}
+	return begun, err
+}
+
+// What a replaced worker could not do does not wait: the other one has it.
+func (s *InboundSuite) TestReplacedWorkerRecordsNoWaiting() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		e.worker.Planner = e.planner
+		id, op := e.agreedBy("alice", models.CalendarProviderGoogle, "Write")
+		e.cal.Work = replacedWork{e.repos.CalendarWork}
+		e.google.fail = []error{&calendar.ThrottledError{RetryAfter: time.Hour}}
+		before := metrictest.Read(t)
+		require.NoError(t, conversation.NewBookingWorker(e.worker).Handle(e.ctx, nil, op))
+		require.Empty(t, e.google.fail, "the first worker was refused")
+		require.Equal(t, models.CheckinWorking, e.waiting(id).Status)
+		require.Empty(t, metrictest.Since(t, before, "overdo_calendar_waiting_seconds", "overdo_checkins_total"))
 	})
 }
 

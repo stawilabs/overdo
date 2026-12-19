@@ -171,7 +171,6 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 		wait = max(wait, throttled.RetryAfter)
 	}
 	wait += rand.N(min(wait/waitSpread, maxWaitSpread)) //nolint:gosec // spreads people, not security
-	metrics().calendarWaitingSeconds.Record(ctx, max(0, now.Sub(work.AgreedAt).Seconds()))
 	stored, err := w.Planner.store(ctx, work, work.AgreedAt, now.Add(wait))
 	if errors.Is(err, repository.ErrConflict) {
 		return nil // another worker took over
@@ -179,6 +178,7 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 	if err != nil {
 		return err
 	}
+	metrics().calendarWaitingSeconds.Record(ctx, max(0, now.Sub(work.AgreedAt).Seconds()))
 	// Without its timer the message has to come again.
 	if err = w.Planner.handOn(ctx, stored); err != nil {
 		return err
