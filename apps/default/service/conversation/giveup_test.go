@@ -47,9 +47,9 @@ func (s *InboundSuite) TestMessagesThatKeepFailingDoNotStopTheQueue() {
 		e.deps.GiveUpAfter = 3 * time.Second
 		before := metrictest.Read(t)
 
-		readme, err := os.ReadFile("../../../../README.md")
+		docs, err := os.ReadFile("../../../../docs/conversations.md")
 		require.NoError(t, err)
-		uri, err := url.Parse(regexp.MustCompile(`nats://\S+\?\S+`).FindString(string(readme)))
+		uri, err := url.Parse(regexp.MustCompile(`nats://\S+\?\S+`).FindString(string(docs)))
 		require.NoError(t, err)
 		var server *url.URL
 		for _, r := range s.Resources() {

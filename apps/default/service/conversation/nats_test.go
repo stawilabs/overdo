@@ -60,9 +60,9 @@ func (f *failing) Handle(context.Context, map[string]string, []byte) error {
 // waits is long, and stops once it is handled.
 func (s *NATSSuite) TestDocumentedURIRedeliversAfterAWait() {
 	t := s.T()
-	readme, err := os.ReadFile("../../../../README.md")
+	docs, err := os.ReadFile("../../../../docs/conversations.md")
 	require.NoError(t, err)
-	uris := regexp.MustCompile(`nats://\S+\?\S+`).FindAllString(string(readme), -1)
+	uris := regexp.MustCompile(`nats://\S+\?\S+`).FindAllString(string(docs), -1)
 	require.Contains(t, uris[3], "consumer_max_ack_pending=1000")
 	s.redelivers(uris[0], "5m", time.Second, time.Second, time.Second)
 	s.redelivers(uris[3], "5m,15m,1h", time.Second, 2*time.Second, 2*time.Second)
@@ -74,9 +74,9 @@ func (s *NATSSuite) TestDocumentedURIRedeliversAfterAWait() {
 // delivered yet, or went to another replica.
 func (s *NATSSuite) TestDocumentedURIsHoldNothingBack() {
 	t := s.T()
-	readme, err := os.ReadFile("../../../../README.md")
+	docs, err := os.ReadFile("../../../../docs/conversations.md")
 	require.NoError(t, err)
-	uris := regexp.MustCompile(`nats://\S+\?\S+`).FindAllString(string(readme), -1)
+	uris := regexp.MustCompile(`nats://\S+\?\S+`).FindAllString(string(docs), -1)
 	require.Len(t, uris, 4)
 	for _, documented := range uris {
 		uri, parseErr := url.Parse(strings.NewReplacer("overdo", "burst", "OVERDO", "BURST").Replace(documented))

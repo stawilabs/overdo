@@ -117,7 +117,7 @@ func (h *inboundHandler) endGoal(ctx context.Context, r *request) (*outcome, err
 			awaiting += askedAgain
 		}
 		if !p.Sure || (p.Seen != "" && p.Seen != last) {
-			now := time.Now() // the clock of writtenAt
+			now := time.Now() // the clock of seenAt
 			return &outcome{
 				text: endGoalText(kind, d.Goal.Title),
 				next: &focus{goalID: p.GoalID, awaiting: awaiting, taskID: last, offeredAt: &now},

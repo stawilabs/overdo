@@ -218,13 +218,13 @@ func TestCheckinsRequireTrustage(t *testing.T) {
 	}
 }
 
-// The URIs people copy from the README must be ones the service accepts.
+// The URIs people copy from the docs must be ones the service accepts.
 func TestDocumentedQueueURIsAreAccepted(t *testing.T) {
-	readme, err := os.ReadFile("../../../README.md")
+	docs, err := os.ReadFile("../../../docs/conversations.md")
 	require.NoError(t, err)
 	cfg := conversationsConfig()
 	cfg.ServiceEnvironment = "production"
-	uris := regexp.MustCompile(`nats://\w\S+`).FindAllString(string(readme), -1)
+	uris := regexp.MustCompile(`nats://\w\S+`).FindAllString(string(docs), -1)
 	require.Len(t, uris, 4)
 	cfg.QueueConversationInboundURI, cfg.QueueCheckinIngestURI, cfg.QueueJobsURI = uris[0], uris[1], uris[2]
 	require.Contains(t, uris[1], "subject=overdo.checkins.ingest&")
