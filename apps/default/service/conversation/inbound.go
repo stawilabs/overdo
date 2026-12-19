@@ -50,7 +50,7 @@ var errTenancySkipped = errors.New("tenancy checks are disabled on this delivery
 
 // Interpreter reads what a message asks for. Its only failure is the model's.
 type Interpreter interface {
-	Interpret(ctx context.Context, input *InterpretInput) (*Intent, error)
+	Interpret(ctx context.Context, input *business.InterpretInput) (*business.Intent, error)
 }
 
 // InboundDeps is what the inbound handler works with.
@@ -359,7 +359,14 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 	if err = h.renew(ctx, hd); err != nil {
 		return err
 	}
-	out, err := h.dispatch(business.WithTurnKey(ctx, turn.MessageID, turn.CreatedAt), r)
+	turnCtx := business.WithTurnKey(ctx, turn.MessageID, turn.CreatedAt)
+	out, err := h.dispatch(turnCtx, r)
+	if !p.Model && business.UsedModel(turnCtx) {
+		p.Model = true
+		if saveErr := h.savePlan(ctx, hd, turn, p); saveErr != nil {
+			return errors.Join(err, saveErr)
+		}
+	}
 	if err != nil {
 		if out = explain(ctx, err, r.title(p.GoalID)); out == nil {
 			return err
@@ -527,16 +534,20 @@ func (h *inboundHandler) understand(
 		return nil, err
 	}
 	p := resolve(r, state, intent)
-	p.Text, p.Interpreted = r.text, interpreted
+	p.Text, p.Model = r.text, interpreted
+	return p, h.savePlan(ctx, hd, turn, p)
+}
+
+func (h *inboundHandler) savePlan(ctx context.Context, hd *hold, turn *models.Turn, p *plan) error {
 	raw, err := json.Marshal(p)
 	if err != nil {
-		return nil, fmt.Errorf("encode turn plan: %w", err)
+		return fmt.Errorf("encode turn plan: %w", err)
 	}
 	if err = h.Turns.SavePlan(ctx, turn.MessageID, hd.leases[turn.MessageID], raw); err != nil {
-		return nil, err
+		return err
 	}
 	turn.Plan = raw
-	return p, nil
+	return nil
 }
 
 // interpret reads the message: simple replies directly, the rest with one
@@ -546,7 +557,7 @@ func (h *inboundHandler) interpret(
 	hd *hold,
 	r *request,
 	state *models.ConversationState,
-) (*Intent, bool, error) {
+) (*business.Intent, bool, error) {
 	if r.text == "" {
 		return business.Unclear(textOnlyText), false, nil
 	}
@@ -563,18 +574,18 @@ func (h *inboundHandler) interpret(
 
 	if err := business.ReserveLLMCall(ctx, h.Usage, r.userID, h.DailyLLMCalls); err != nil {
 		if errors.Is(err, business.ErrRateLimited) {
-			return &Intent{Kind: intentOverQuota}, false, nil
+			return &business.Intent{Kind: intentOverQuota}, false, nil
 		}
 		return nil, false, err
 	}
 	if awaiting == "" {
 		awaiting = "none"
 	}
-	in := &InterpretInput{
+	in := &business.InterpretInput{
 		Text: r.text, Awaiting: awaiting, Timezone: r.prefs.Timezone, Now: r.now, Recent: recentTurns(state),
 	}
 	for _, g := range r.goals {
-		in.Goals = append(in.Goals, GoalRef{ID: g.GetID(), Title: g.Title})
+		in.Goals = append(in.Goals, business.GoalRef{ID: g.GetID(), Title: g.Title})
 	}
 	if err := h.renew(ctx, hd); err != nil {
 		return nil, false, err
@@ -585,7 +596,7 @@ func (h *inboundHandler) interpret(
 			return nil, true, ctx.Err()
 		}
 		util.Log(ctx).WithError(err).Warn("could not interpret a message")
-		return &Intent{Kind: models.TurnDeferred}, true, nil
+		return &business.Intent{Kind: models.TurnDeferred}, true, nil
 	}
 	return intent, true, nil
 }
@@ -672,17 +683,17 @@ func addExchange(stored []byte, e exchange) ([]byte, error) {
 	return raw, nil
 }
 
-func recentTurns(state *models.ConversationState) []TurnSummary {
+func recentTurns(state *models.ConversationState) []business.TurnSummary {
 	all, err := decodeExchanges(state.Turns)
 	if err != nil {
 		return nil // the context only helps the reading; go on without it
 	}
-	var out []TurnSummary
+	var out []business.TurnSummary
 	for _, e := range all {
 		if e.User != "" { // empty when Overdo wrote first
-			out = append(out, TurnSummary{Role: "user", Text: e.User})
+			out = append(out, business.TurnSummary{Role: "user", Text: e.User})
 		}
-		out = append(out, TurnSummary{Role: "overdo", Text: e.Overdo})
+		out = append(out, business.TurnSummary{Role: "overdo", Text: e.Overdo})
 	}
 	return out
 }

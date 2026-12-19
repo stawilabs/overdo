@@ -403,7 +403,7 @@ func (s *Suite) TestTurnKeyCountsRepeatedTypesWithinATurn() {
 		require.NoError(t, err)
 		require.Equal(t, 2, countType(events, models.EventSessionCompleted))
 
-		_, ok = business.TurnKeyFrom(ctx)
+		_, ok = business.NextTurnKey(ctx, models.EventSessionCompleted)
 		require.False(t, ok)
 	})
 }

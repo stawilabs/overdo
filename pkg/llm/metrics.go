@@ -2,6 +2,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -27,8 +28,8 @@ const (
 )
 
 func recordCall(ctx context.Context, op, outcome string, began time.Time) {
-	if ctx.Err() != nil {
-		return // nobody waited for it
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return // it was called off
 	}
 	callSeconds().Record(ctx, time.Since(began).Seconds(),
 		metric.WithAttributes(attribute.String("op", op), attribute.String("outcome", outcome)))

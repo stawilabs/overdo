@@ -639,6 +639,7 @@ func llmFailed(ctx context.Context, eventRepo repository.EventRepository, userID
 // call is made, so failed calls count too. Every LLM call goes through it.
 func ReserveLLMCall(ctx context.Context, usage repository.LLMUsageRepository, userID string, quota int) error {
 	if quota <= 0 {
+		noteModelCall(ctx)
 		return nil
 	}
 	ok, err := usage.Reserve(ctx, userID, time.Now().UTC(), quota)
@@ -648,6 +649,7 @@ func ReserveLLMCall(ctx context.Context, usage repository.LLMUsageRepository, us
 	if !ok {
 		return fmt.Errorf("%w: daily coaching limit of %d reached", ErrRateLimited, quota)
 	}
+	noteModelCall(ctx)
 	return nil
 }
 

@@ -353,7 +353,8 @@ func (r *turnRepository) MarkStatus(ctx context.Context, messageID, status strin
 	case models.TurnRefused:
 		db = db.Where("status = ?", models.TurnApplied)
 	case models.TurnDeferred:
-		db = db.Where("status IN ? OR (status = ? AND intent = ?)", open, models.TurnApplied, models.TurnDeferred)
+		db = db.Where("status = ? OR (status = ? AND intent = ?)",
+			models.TurnReceived, models.TurnApplied, models.TurnDeferred)
 	default:
 		db = db.Where("status IN ?", open)
 	}

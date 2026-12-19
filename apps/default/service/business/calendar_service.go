@@ -64,11 +64,6 @@ func NewCalendarService(deps CalendarDeps) *CalendarService {
 	return &CalendarService{deps}
 }
 
-// Enabled reports whether any calendar provider is configured.
-func (s *CalendarService) Enabled() bool {
-	return len(s.Providers) > 0
-}
-
 // GetAuthURL starts the OAuth flow for userID.
 func (s *CalendarService) GetAuthURL(userID string, provider models.CalendarProvider) (string, error) {
 	p, ok := s.Providers[provider]

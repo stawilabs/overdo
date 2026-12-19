@@ -20,6 +20,8 @@ type turnState struct {
 	at     time.Time
 	mu     sync.Mutex
 	counts map[string]int
+	// model is set once the turn was allowed a model call.
+	model bool
 }
 
 // WithTurnKey binds a conversation turn key to ctx. Every event appended
@@ -50,13 +52,23 @@ func turnEntityID(ctx context.Context, kind string) string {
 	return id.String()
 }
 
-// TurnKeyFrom returns the turn key bound to ctx.
-func TurnKeyFrom(ctx context.Context) (string, bool) {
+// UsedModel reports whether a model call was made for ctx's turn.
+func UsedModel(ctx context.Context) bool {
 	st := turnStateFrom(ctx)
 	if st == nil {
-		return "", false
+		return false
 	}
-	return st.key, true
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.model
+}
+
+func noteModelCall(ctx context.Context) {
+	if st := turnStateFrom(ctx); st != nil {
+		st.mu.Lock()
+		st.model = true
+		st.mu.Unlock()
+	}
 }
 
 // NextTurnKey returns the idempotency key the next event of eventType would

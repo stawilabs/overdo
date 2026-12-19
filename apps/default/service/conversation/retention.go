@@ -131,7 +131,11 @@ func (m *Maintainer) Run(ctx context.Context) (Report, error) {
 		result = runFailed
 	}
 	if pass.Err() != nil && ctx.Err() == nil {
-		result = runCutShort
+		if len(errs) == 0 && all > 0 {
+			result = runCutShort
+		} else {
+			result = runFailed
+		}
 		// What was cut short is for the next pass, unless this one got nowhere.
 		report.More = all > 0
 		util.Log(ctx).Warn("maintenance ran out of time", "step", last)

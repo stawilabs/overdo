@@ -222,10 +222,10 @@ Frame exports them when a metrics exporter is configured (`OTEL_METRICS_EXPORTER
 | `overdo_inbound_lag_seconds` | | From when a message was written until Overdo first saw it. The time is the one in its id, which the sender chose: whole seconds, and left out when impossible |
 | `overdo_inbound_given_up_total` | `reason` undecodable, unaddressed, partition, failing | Messages dropped for good: unusable ones, and those that kept failing for 6 hours |
 | `overdo_sends_total` | `outcome` sent, refused, failed | Tries to hand a message to the notification service |
-| `overdo_llm_seconds` | `op`, `outcome` ok, failed, unusable | Model calls, with their retries |
-| `overdo_checkins_total` | `kind`, `result` | Timers that were `scheduled`, and what became of those that fired. `failed` is one try |
+| `overdo_llm_seconds` | `op`, `outcome` ok, failed, unusable | Model calls, with their retries. `failed` includes those that took longer than the request |
+| `overdo_checkins_total` | `kind`, `result` | Timers that were `scheduled`, and what became of those that fired. `failed` is one try; `given_up` is a message about one that cannot be read |
 | `overdo_checkin_ingest_failures_total` | | Deliveries that could not be handed to Trustage |
-| `overdo_maintenance_runs_total` | `result` success, failure, out_of_time | Maintenance passes |
+| `overdo_maintenance_runs_total` | `result` success, failure, out_of_time | Maintenance passes. `failure` also when the time ran out before anything was done; `out_of_time` got some of it done |
 | `overdo_retention_backlog` | `step` | What the last pass left to do: `republish` check-ins that did not reach Trustage, `rearm` those whose timer never fired, `replan` goals, `requeue` calendar work that was left behind, `delete` what is past its retention. `calendar`, goals whose calendar was not told, is always 0: the next run looks again |
 | `overdo_calendar_ops_total` | `provider`, `outcome` | Bookings and removals: `booked`, `cancelled`, why not, or `throttled` and `error`, which are tried again |
 | `overdo_calendar_throttled_total` | `provider` | Requests the provider answered with "not now" |

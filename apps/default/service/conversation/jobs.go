@@ -108,6 +108,7 @@ func NewJobWorker(firer CheckinFirer, upkeep MaintenanceRunner, jobs *Jobs) queu
 func (w *jobWorker) Handle(ctx context.Context, _ map[string]string, body []byte) error {
 	var job Job
 	if err := json.Unmarshal(body, &job); err != nil {
+		countCheckin(ctx, kindUnknown, resultGivenUp)
 		return fmt.Errorf("job: %w", queue.ErrDecode)
 	}
 	switch {
@@ -116,6 +117,7 @@ func (w *jobWorker) Handle(ctx context.Context, _ map[string]string, body []byte
 	case job.Kind == jobMaintain:
 		return w.maintain(ctx, job)
 	}
+	countCheckin(ctx, kindUnknown, resultGivenUp)
 	return fmt.Errorf("job of kind %q: %w", job.Kind, queue.ErrDecode)
 }
 

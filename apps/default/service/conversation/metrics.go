@@ -13,7 +13,6 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric"
 
-	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 )
 
@@ -73,7 +72,8 @@ const (
 
 	// Results of a check-in beside those of Fire.
 	resultScheduled = "scheduled"
-	resultFailed    = "failed" // one try
+	resultFailed    = "failed"   // one try
+	resultGivenUp   = "given_up" // its message cannot be read
 	kindUnknown     = "unknown"
 
 	runSucceeded = "success"
@@ -139,24 +139,10 @@ func pathOf(turn *models.Turn) string {
 	if len(turn.Plan) == 0 || json.Unmarshal(turn.Plan, &p) != nil {
 		return pathNone
 	}
-	if p.Interpreted || p.asksCoach() {
+	if p.Model {
 		return pathLLM
 	}
 	return pathFast
-}
-
-// asksCoach reports whether dispatch has the coach think of something for p.
-func (p *plan) asksCoach() bool {
-	if p.Ask != "" {
-		return false
-	}
-	switch p.Intent.Kind {
-	case business.IntentCreateGoal, business.IntentPropose, business.IntentEncourage, business.IntentReviewAnswer:
-		return true
-	case business.IntentLogSession:
-		return p.Intent.Completed
-	}
-	return false
 }
 
 func countSend(ctx context.Context, err error) {

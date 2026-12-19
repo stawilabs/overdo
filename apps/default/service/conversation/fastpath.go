@@ -44,10 +44,10 @@ func wordSet(words ...string) map[string]bool {
 // resume, help, connect my calendar and disconnect. awaiting is what the coach last asked
 // for. It reports false for anything else, which then goes to the model. A
 // matched intent has confidence 1.
-func FastPath(text, awaiting string) (Intent, bool) {
+func FastPath(text, awaiting string) (business.Intent, bool) {
 	t := normalizeReply(text)
 	if t == "" {
-		return Intent{}, false
+		return business.Intent{}, false
 	}
 
 	switch t {
@@ -82,7 +82,7 @@ func FastPath(text, awaiting string) (Intent, bool) {
 		if m[1] != "" {
 			minutes, ok := sessionMinutes(m[1])
 			if !ok {
-				return Intent{}, false
+				return business.Intent{}, false
 			}
 			in.Minutes = minutes
 		}
@@ -93,7 +93,7 @@ func FastPath(text, awaiting string) (Intent, bool) {
 		if m := minutesRe.FindStringSubmatch(t); m != nil {
 			minutes, ok := sessionMinutes(m[1])
 			if !ok {
-				return Intent{}, false
+				return business.Intent{}, false
 			}
 			in := fast(business.IntentLogSession)
 			in.Completed = true
@@ -101,11 +101,11 @@ func FastPath(text, awaiting string) (Intent, bool) {
 			return in, true
 		}
 	}
-	return Intent{}, false
+	return business.Intent{}, false
 }
 
-func fast(kind string) Intent {
-	return Intent{Kind: kind, Confidence: 1}
+func fast(kind string) business.Intent {
+	return business.Intent{Kind: kind, Confidence: 1}
 }
 
 // sessionMinutes parses digits and checks them against what a session may be.

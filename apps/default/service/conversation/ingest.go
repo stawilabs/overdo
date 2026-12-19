@@ -50,6 +50,7 @@ func NewCheckinIngester(
 func (w *checkinIngester) Handle(ctx context.Context, _ map[string]string, body []byte) error {
 	var timer CheckinTimer
 	if err := json.Unmarshal(body, &timer); err != nil || timer.CheckinID == "" {
+		countCheckin(ctx, kindUnknown, resultGivenUp)
 		return fmt.Errorf("check-in timer: %w", queue.ErrDecode)
 	}
 	err := retry(ctx, w.retryFor, timer.CheckinID, func() error { return w.ingest(ctx, timer) })

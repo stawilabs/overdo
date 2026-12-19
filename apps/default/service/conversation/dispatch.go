@@ -21,7 +21,7 @@ const neutralConfidence = 3
 // conversation. It is stored on the turn before it is applied, so a redelivery
 // does the same thing whatever the model would say the second time.
 type plan struct {
-	Intent Intent `json:"intent"`
+	Intent business.Intent `json:"intent"`
 	// Until is Intent.Until, which Intent leaves out of its JSON.
 	Until  *time.Time `json:"until,omitempty"`
 	GoalID string     `json:"goal_id,omitempty"`
@@ -33,8 +33,8 @@ type plan struct {
 	At     *time.Time `json:"at,omitempty"`
 	// Text is the message, kept so that the turn can be finished without it.
 	Text string `json:"text,omitempty"`
-	// Interpreted marks that the model read the message.
-	Interpreted bool `json:"interpreted,omitempty"`
+	// Model marks that the model read the message or thought of the answer.
+	Model bool `json:"model,omitempty"`
 	// Ask, when set, is the question to put to the person instead of acting.
 	Ask string `json:"ask,omitempty"`
 	// Awaiting is what the coach waits for after asking, or still waits for
@@ -76,7 +76,7 @@ func (p *plan) stillAbout(awaiting, text string) *outcome {
 
 // resolve decides which goal and which offer an intent is about, or what has
 // to be asked first.
-func resolve(r *request, state *models.ConversationState, in *Intent) *plan {
+func resolve(r *request, state *models.ConversationState, in *business.Intent) *plan {
 	p := &plan{Intent: *in, Until: in.Until, Awaiting: state.Awaiting}
 	p.pickGoal(r, state)
 	if p.GoalID != "" && p.GoalID == state.FocusGoalID {

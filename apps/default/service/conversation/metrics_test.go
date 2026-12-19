@@ -89,6 +89,75 @@ func (s *InboundSuite) TestTurnMetricsRecorded() {
 	})
 }
 
+// twice delivers the message again while its reply is being sent.
+type twice struct {
+	conversation.Messenger
+
+	again func()
+}
+
+func (m *twice) Send(ctx context.Context, userID, channel, messageID, parentID, text string) error {
+	if again := m.again; again != nil {
+		m.again = nil
+		again()
+	}
+	return m.Messenger.Send(ctx, userID, channel, messageID, parentID, text)
+}
+
+func (s *InboundSuite) TestTurnThatTwoDeliveriesCloseIsCountedOnce() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.llm.down = true
+		messenger := &twice{Messenger: e.messenger}
+		messenger.again = func() { require.NoError(t, e.deliver("m1", "alice", "hm")) }
+		e.deps.Messenger = messenger
+		e.handler = conversation.NewInboundHandler(e.deps)
+		before := metrictest.Read(t)
+		require.NoError(t, e.deliver("m1", "alice", "hm"))
+		require.Equal(t, metrictest.Values{
+			`overdo_turns_total{intent="deferred",path="llm",status="deferred"}`: 1,
+		}, metrictest.Since(t, before, "overdo_turns_total"))
+	})
+}
+
+// An answer that took the model is no quick one, also when another delivery sends it.
+func (s *InboundSuite) TestPathOutlivesADelivery() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		before := metrictest.Read(t)
+		e.messenger.failures = 1
+		require.Error(t, e.deliver("m1", "alice", "next"))
+		require.NoError(t, e.deliver("m1", "alice", "next"))
+		require.Equal(t, metrictest.Values{
+			`overdo_turns_total{intent="propose",path="llm",status="returned"}`: 1,
+			`overdo_turns_total{intent="propose",path="llm",status="replied"}`:  1,
+		}, metrictest.Since(t, before, "overdo_turns_total"))
+
+		ok, err := e.repos.LLMUsage.Reserve(e.ctx, "alice", time.Now().UTC(), 1)
+		require.NoError(t, err)
+		require.True(t, ok)
+		e.deps.Coach = business.NewCoachService(e.events, e.repos.Goal, e.repos.LLMUsage, e.llm, nil, 1)
+		e.handler = conversation.NewInboundHandler(e.deps)
+		before = metrictest.Read(t)
+		e.say("alice", "next")
+		require.Equal(t, metrictest.Values{
+			`overdo_turns_total{intent="propose",path="fast",status="replied"}`: 1,
+		}, metrictest.Since(t, before, "overdo_turns_total"), "over the day's limit nobody is asked")
+	})
+}
+
+func (s *InboundSuite) TestUnreadableCheckinsAreCounted() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		before := metrictest.Read(t)
+		require.Error(t, conversation.NewCheckinIngester(e.repos.Checkin, nil, 0).Handle(e.ctx, nil, []byte("?")))
+		require.Error(t, conversation.NewJobWorker(nil, nil, nil).Handle(e.ctx, nil, []byte("?")))
+		require.Error(t, conversation.NewJobWorker(nil, nil, nil).Handle(e.ctx, nil, []byte(`{"kind":"fire"}`)))
+		require.Equal(t, metrictest.Values{`overdo_checkins_total{kind="unknown",result="given_up"}`: 3},
+			metrictest.Since(t, before, "overdo_checkins_total"))
+	})
+}
+
 func (s *InboundSuite) TestWaitingMessageIsNoFailure() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()
@@ -194,7 +263,10 @@ func (s *InboundSuite) TestMaintenanceRunsAreCounted() {
 		require.Equal(t, metrictest.Values{`overdo_maintenance_runs_total{result="success"}`: 1},
 			runs(conversation.MaintainerDeps{Retention: e.repos.Retention}))
 		require.Equal(t, metrictest.Values{`overdo_maintenance_runs_total{result="out_of_time"}`: 1},
-			runs(conversation.MaintainerDeps{Retention: slowRetention{deletes: true}, PassBudget: time.Second}))
+			runs(conversation.MaintainerDeps{Retention: slowRetention{}, PassBudget: time.Second}))
+		require.Equal(t, metrictest.Values{`overdo_maintenance_runs_total{result="failure"}`: 1},
+			runs(conversation.MaintainerDeps{Retention: slowRetention{deletes: true}, PassBudget: time.Second}),
+			"it got nothing done")
 
 		broken := e.repos.Retention
 		e.goal("Run")
@@ -203,6 +275,9 @@ func (s *InboundSuite) TestMaintenanceRunsAreCounted() {
 		require.Equal(t, metrictest.Values{`overdo_maintenance_runs_total{result="failure"}`: 1},
 			runs(conversation.MaintainerDeps{Retention: broken}))
 		require.InDelta(t, 2, metrictest.Read(t)[`overdo_retention_backlog{step="republish"}`], 0)
+		require.Equal(t, metrictest.Values{`overdo_maintenance_runs_total{result="failure"}`: 1},
+			runs(conversation.MaintainerDeps{Retention: slowRetention{}, PassBudget: time.Second}),
+			"a step failed, and then the time ran out")
 	})
 }
 
