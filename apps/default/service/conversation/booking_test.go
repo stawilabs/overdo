@@ -560,6 +560,15 @@ func (s *InboundSuite) TestWaitingWorkLeavesTheQueue() {
 		require.NoError(t, e.planner.PlanGoal(e.ctx, held[0]))
 		require.Equal(t, c.Version, e.waiting(held[0]).Version)
 
+		// Nor does the end of the goal, whose event is to be removed.
+		ended, err := e.repos.Goal.GetByID(e.ctx, held[1])
+		require.NoError(t, err)
+		ended.Status = models.GoalStatusCompleted
+		_, err = e.repos.Goal.Update(e.ctx, ended, "status")
+		require.NoError(t, err)
+		require.NoError(t, e.planner.PlanGoal(e.ctx, held[1]))
+		require.Equal(t, models.CheckinScheduled, e.waiting(held[1]).Status)
+
 		e.now = c.DueAt
 		away.fail = nil
 		result, err := e.firer.Fire(e.ctx, c.GetID(), c.Version)
@@ -724,6 +733,9 @@ func (s *InboundSuite) TestGoneWorkerIsReplaced() {
 		more, err = rows.End(e.ctx, second, later)
 		require.NoError(t, err)
 		require.True(t, more)
+		needed, err = rows.Queue(e.ctx, op.Work(), later)
+		require.NoError(t, err)
+		require.False(t, needed, "End's caller sends the message")
 		third, err := rows.Begin(e.ctx, op.Work(), later)
 		require.NoError(t, err)
 		more, err = rows.End(e.ctx, third, later)
