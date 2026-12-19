@@ -68,10 +68,11 @@ func (s *NATSSuite) TestDocumentedURIRedeliversAfterAWait() {
 	s.redelivers(uris[3])
 }
 
-// More messages than may be in hand at once are taken one after the other. Without a
-// limit on what is fetched together, the driver waits five minutes for a batch that
-// the server may not complete before some of it is done.
-func (s *NATSSuite) TestDocumentedURIsTakeABurst() {
+// Every message is taken at once, when there are more than may be in hand and when
+// there are fewer than replicas. The driver holds a batch back until it is full, for
+// five minutes, if at the time there seemed to be more to come: what may not be
+// delivered yet, or went to another replica.
+func (s *NATSSuite) TestDocumentedURIsHoldNothingBack() {
 	t := s.T()
 	readme, err := os.ReadFile("../../../../README.md")
 	require.NoError(t, err)
@@ -87,28 +88,44 @@ func (s *NATSSuite) TestDocumentedURIsTakeABurst() {
 		query.Set("consumer_max_ack_pending", "64")
 		uri.RawQuery = query.Encode()
 
-		const messages = 1000
-		worker := &failing{takes: 100 * time.Millisecond, seen: make(chan time.Time, 2*messages)}
-		var cfg appconfig.Config
-		ctx, svc := frame.NewServiceWithContext(t.Context(), append(conversation.QueueTrustOptions(),
-			frame.WithName("overdo-burst-test"), frame.WithConfig(&cfg), frametests.WithNoopDriver())...)
-		t.Cleanup(func() { svc.Stop(context.Background()) })
-		svc.Init(ctx, append(conversation.SubscriberOptions(uri.String(), worker),
-			frame.WithRegisterPublisher(conversation.InboundQueue, uri.String()))...)
-		require.NoError(t, svc.Run(ctx, ""))
-		const publishers = 20
-		var publishing sync.WaitGroup
-		for range publishers {
-			publishing.Go(func() {
-				for range messages / publishers {
-					assert.NoError(t, svc.QueueManager().Publish(ctx, conversation.InboundQueue, []byte("x")))
-				}
-			})
+		const burst, few, rounds = 1000, 4, 25
+		worker := &failing{takes: 100 * time.Millisecond, seen: make(chan time.Time, 2*(burst+few*rounds))}
+		replicas := []*frame.Service{s.replica(uri.String(), worker), s.replica(uri.String(), worker)}
+		published := 0
+		publish := func(n int) {
+			var publishing sync.WaitGroup
+			for i := range n {
+				publishing.Go(func() {
+					assert.NoError(
+						t,
+						replicas[i%2].QueueManager().Publish(t.Context(), conversation.InboundQueue, []byte("x")),
+					)
+				})
+			}
+			publishing.Wait()
+			published += n
 		}
-		publishing.Wait()
-		require.Eventually(t, func() bool { return len(worker.seen) >= messages }, 20*time.Second, 50*time.Millisecond,
-			uri.Path+query.Get("subject"))
+		taken := func() bool { return len(worker.seen) >= published }
+
+		publish(burst)
+		require.Eventually(t, taken, 20*time.Second, 10*time.Millisecond, query.Get("subject"))
+		for range rounds {
+			publish(few)
+			require.Eventually(t, taken, 3*time.Second, 5*time.Millisecond, query.Get("subject"))
+		}
 	}
+}
+
+func (s *NATSSuite) replica(uri string, worker *failing) *frame.Service {
+	t := s.T()
+	var cfg appconfig.Config
+	ctx, svc := frame.NewServiceWithContext(t.Context(), append(conversation.QueueTrustOptions(),
+		frame.WithName("overdo-nats-test"), frame.WithConfig(&cfg), frametests.WithNoopDriver())...)
+	t.Cleanup(func() { svc.Stop(context.Background()) })
+	svc.Init(ctx, append(conversation.SubscriberOptions(uri, worker),
+		frame.WithRegisterPublisher(conversation.InboundQueue, uri))...)
+	require.NoError(t, svc.Run(ctx, ""))
+	return svc
 }
 
 func (s *NATSSuite) redelivers(uri string) {
@@ -121,16 +138,10 @@ func (s *NATSSuite) redelivers(uri string) {
 	require.NoError(t, err)
 	documented.Host, documented.User = server.Host, server.User
 
-	var cfg appconfig.Config
-	ctx, svc := frame.NewServiceWithContext(t.Context(), append(conversation.QueueTrustOptions(),
-		frame.WithName("overdo-nats-test"), frame.WithConfig(&cfg), frametests.WithNoopDriver())...)
-	t.Cleanup(func() { svc.Stop(context.Background()) })
 	worker := &failing{seen: make(chan time.Time, 10)}
 	worker.n.Store(3)
-	svc.Init(ctx, append(conversation.SubscriberOptions(documented.String(), worker),
-		frame.WithRegisterPublisher(conversation.InboundQueue, documented.String()))...)
-	require.NoError(t, svc.Run(ctx, ""))
-	require.NoError(t, svc.QueueManager().Publish(ctx, conversation.InboundQueue, []byte("x")))
+	svc := s.replica(documented.String(), worker)
+	require.NoError(t, svc.QueueManager().Publish(t.Context(), conversation.InboundQueue, []byte("x")))
 
 	next := func() time.Time {
 		select {

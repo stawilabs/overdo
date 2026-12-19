@@ -11,8 +11,8 @@ cd "$(dirname "$0")/../.."
 
 # What one pod has in production. PODS of them run.
 CPUS=${CPUS:-0.5} MEMORY=${MEMORY:-256m} DB_CONNECTIONS=${DB_CONNECTIONS:-3} IN_HAND=${IN_HAND:-64} PODS=${PODS:-1}
-# Limits on what is fetched together. Empty is how a burst gets stuck; see README.md.
-BATCH=${BATCH-"&receive_batch_max_batch_size=10&receive_batch_max_handlers=1"}
+# Fetching one message at a time. Without it messages get stuck for minutes; see README.md.
+BATCH=${BATCH-"&receive_batch_max_batch_size=1&receive_batch_max_handlers=1"}
 
 nats=nats://127.0.0.1:14222
 database='postgres://overdo:overdo@127.0.0.1:15432/overdo?sslmode=disable'

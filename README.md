@@ -113,7 +113,7 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 A complete inbound queue URI for NATS:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=10&receive_batch_max_handlers=1
+nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
 Overdo itself retries a message for about 30 seconds, which covers short problems. After that the queue brings it back:
@@ -121,10 +121,10 @@ after 5 minutes, then 15, then every hour, for as long as it takes, so a longer 
 NATS takes `ack_wait` from the first `consumer_backoff` step. In staging and production a `nats://` URI is refused
 unless it has `jetstream=true`, explicit acks (the default), a `consumer_durable_name`, `consumer_backoff` steps of 5
 minutes or more, and `consumer_max_deliver=-1`.
-Every queue also needs the two `receive_batch_` limits, which nothing checks. Each replica fetches messages in batches, and
-holds a batch back until it is full, nothing is left to fetch, or five minutes are over. Without a limit the batch grows
-with the load until it is larger than `consumer_max_ack_pending` lets it become, and then nothing moves for five minutes.
-Keep (batch size - 1) x replicas below `consumer_max_ack_pending`.
+Every queue also needs `receive_batch_max_batch_size=1` and `receive_batch_max_handlers=1`, which nothing checks. The
+driver holds a batch back until it is full or five minutes are over, unless nothing was left in the queue. A batch that
+may grow stops the queue when it asks for more than `consumer_max_ack_pending`, and with several replicas it leaves
+messages lying when another replica took the rest.
 
 Each person's messages are worked on one at a time. If one is cut short, the person's next message finishes it first, up to
 10 minutes later.
@@ -139,14 +139,14 @@ quiet, the end of a pause. Each one is a row, and its time is kept by Trustage, 
 `overdo.checkin.scheduled` through this queue:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.checkins.ingest&stream_name=OVERDO_CHECKINS&stream_subjects=overdo.checkins.ingest&stream_retention=workqueue&consumer_durable_name=overdo_checkins_ingest&consumer_filter_subject=overdo.checkins.ingest&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=10&receive_batch_max_handlers=1
+nats://nats:4222?jetstream=true&subject=overdo.checkins.ingest&stream_name=OVERDO_CHECKINS&stream_subjects=overdo.checkins.ingest&stream_retention=workqueue&consumer_durable_name=overdo_checkins_ingest&consumer_filter_subject=overdo.checkins.ingest&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
 When the time has come, Trustage calls `POST /internal/checkins/fire`. Trustage calls once and does not act on a workflow's
 `retry`, so Overdo only puts the check-in on a queue of its own and answers `{"result":"queued"}`:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.jobs&stream_name=OVERDO_JOBS&stream_subjects=overdo.jobs&stream_retention=workqueue&consumer_durable_name=overdo_jobs&consumer_filter_subject=overdo.jobs&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=1m,5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=10&receive_batch_max_handlers=1
+nats://nats:4222?jetstream=true&subject=overdo.jobs&stream_name=OVERDO_JOBS&stream_subjects=overdo.jobs&stream_retention=workqueue&consumer_durable_name=overdo_jobs&consumer_filter_subject=overdo.jobs&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=1m,5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
 This queue follows the rules of the inbound queue, but its `consumer_backoff` steps may be as short as a minute: one
@@ -186,7 +186,7 @@ addresses carry secrets: whatever is in front of Overdo must not log the query o
 The queue of calendar work, which is what to book, what to remove, and the message about a new connection:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=1000&receive_batch_max_batch_size=10&receive_batch_max_handlers=1
+nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=1000&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
 Each goal has at most one message waiting there and one worker, who does what came in meanwhile next. One delivery tries for about 20 seconds. Work that has to wait longer,
