@@ -243,12 +243,12 @@ func (r *turnRepository) Insert(ctx context.Context, t *models.Turn) (*models.Tu
 	if t.Status == "" {
 		t.Status = models.TurnReceived
 	}
-	err := r.Pool().DB(ctx, false).Create(t).Error
-	if err == nil {
-		return t, true, nil
+	res := r.Pool().DB(ctx, false).Clauses(clause.OnConflict{DoNothing: true}).Create(t)
+	if res.Error != nil {
+		return nil, false, fmt.Errorf("insert turn: %w", res.Error)
 	}
-	if !IsUniqueViolation(err) {
-		return nil, false, fmt.Errorf("insert turn: %w", err)
+	if res.RowsAffected == 1 {
+		return t, true, nil
 	}
 	existing, err := r.Get(ctx, t.MessageID)
 	if err != nil {
@@ -631,16 +631,16 @@ func (r *llmUsageRepository) Reserve(ctx context.Context, userID string, day tim
 	db := r.Pool().DB(ctx, false)
 
 	// First call of the day: the unique (user_id, day) row admits one inserter.
-	err := db.Create(&models.LLMUsage{UserID: userID, Day: day, Calls: 1}).Error
-	if err == nil {
-		return true, nil
+	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&models.LLMUsage{UserID: userID, Day: day, Calls: 1})
+	if res.Error != nil {
+		return false, fmt.Errorf("reserve llm call: %w", res.Error)
 	}
-	if !IsUniqueViolation(err) {
-		return false, fmt.Errorf("reserve llm call: %w", err)
+	if res.RowsAffected == 1 {
+		return true, nil
 	}
 
 	// The row exists: count one more call only while under quota.
-	res := db.Table(models.LLMUsage{}.TableName()).
+	res = db.Table(models.LLMUsage{}.TableName()).
 		Where("user_id = ? AND day = ? AND calls < ? AND deleted_at IS NULL", userID, day, quota).
 		Updates(map[string]any{"calls": gorm.Expr("calls + 1"), columnModifiedAt: time.Now()})
 	if res.Error != nil {
@@ -680,11 +680,12 @@ func (r *llmUsageRepository) ClaimCheckin(
 		if IsNotFound(err) {
 			row = &models.LLMUsage{UserID: c.UserID, Day: day, CheckinClaims: next}
 			row.CopyPartitionInfo(&c.BaseModel)
-			if err = db.Create(row).Error; err == nil {
-				return true, nil
+			created := db.Clauses(clause.OnConflict{DoNothing: true}).Create(row)
+			if created.Error != nil {
+				return false, fmt.Errorf("claim check-in: %w", created.Error)
 			}
-			if !IsUniqueViolation(err) {
-				return false, fmt.Errorf("claim check-in: %w", err)
+			if created.RowsAffected == 1 {
+				return true, nil
 			}
 			continue
 		}
