@@ -253,7 +253,8 @@ func (s *CalendarService) sync(ctx context.Context, goalID string) (*Booking, bo
 		return nil, false, nil
 	}
 	if entry == nil || entry.AcceptedEventID != agreed.acceptedID {
-		if goal.Status != models.GoalStatusActive || !agreed.start.After(now) {
+		// A time that has passed goes on too, as they were told that it would be booked.
+		if goal.Status != models.GoalStatusActive {
 			return nil, false, nil
 		}
 		reserved, reserveErr := s.reserve(ctx, goal, agreed, entry)
@@ -361,10 +362,6 @@ func (s *CalendarService) place(
 	agreed *agreedStep,
 	entry *models.CalendarEntry,
 ) (string, string, *time.Time, error) {
-	now := s.Now()
-	if !entry.StartsAt.After(now) {
-		return "", models.ReasonTooLate, nil, nil
-	}
 	prefs, err := s.Preferences.GetByUserID(ctx, entry.UserID)
 	if err != nil {
 		return "", "", nil, fmt.Errorf("get preferences: %w", err)
@@ -374,12 +371,19 @@ func (s *CalendarService) place(
 		return "", "", nil, ErrCalendarNotConnected
 	}
 	ctx = conn.gated(ctx)
+	event := eventOf(goal, agreed, entry)
+	if !entry.StartsAt.After(s.Now()) {
+		// An earlier try may have created it. If that cannot be seen now, it is too late too.
+		if found, findErr := conn.find(ctx, event); findErr == nil && found != "" {
+			return found, "", nil, nil
+		}
+		return "", models.ReasonTooLate, nil, nil
+	}
 	free, err := conn.freeTime(ctx, entry)
 	if err != nil {
 		return "", "", nil, err
 	}
 	block := calendar.TimeSlot{Start: entry.StartsAt, End: entry.EndsAt}
-	event := eventOf(goal, agreed, entry)
 	reason := ""
 	switch { // what needs no call comes first
 	case !inWorkingHours(prefs, block):
@@ -391,17 +395,16 @@ func (s *CalendarService) place(
 		if atErr != nil {
 			return "", "", nil, atErr
 		}
-		if isFree {
-			break
+		if !isFree {
+			reason = models.ReasonSlotTaken
 		}
-		// It may be taken by the very event, from a try that did not get to say so.
+	}
+	if reason != "" {
+		// An earlier try may have created the event and not got to say so.
 		found, findErr := conn.find(ctx, event)
 		if findErr != nil || found != "" {
 			return found, "", nil, findErr
 		}
-		reason = models.ReasonSlotTaken
-	}
-	if reason != "" {
 		slot, hasSlot, nextErr := free.next(ctx, block.End.Sub(block.Start))
 		if !hasSlot {
 			return "", reason, nil, nextErr

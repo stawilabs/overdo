@@ -142,7 +142,7 @@ func (m *MicrosoftProvider) view(ctx context.Context, tokens *OAuthTokens, start
 		}
 		next = page.NextLink
 	}
-	return nil, errors.New("calendar view: too many events")
+	return nil, fmt.Errorf("%w: calendar view has too many events", ErrUnusable)
 }
 
 // graphDateTime is Graph's dateTimeTimeZone resource.

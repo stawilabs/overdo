@@ -271,6 +271,7 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 			"Our plan stands, just not in your calendar."},
 		{"refused", "It's in your calendar for today 12:15: do the next thing, about 45 min."},
 		{"disconnected by them", ""},
+		{"too late", "I couldn't get the block for today 12:15 into your calendar in time. Our plan stands."},
 		{"quiet, just asked", "It's in your calendar for "},
 		{"quiet, long ago", ""},
 		{"no conversations", ""},
@@ -284,6 +285,8 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 				e.google.fail = []error{calendar.ErrUnauthorized}
 			case "unusable":
 				e.google.fail = []error{calendar.ErrUnusable}
+			case "too late":
+				e.now = e.now.Add(time.Hour)
 			case "disconnected by them":
 				e.google.fail = []error{errors.New("away")}
 				require.Error(t, e.work())

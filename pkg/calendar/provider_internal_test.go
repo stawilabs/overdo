@@ -436,6 +436,18 @@ func TestEveryRequestIsLimited(t *testing.T) {
 	require.Empty(t, f.got)
 }
 
+// A calendar with more events than are read stays that way.
+func TestEndlessCalendarIsUnusable(t *testing.T) {
+	f, _, m := newFake(t)
+	pages := make([]answer, maxGraphPages)
+	for i := range pages {
+		pages[i] = answer{status: 200, body: `{"@odata.nextLink":"` + m.apiURL + `/me/calendarView?page=next"}`}
+	}
+	f.script(pages...)
+	_, err := m.BusyPeriods(f.ctx(), tokens, "", at(9, 0), at(10, 0))
+	require.ErrorIs(t, err, ErrUnusable)
+}
+
 func TestInvalidGrantIsRevoked(t *testing.T) {
 	f, g, m := newFake(t)
 	for _, p := range []Provider{g, m} {
@@ -453,6 +465,12 @@ func TestInvalidGrantIsRevoked(t *testing.T) {
 		_, err = p.RefreshToken(f.ctx(), "r")
 		require.Error(t, err)
 		require.NotErrorIs(t, err, ErrRevoked, "that is ours to fix")
+		require.NotErrorIs(t, err, ErrUnusable)
+
+		f.script(answer{status: 400, body: `{"error":"invalid_scope"}`})
+		_, err = p.RefreshToken(f.ctx(), "r")
+		require.ErrorIs(t, err, ErrUnusable)
+		require.NotErrorIs(t, err, ErrRevoked, "the tokens may be good")
 
 		f.script(answer{status: 401, body: `{"error":{"code":"InvalidAuthenticationToken"}}`})
 		_, err = p.BusyPeriods(f.ctx(), tokens, "primary", at(9, 0), at(10, 0))

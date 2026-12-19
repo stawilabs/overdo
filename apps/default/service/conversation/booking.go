@@ -149,13 +149,15 @@ func (r *request) bookingText(b *business.Booking) (string, *focus) {
 	case models.ReasonNotRemoved:
 		return "I couldn't take the block for " + r.when(b.Start) + " out of your calendar. " +
 			"Please delete it there yourself.", nil
+	case models.ReasonTooLate:
+		return "I couldn't get the block for " + r.when(b.Start) + " into your calendar in time. Our plan stands.", nil
 	case models.ReasonSlotTaken:
 		problem = "That time just filled up"
 	case models.ReasonDayFull:
 		problem = "That day already has as many Overdo blocks in your calendar as I add"
 	case models.ReasonOutsideHours:
 		problem = "That's outside your working hours, so I left it out of your calendar"
-	default: // they know, or it is too late to matter
+	default: // they know
 		return "", nil
 	}
 	if b.NextSlot == nil {

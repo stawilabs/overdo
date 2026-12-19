@@ -250,13 +250,18 @@ func (a *api) token(ctx context.Context, endpoint string, form url.Values) (*OAu
 }
 
 // refresh gets new tokens for form's refresh token, which it keeps when the
-// provider does not replace it. ErrRevoked means the person has to connect again.
+// provider does not replace it. ErrRevoked means the person has to connect again, and
+// ErrUnusable that asking again is pointless.
 func (a *api) refresh(ctx context.Context, endpoint string, form url.Values) (*OAuthTokens, error) {
 	tokens, err := a.token(ctx, endpoint, form)
 	var refused *StatusError
 	if errors.As(err, &refused) &&
 		slices.Contains([]string{"invalid_grant", "interaction_required", "consent_required"}, refused.Reason) {
 		return nil, ErrRevoked
+	}
+	// Our own credentials being refused is ours to fix.
+	if refused != nil && permanent(refused.Status) && refused.Reason != "invalid_client" {
+		return nil, fmt.Errorf("%w: %w", ErrUnusable, err)
 	}
 	if err != nil {
 		return nil, err

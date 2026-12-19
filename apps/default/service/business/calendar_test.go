@@ -674,6 +674,39 @@ func (s *Suite) TestPermanentAnswersEndTheBooking() {
 			require.Nil(t, b.book(id))
 		}
 
+		// The same when the tokens are refused, unless that is for now or Overdo's fault.
+		expire := func() {
+			require.NoError(t, e.pool.DB(ctx, false).Table("oauth_tokens").Where("user_id = ?", "alice").
+				Update("expires_at", time.Now().Add(-time.Hour)).Error)
+		}
+		for _, tc := range []struct {
+			code   int
+			reason string
+			want   string
+		}{
+			{400, "invalid_request", models.ReasonUnusable}, {401, "unauthorized_client", models.ReasonUnusable},
+			{401, "invalid_client", ""}, {408, "", ""}, {429, "", ""}, {500, "", ""},
+		} {
+			id, _ := b.goal("tokens " + strconv.Itoa(tc.code) + tc.reason)
+			b.accept(id, tomorrow(10, 0))
+			expire()
+			b.google.answer = func(string, string) *http.Response {
+				return reply(tc.code, map[string]any{"error": tc.reason})
+			}
+			booking, err := b.cal.Sync(ctx, id)
+			b.google.answer = nil
+			if tc.want == "" {
+				require.Error(t, err, tc)
+				time.Sleep(2 * time.Second) // what a 429 without a time may ask for
+				booking, err = b.cal.Sync(ctx, id)
+			}
+			require.NoError(t, err, tc)
+			require.NoError(t, b.cal.Settle(ctx, booking))
+			require.Equal(t, tc.want, booking.Reason, tc)
+			require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", ""))
+			require.Nil(t, b.book(id))
+		}
+
 		// The same when the event is refused, or cannot be removed.
 		id, _ := b.goal("remove")
 		b.accept(id, tomorrow(10, 0))
@@ -695,6 +728,63 @@ func (s *Suite) TestPermanentAnswersEndTheBooking() {
 		authorize(t, b.cal)
 		b.accept(id, tomorrow(12, 15))
 		require.Empty(t, b.book(id).Reason)
+	})
+}
+
+// A time that passes before it could be booked is said to have passed, unless the
+// event is there after all.
+func (s *Suite) TestTooLateToBook() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		later := business.NewCalendarService(b.cal.CalendarDeps)
+		later.Now = func() time.Time { return tomorrow(10, 1) }
+
+		tried, _ := b.goal("tried")
+		b.accept(tried, tomorrow(10, 0))
+		b.google.answer = func(string, string) *http.Response { return status(http.StatusInternalServerError) }
+		_, err := b.cal.Sync(ctx, tried)
+		require.Error(t, err)
+		waited, _ := b.goal("waited")
+		b.accept(waited, tomorrow(10, 0))
+		for _, id := range []string{tried, waited} {
+			booking, syncErr := later.Sync(ctx, id)
+			require.NoError(t, syncErr)
+			require.NotNil(t, booking)
+			require.Equal(t, models.ReasonTooLate, booking.Reason)
+			require.NoError(t, later.Settle(ctx, booking))
+		}
+		b.google.answer = nil
+
+		created, _ := b.goal("created")
+		b.accept(created, tomorrow(10, 0))
+		crashing := business.NewCalendarService(b.cal.CalendarDeps)
+		crashing.Entries = &failingEntries{CalendarEntryRepository: e.repos.CalendarEntry, failAt: 3}
+		_, err = crashing.Sync(ctx, created)
+		require.ErrorIs(t, err, errCrash)
+		booking, err := later.Sync(ctx, created)
+		require.NoError(t, err)
+		require.Empty(t, booking.Reason)
+	})
+}
+
+// An event that an earlier try created counts, whatever the person's hours and day
+// look like by now.
+func (s *Suite) TestCreatedEventOutlivesNewHours() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		id, _ := b.goal("Write")
+		b.accept(id, tomorrow(10, 0))
+		crashing := business.NewCalendarService(b.cal.CalendarDeps)
+		crashing.Entries = &failingEntries{CalendarEntryRepository: e.repos.CalendarEntry, failAt: 3}
+		_, err := crashing.Sync(ctx, id)
+		require.ErrorIs(t, err, errCrash)
+		require.Len(t, b.google.live(), 1)
+
+		hours := "11:00"
+		_, err = e.prefs.Update(ctx, "alice", &business.PreferencesUpdate{WorkingHoursStart: hours})
+		require.NoError(t, err)
+		require.Empty(t, b.book(id).Reason)
+		require.Equal(t, 1, b.count(id, models.EventCalendarCreated))
 	})
 }
 
