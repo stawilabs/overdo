@@ -11,15 +11,13 @@ cd "$(dirname "$0")/../.."
 
 # What one pod has in production. PODS of them run.
 CPUS=${CPUS:-0.5} MEMORY=${MEMORY:-256m} DB_CONNECTIONS=${DB_CONNECTIONS:-3} IN_HAND=${IN_HAND:-64} PODS=${PODS:-1}
-# Fetching one message at a time. Without it messages get stuck for minutes; see README.md.
-BATCH=${BATCH-"&receive_batch_max_batch_size=1&receive_batch_max_handlers=1"}
 
 nats=nats://127.0.0.1:14222
 database='postgres://overdo:overdo@127.0.0.1:15432/overdo?sslmode=disable'
 bin=${LOAD_BIN:-${TMPDIR:-/tmp}/overdo-load}
 
 queue() { # subject, consumer, waits before another delivery, more parameters
-	echo "$nats?jetstream=true&subject=$1&stream_name=svc_overdo&stream_subjects=svc.overdo.%3E&stream_retention=workqueue&stream_storage=file&stream_num_replicas=1&consumer_durable_name=$2&consumer_filter_subject=$1&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_replay_policy=instant&consumer_ack_wait=${3%%,*}&consumer_max_deliver=-1&consumer_backoff=$3$BATCH${4:-}"
+	echo "$nats?jetstream=true&subject=$1&stream_name=svc_overdo&stream_subjects=svc.overdo.%3E&stream_retention=workqueue&stream_storage=file&stream_num_replicas=1&consumer_durable_name=$2&consumer_filter_subject=$1&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_replay_policy=instant&consumer_ack_wait=${3%%,*}&consumer_max_deliver=-1&consumer_backoff=$3&receive_batch_max_batch_size=1&receive_batch_max_handlers=1${4:-}"
 }
 
 overdo() { # container name, port, docker flags, argument
