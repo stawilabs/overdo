@@ -75,7 +75,7 @@ func (s *CalendarService) NotBooked(ctx context.Context, goalID, acceptedID stri
 }
 
 // Requeue is Enqueue without looking for a connection. While a message for the same
-// goal or link is waiting, there is no need for another, unless NoTimers is set.
+// goal or link is waiting, there is no need for another.
 func (s *CalendarService) Requeue(ctx context.Context, op CalendarOp) error {
 	return s.queue(ctx, op, op.Work())
 }

@@ -832,3 +832,29 @@ func (s *InboundSuite) TestConnectingWakesWaitingWork() {
 		require.Len(t, e.google.events, 1)
 	})
 }
+
+// Without timers, work that has to wait stays on the queue, as one message however
+// often the person asks again.
+func (s *InboundSuite) TestOneMessageWaitsWithoutTimers() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		e.cal.NoTimers = true
+		worker := conversation.NewBookingWorker(e.worker)
+		id, op := e.agreedBy("alice", models.CalendarProviderGoogle, "Write")
+		var last time.Time
+		for i := range 30 {
+			if i%10 == 0 { // it comes again, while the provider is given a rest
+				e.google.fail = []error{&calendar.ThrottledError{RetryAfter: 5 * time.Minute}}
+				require.Error(t, worker.Handle(e.ctx, nil, op))
+			}
+			last = e.now.Add(time.Duration(60+i) * time.Minute)
+			_, err := e.coach.AcceptProposal(e.rest(), "alice", id, "", 0, &last)
+			require.NoError(t, err)
+			require.Empty(t, e.ops.take())
+		}
+		require.NoError(t, worker.Handle(e.ctx, nil, op))
+		require.Len(t, e.google.events, 1)
+		for _, ev := range e.google.events {
+			require.True(t, last.Equal(ev.Start))
+		}
+	})
+}

@@ -33,7 +33,7 @@ type CalendarDeps struct {
 	Queue QueuePublisher
 	Work  repository.CalendarWorkRepository
 	// NoTimers means that there are no conversations, so neither timers that bring back
-	// work that waits, nor maintenance: every request sends a message of its own.
+	// work that waits, nor maintenance: that work stays on the queue.
 	NoTimers  bool
 	Providers map[models.CalendarProvider]calendar.Provider
 	// EncryptionKey seals the stored tokens.

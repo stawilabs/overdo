@@ -275,7 +275,11 @@ func (s *Suite) TestUnsentMessageIsSentByTheRepeat() {
 			require.Equal(t, business.SchedulingPending, b.accept(id, at).Scheduling)
 			require.Len(t, e.queue.take(), 1)
 
-			// One that was sent is enough, if there is somebody to bring it back.
+			b.accept(id, at)
+			require.Empty(t, e.queue.take(), "one that was sent is enough")
+
+			// Without conversations nothing brings back work that waits for a timer.
+			require.NoError(t, b.waits(id, models.IngestDone, time.Now().Add(time.Hour), time.Now()))
 			b.accept(id, at)
 			require.Len(t, e.queue.take(), map[bool]int{false: 0, true: 1}[without])
 		}

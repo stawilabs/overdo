@@ -38,9 +38,9 @@ const (
 type CalendarWorkRepository interface {
 	// Queue notes that a message for work is about to be sent, and returns the row,
 	// for Queued. It returns nil when there is no need: a worker is at it, who learns
-	// from End that there is more, or, unless always is set, one is waiting already, on
-	// the queue or for its timer.
-	Queue(ctx context.Context, work *models.Checkin, now time.Time, always bool) (*models.Checkin, error)
+	// from End that there is more, or one is waiting already, on the queue or for its
+	// timer. With noTimers, that of work that waits for one will not come.
+	Queue(ctx context.Context, work *models.Checkin, now time.Time, noTimers bool) (*models.Checkin, error)
 	// Queued notes that the message was sent. Until then the row keeps nobody else
 	// from sending one.
 	Queued(ctx context.Context, queued *models.Checkin) error
@@ -147,7 +147,7 @@ func (r *calendarWorkRepository) Queue(
 	ctx context.Context,
 	work *models.Checkin,
 	now time.Time,
-	always bool,
+	noTimers bool,
 ) (*models.Checkin, error) {
 	db := r.pool.DB(ctx, false)
 	told, err := tellWorker(db, work, now)
@@ -156,16 +156,21 @@ func (r *calendarWorkRepository) Queue(
 	}
 	// A worker who begins from here on sees what this is about.
 	row, err := take(db, work, models.CheckinQueued, now, func(rows *gorm.DB) *gorm.DB {
-		rows = free(rows, now)
-		if always {
+		rows = free(rows, now).Where("NOT (status = ? AND ingest_status = ? AND modified_at >= ?)",
+			models.CheckinQueued, models.IngestDone, now.Add(-queuedFor))
+		if noTimers {
 			return rows
 		}
 		late := now.Add(-timerLate)
 		return rows.
-			Where("NOT (status = ? AND ingest_status = ? AND modified_at >= ?)",
-				models.CheckinQueued, models.IngestDone, now.Add(-queuedFor)).
-			Where("NOT (status = ? AND ((ingest_status = ? AND due_at > ?) OR (ingest_status = ? AND modified_at > ?)))",
-				models.CheckinScheduled, models.IngestDone, late, models.IngestPending, late)
+			Where(
+				"NOT (status = ? AND ((ingest_status = ? AND due_at > ?) OR (ingest_status = ? AND modified_at > ?)))",
+				models.CheckinScheduled,
+				models.IngestDone,
+				late,
+				models.IngestPending,
+				late,
+			)
 	})
 	return row, wrapWork("note queued calendar work", err)
 }
