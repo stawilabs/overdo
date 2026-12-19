@@ -17,6 +17,7 @@ tests/load/run.sh load seed -people 2000               # people with a timezone,
 tests/load/run.sh service                              # again, now with the limits of a production pod
 tests/load/run.sh load talk -rates 600,1200,2400 -step 30s
 tests/load/run.sh load talk -from 525 -rates 1200 -model-share 0.2 -model-takes 3s
+tests/load/run.sh load talk -from 825 -rates 1200 -crash -patience 7m & sleep 15; tests/load/run.sh crash; wait
 tests/load/run.sh load fire -from 1000 -people 1000
 tests/load/run.sh down                                 # removes the containers and all data
 ```
@@ -41,9 +42,15 @@ The times are from when a message was due to when the fake notification service 
 `-send-takes`. "Waiting at the end" is what the queue still held when the last message of the step went out: when it grows
 from step to step, the service does not keep up.
 
-`effects ok` means: one turn for each message, all of them replied; as many accepted steps as people who said yes, and no
-event twice for anyone; and no message with two different replies. A reply handed over again with the same id is no
-mistake, as the notification service takes an id once.
+`effects ok` means: every message is closed and got exactly one reply, and nobody got a message more or less than they
+sent; as many accepted steps as people who said yes, and no event twice for anyone; for each of them one reminder, set
+once, for the time they agreed to, and handed to Trustage; and as many model calls as messages that need one, each counted
+once in the person's share. A reply handed over again with the same id is no mistake, as the notification service takes an
+id once.
+
+With `-crash`, a message that a dead pod had in hand comes back after 5 minutes, long after its lease. If the person was
+answered since, it is skipped and they are told; a "yes" that was skipped agrees on nothing. A model call that was cut
+off is made again, so there may be more calls than messages, and more counted than made.
 
 The program ends with an error when a message had no reply or an effect is missing or double.
 

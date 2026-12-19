@@ -37,6 +37,7 @@ type options struct {
 	modelTakes   time.Duration
 	sendTakes    time.Duration
 	patience     time.Duration
+	crash        bool
 }
 
 const usage = `usage: load <seed|talk|fire> -nats URL -database URL [flags]
@@ -95,6 +96,7 @@ func run(ctx context.Context, args []string) error {
 	f.DurationVar(&o.modelTakes, "model-takes", modelTakes, "latency of the fake model")
 	f.DurationVar(&o.sendTakes, "send-takes", sendTakes, "latency of the fake notification service")
 	f.DurationVar(&o.patience, "patience", time.Minute, "how long to wait for what is outstanding after a step")
+	f.BoolVar(&o.crash, "crash", false, "a pod is killed meanwhile, so some messages are late and some calls repeated")
 	if err := f.Parse(args[1:]); err != nil {
 		return err
 	}

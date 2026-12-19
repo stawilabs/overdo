@@ -135,7 +135,7 @@ func (s *InboundSuite) TestAnotherTimeIsAgreed() {
 		})
 		accepted := func() int { return e.countEvents(goal.GetID())[models.EventTaskAccepted] }
 		require.Contains(t, e.say("alice", "next"), "Today 12:15 works")
-		for _, text := range []string{"yes but later", "yes please", "ok 4pm"} {
+		for _, text := range []string{"ok 4pm", "yes but later", "yes please"} {
 			require.Contains(t, e.say("alice", text), "What day and time", text)
 		}
 		require.Contains(t, e.say("alice", "yes at 10"), "gone by")

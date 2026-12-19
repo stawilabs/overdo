@@ -4,6 +4,7 @@
 #   run.sh up                       NATS, Postgres and the migrated schema
 #   run.sh service                  (re)starts the service, with the limits below
 #   run.sh load <command> [flags]   the load program, pointed at them
+#   run.sh crash                    kills the first pod and starts it again
 #   run.sh usage                    CPU and memory of the containers, now
 #   run.sh down                     removes the containers, with all data
 set -euo pipefail
@@ -78,6 +79,10 @@ service)
 load)
 	LOAD_NATS=$nats LOAD_DATABASE=$database exec "$bin/load" "${@:2}"
 	;;
+crash) # kills a pod in the middle of its work and starts it again
+	docker kill overdo-load-service-1 >/dev/null
+	docker start overdo-load-service-1 >/dev/null
+	;;
 usage)
 	docker stats --no-stream --format '{{.Name}} {{.CPUPerc}} {{.MemUsage}}' |
 		grep '^overdo-load-' | sort
@@ -87,7 +92,7 @@ down)
 	docker rm -fv overdo-load-identity overdo-load-nats overdo-load-postgres >/dev/null
 	;;
 *)
-	sed -n '2,9p' "$0"
+	sed -n '2,10p' "$0"
 	exit 2
 	;;
 esac

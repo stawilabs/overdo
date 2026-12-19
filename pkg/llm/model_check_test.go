@@ -81,17 +81,13 @@ func TestModelUnderstands(t *testing.T) {
 		}
 		got, err := coach.Interpret(t.Context(), in)
 		require.NoError(t, err, tc.text)
-		verdict := "ok   "
-		switch {
-		case tc.kind == "":
-			verdict = "judge"
-		case got.Kind != tc.kind || got.At != tc.at || (tc.goal != "" && got.GoalRef != tc.goal):
-			verdict = "WRONG"
-		default:
-			right++
-		}
+		verdict := "judge"
 		if tc.kind != "" {
 			all++
+			verdict = verdictOn(got, tc.kind, tc.goal, tc.at)
+		}
+		if verdict == "ok   " {
+			right++
 		}
 		t.Logf("%s %q: wanted %s %s %s, got %s %s %s (%.2f) %s",
 			verdict, tc.text, tc.kind, tc.goal, tc.at, got.Kind, got.GoalRef, got.At, got.Confidence, got.Question)
@@ -100,4 +96,12 @@ func TestModelUnderstands(t *testing.T) {
 	if right < all {
 		t.Fail()
 	}
+}
+
+// verdictOn compares what the model read with what was meant; an empty goal is any.
+func verdictOn(got *business.Intent, kind, goal, at string) string {
+	if got.Kind == kind && got.At == at && (goal == "" || goal == got.GoalRef) {
+		return "ok   "
+	}
+	return "WRONG"
 }

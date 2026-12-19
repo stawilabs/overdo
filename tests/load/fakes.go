@@ -39,10 +39,14 @@ type fakes struct {
 	// answer none, by person: when the first try was done, and the ids that were used.
 	done map[string]time.Time
 	ids  map[string]map[string]int
+	// The different messages that each person got, whatever they answer.
+	got map[string]map[string]bool
 }
 
 func newFakes() *fakes {
-	return &fakes{done: map[string]time.Time{}, ids: map[string]map[string]int{}}
+	return &fakes{
+		done: map[string]time.Time{}, ids: map[string]map[string]int{}, got: map[string]map[string]bool{},
+	}
 }
 
 func (f *fakes) serve(ctx context.Context, address string) (*http.Server, error) {
@@ -65,10 +69,14 @@ func (f *fakes) Send(
 	now := time.Now()
 	f.mu.Lock()
 	for _, n := range req.GetData() {
-		key := n.GetParentId()
+		person, key := n.GetRecipient().GetProfileId(), n.GetParentId()
 		if key == "" {
-			key = n.GetRecipient().GetProfileId()
+			key = person
 		}
+		if f.got[person] == nil {
+			f.got[person] = map[string]bool{}
+		}
+		f.got[person][n.GetId()] = true
 		if f.ids[key] == nil {
 			f.ids[key], f.done[key] = map[string]int{}, now
 		}
@@ -141,6 +149,13 @@ func (f *fakes) sends(key string) (int, int) {
 		again += n - 1
 	}
 	return len(f.ids[key]), again
+}
+
+// received returns how many different messages a person got.
+func (f *fakes) received(person string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.got[person])
 }
 
 // serveIdentity plays the identity provider, which the service needs to start, until

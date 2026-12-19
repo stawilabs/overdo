@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,6 +41,8 @@ type bench struct {
 	js                jetstream.JetStream
 	db                *pgx.Conn
 	tenant, partition string
+	// usedBefore is what all people together had used of the model before a step.
+	usedBefore int64
 }
 
 func newBench(ctx context.Context, o *options) (*bench, error) {
@@ -253,6 +256,11 @@ func (b *bench) talk(ctx context.Context) error {
 	failed := false
 	for _, rate := range rates {
 		messages, people := b.plan(first, rate)
+		calls := b.fakes.modelCalls.Load()
+		err = b.db.QueryRow(ctx, "SELECT coalesce(sum(calls), 0) FROM llm_usage").Scan(&b.usedBefore)
+		if err != nil {
+			return err
+		}
 		late, repeated, sendErr := b.send(ctx, messages)
 		if sendErr != nil {
 			return sendErr
@@ -264,7 +272,7 @@ func (b *bench) talk(ctx context.Context) error {
 		if late > noticeable {
 			fmt.Fprintf(b.out, "note: the load itself ran up to %s behind\n", late.Round(time.Millisecond))
 		}
-		ok, checkErr := b.checkTurns(ctx, messages, first, people)
+		ok, checkErr := b.checkTurns(ctx, messages, first, people, b.fakes.modelCalls.Load()-calls)
 		if checkErr != nil {
 			return checkErr
 		}
@@ -331,55 +339,92 @@ func (b *bench) report(rate int, messages []*message, repeated, waiting int) {
 		ms(percentile(model, p95)), waiting, float64(replied)/last.Sub(messages[0].due).Minutes())
 }
 
-// checkTurns compares what the people said with what is stored and what they got.
-func (b *bench) checkTurns(ctx context.Context, messages []*message, first, people int) (bool, error) {
-	var answered, severalAnswers, handedAgain, yes int
+// checkTurns compares what the people said with what is stored, what they got and what
+// the model was asked.
+func (b *bench) checkTurns(ctx context.Context, messages []*message, first, people int, calls int64) (bool, error) {
+	var severalAnswers, handedAgain, wrongCount int
+	var yes, model int64
+	var yeses []string
+	said := map[string]int{}
 	for _, m := range messages {
 		different, again := b.fakes.sends(m.id)
-		answered += min(different, 1)
-		if different > 1 {
+		if different != 1 {
 			severalAnswers++
 		}
 		handedAgain += again
+		said[m.person]++
 		if m.text == "yes" {
 			yes++
+			yeses = append(yeses, m.id)
+		}
+		if m.model {
+			model++
+		}
+	}
+	for who, n := range said {
+		if b.fakes.received(who) != n {
+			wrongCount++
 		}
 	}
 	from, to := person(first), person(first+people-1)
-	var turns, replied, distinct, accepted, twice int
-	err := b.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE status = 'replied'), count(DISTINCT message_id)
-		FROM conversation_turns WHERE message_id = ANY($1)`, idsOf(messages)).Scan(&turns, &replied, &distinct)
+	var closed, skipped, skippedYes int64
+	err := b.db.QueryRow(ctx, `SELECT count(*) FILTER (WHERE status IN ('replied', 'deferred')),
+		count(*) FILTER (WHERE intent = 'deferred'), count(*) FILTER (WHERE intent = 'deferred' AND message_id = ANY($2))
+		FROM conversation_turns WHERE message_id = ANY($1)`, idsOf(messages), yeses).
+		Scan(&closed, &skipped, &skippedYes)
 	if err != nil {
 		return false, err
 	}
 	// Any other event would be an effect that nobody asked for.
+	var accepted, twice, used int64
 	err = b.db.QueryRow(ctx, `SELECT coalesce(sum(n) FILTER (WHERE type = 'task.accepted'), 0),
-		count(*) FILTER (WHERE n > 1) FROM (SELECT user_id, type, count(*) AS n FROM events
-			WHERE user_id BETWEEN $1 AND $2 GROUP BY user_id, type) t`, from, to).Scan(&accepted, &twice)
+		count(*) FILTER (WHERE n > 1), (SELECT coalesce(sum(calls), 0) FROM llm_usage) - $3
+		FROM (SELECT user_id, type, count(*) AS n FROM events
+			WHERE user_id BETWEEN $1 AND $2 GROUP BY user_id, type) t`, from, to, b.usedBefore).
+		Scan(&accepted, &twice, &used)
 	if err != nil {
 		return false, err
 	}
-	ok := turns == len(messages) && distinct == turns && replied == turns && answered == turns &&
-		accepted == yes && twice == 0 && severalAnswers == 0
+	reminders, wrongReminders, err := b.reminders(ctx, from, to)
+	if err != nil {
+		return false, err
+	}
+	ok := closed == int64(len(messages)) && severalAnswers == 0 && wrongCount == 0 && accepted == yes-skippedYes &&
+		twice == 0 && reminders == accepted && wrongReminders == 0
+	if b.crash {
+		// A call that a dead pod made or was about to make is made again.
+		ok = ok && calls >= model-skipped && used >= calls
+	} else {
+		ok = ok && skipped == 0 && calls == model && used == calls
+	}
 	verdict := "ok"
 	if !ok {
 		verdict = "WRONG"
 	}
-	fmt.Fprintf(
-		b.out,
-		"effects %s: %d messages, %d turns, %d replied; %d yes, %d accepted; %d people with an event twice; "+
-			"%d messages with two different replies; %d replies handed over again with the same id\n",
-		verdict,
-		len(messages),
-		turns,
-		replied,
-		yes,
-		accepted,
-		twice,
-		severalAnswers,
-		handedAgain,
-	)
+	fmt.Fprintf(b.out, "effects %s: %d messages, %d closed, %d skipped for a later one; %d without exactly one reply; "+
+		"%d of %d people with more or fewer messages than they sent; %d yes, %d accepted; %d people with an event twice; "+
+		"%d reminders, %d of them wrong; %d messages for the model, %d calls, %d counted; "+
+		"%d replies handed over again with the same id\n",
+		verdict, len(messages), closed, skipped, severalAnswers, wrongCount, len(said), yes, accepted, twice,
+		reminders, wrongReminders, model, calls, used, handedAgain)
 	return ok, nil
+}
+
+// reminders returns how many reminders of an agreed step these people have, and how
+// many are not as they should be: set once, for the time of the acceptance, with a timer.
+func (b *bench) reminders(ctx context.Context, from, to string) (int64, int64, error) {
+	const look = 200 * time.Millisecond
+	var all, wrong int64
+	for deadline := time.Now().Add(b.patience); ; time.Sleep(look) {
+		err := b.db.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE c.version <> 1 OR c.status <> 'scheduled'
+				OR c.ingest_status <> 'done'
+				OR c.agreed_at <> date_trunc('second', (e.payload->>'scheduled_at')::timestamptz))
+			FROM checkins c JOIN events e ON e.goal_id = c.goal_id AND e.type = 'task.accepted'
+			WHERE c.kind = 'block_start' AND c.user_id BETWEEN $1 AND $2`, from, to).Scan(&all, &wrong)
+		if err != nil || wrong == 0 || time.Now().After(deadline) {
+			return all, wrong, err
+		}
+	}
 }
 
 // fire has the check-in about a goal that stands still fired for each person, all at
@@ -432,15 +477,28 @@ func (b *bench) fire(ctx context.Context) error {
 	took := time.Since(began)
 	const repeats = 2 * time.Second
 	time.Sleep(repeats)
-	messages := 0
-	for _, c := range due {
-		different, _ := b.fakes.sends(c.UserID)
-		messages += different
+	// Each one who is written to gets one message, and nobody else gets any.
+	var written []string
+	err = b.db.QueryRow(ctx, `SELECT coalesce(array_agg(user_id), '{}') FROM checkins
+		WHERE id = ANY($1) AND status = 'sent'`, ids).Scan(&written)
+	if err != nil {
+		return err
 	}
-	fmt.Fprintf(b.out, "fired %d check-ins (%d of them twice) at once: %d sent, %d set for later, %d messages; "+
-		"done after %s, %.0f a minute\n", len(due), repeated, sent, later, messages, took.Round(time.Millisecond),
+	wrong := 0
+	for _, c := range due {
+		want := 0
+		if slices.Contains(written, c.UserID) {
+			want = 1
+		}
+		if b.fakes.received(c.UserID) != want {
+			wrong++
+		}
+	}
+	fmt.Fprintf(b.out, "fired %d check-ins (%d of them twice) at once: %d sent, %d set for later; "+
+		"%d people with more or fewer messages than that; "+
+		"done after %s, %.0f a minute\n", len(due), repeated, sent, later, wrong, took.Round(time.Millisecond),
 		float64(sent+later)/took.Minutes())
-	if sent+later != len(due) || messages != sent {
+	if sent+later != len(due) || wrong > 0 {
 		return errors.New("not all of it went well")
 	}
 	return nil
