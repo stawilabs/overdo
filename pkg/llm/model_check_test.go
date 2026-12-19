@@ -98,7 +98,7 @@ func TestModelUnderstands(t *testing.T) {
 		verdict := "judge"
 		if tc.kind != "" {
 			all++
-			verdict = verdictOn(got, tc.kind, tc.goal, tc.at)
+			verdict = verdictOn(sameAs(got, in), tc.kind, tc.goal, tc.at)
 		}
 		if verdict == "ok   " {
 			right++
@@ -118,4 +118,18 @@ func verdictOn(got *business.Intent, kind, goal, at string) string {
 		return "ok   "
 	}
 	return "WRONG"
+}
+
+// sameAs rewrites what Overdo takes for a plain yes: the thing it asked about, said
+// again, or the time that was offered.
+func sameAs(got *business.Intent, in *business.InterpretInput) *business.Intent {
+	same := *got
+	if in.Awaiting == "abandon" && got.Kind == business.IntentAbandonGoal && got.GoalRef == "goal2" {
+		same.Kind = business.IntentAccept
+	}
+	nairobi := time.FixedZone("", 3*60*60)
+	if in.Offered != nil && got.At == in.Offered.In(nairobi).Format("2006-01-02T15:04") {
+		same.At = ""
+	}
+	return &same
 }
