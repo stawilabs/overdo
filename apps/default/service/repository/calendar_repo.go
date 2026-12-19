@@ -36,7 +36,7 @@ type CalendarEntryRepository interface {
 }
 
 // UnsyncedGoal is a goal whose calendar has to be looked at.
-type UnsyncedGoal struct{ UserID, GoalID string }
+type UnsyncedGoal struct{ UserID, GoalID, TenantID, PartitionID string }
 
 type calendarEntryRepository struct{ pool pool.Pool }
 
@@ -149,7 +149,8 @@ func (r *calendarEntryRepository) unsynced(ctx context.Context, after, before ti
 			Where("c.status IN ?", []models.CalendarEntryStatus{
 				models.CalendarStatusBooking, models.CalendarStatusScheduled,
 			}).Where("c.starts_at > ?", before))
-	return db.Table("events").Distinct("events.user_id", "events.goal_id").
+	return db.Table("events").
+		Distinct("events.user_id", "events.goal_id", "events.tenant_id", "events.partition_id").
 		Where("events.id >= ? AND events.id < ? AND events.deleted_at IS NULL", firstID(after), firstID(before)).
 		Where(db.Where(agreed).Or(ended))
 }

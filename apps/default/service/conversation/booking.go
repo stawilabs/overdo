@@ -5,21 +5,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"time"
 
 	"github.com/pitabwire/frame/v3"
+	"github.com/pitabwire/frame/v3/data"
 	"github.com/pitabwire/frame/v3/queue"
 	"github.com/pitabwire/util"
 
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
+	"stawi.org/overdo/pkg/calendar"
 )
 
 const (
-	// bookingRetryFor outlasts a minute that a provider or another call for the same
-	// person asks to wait. Anything longer is left to the queue.
-	bookingRetryFor = 70 * time.Second
+	// bookingRetryFor rides out another call for the same person, or a short hiccup.
+	// Work that takes longer leaves the queue and comes back with a timer.
+	bookingRetryFor = 20 * time.Second
+	// maxOtherWork is how much other calendar work of a person may be going on.
+	maxOtherWork = 2
+	// Work that has to wait does so for as long as it has been waiting, within these.
+	minWorkWait, maxWorkWait = time.Minute, 15 * time.Minute
+	// waitSpread is the share of a wait by which people's work is spread.
+	waitSpread = 4
 	// answersWithin is how long after a yes its outcome still counts as an answer, for
 	// someone who does not want to be written to first.
 	answersWithin = 15 * time.Minute
@@ -30,17 +39,21 @@ type BookingDeps struct {
 	Calendar *business.CalendarService
 	Goals    repository.GoalRepository
 
-	// The rest is for telling people, and is left out without conversations.
+	// The rest is left out without conversations. Planner keeps the time of work that
+	// has to wait, which otherwise stays on the queue, and the others tell people.
+	Planner       *Planner
 	Conversations repository.ConversationRepository
 	States        repository.StateRepository
 	Preferences   *business.PreferencesService
 	Messenger     Messenger
 
-	// RetryFor is how long one delivery keeps trying; 0 means 70 seconds.
+	// RetryFor is how long one delivery keeps trying; 0 means 20 seconds.
 	RetryFor time.Duration
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
+
+var errTooMuchWork = errors.New("enough calendar work of this person is going on already")
 
 type bookingWorker struct{ BookingDeps }
 
@@ -68,31 +81,104 @@ func (w *bookingWorker) Handle(ctx context.Context, _ map[string]string, body []
 	if err := json.Unmarshal(body, &op); err != nil || op.GoalID+op.LinkID == "" {
 		return fmt.Errorf("calendar work: %w", queue.ErrDecode)
 	}
+	id, what := op.GoalID, w.sync
 	if op.LinkID != "" {
-		return retry(ctx, w.RetryFor, op.LinkID, func() error { return w.tellConnected(ctx, op.LinkID) })
+		id, what = op.LinkID, w.tellConnected
 	}
-	return retry(ctx, w.RetryFor, op.GoalID, func() error { return w.sync(ctx, op.GoalID) })
+	var work *models.Checkin
+	err := retry(ctx, w.RetryFor, id, func() error {
+		var err error
+		work, err = w.begin(ctx, op)
+		return err
+	})
+	if err != nil || work == nil {
+		return err
+	}
+	ctx = actAs(ctx, work.UserID, work.TenantID, work.PartitionID)
+	if err = w.room(ctx, work); err == nil {
+		err = retry(ctx, w.RetryFor, id, func() error { return what(ctx, id) })
+	}
+	switch {
+	case err == nil:
+		if err = w.Calendar.Work.End(ctx, work); err != nil {
+			util.Log(ctx).WithError(err).Warn("could not note that calendar work is done", "id", id)
+		}
+		return nil
+	case ctx.Err() != nil || w.Planner == nil:
+		return err
+	}
+	return w.wait(ctx, work, err)
 }
 
-func (w *bookingWorker) sync(ctx context.Context, goalID string) error {
-	goal, err := w.Goals.GetByID(ctx, goalID)
+// begin takes up the work of op. It returns nil when its goal or link is gone.
+func (w *bookingWorker) begin(ctx context.Context, op business.CalendarOp) (*models.Checkin, error) {
+	var of data.BaseModel
+	if op.LinkID != "" {
+		link, err := w.Calendar.Link(ctx, op.LinkID)
+		if err != nil {
+			return nil, unlessGone(err)
+		}
+		op.UserID, of = link.UserID, link.BaseModel
+	} else {
+		goal, err := w.Goals.GetByID(ctx, op.GoalID)
+		if err != nil {
+			return nil, unlessGone(err)
+		}
+		op.UserID, of = goal.UserID, goal.BaseModel
+	}
+	work := op.Work()
+	work.CopyPartitionInfo(&of)
+	return w.Calendar.Work.Begin(ctx, work, w.Now())
+}
+
+func unlessGone(err error) error {
 	if repository.IsNotFound(err) {
 		return nil
 	}
-	if err != nil {
-		return err
+	return err
+}
+
+// room fails when the person has enough going on already: each piece keeps a worker
+// busy, and their calls wait for each other.
+func (w *bookingWorker) room(ctx context.Context, work *models.Checkin) error {
+	others, err := w.Calendar.Work.CountOthers(ctx, work, w.Now())
+	if err == nil && others > maxOtherWork {
+		err = errTooMuchWork
 	}
-	ctx = actAs(ctx, goal.UserID, goal.TenantID, goal.PartitionID)
+	return err
+}
+
+// wait takes work off the queue until it is worth another try, so that what one
+// person or one provider holds up does not hold up anyone else.
+func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why error) error {
+	now := w.Now()
+	wait := min(max(now.Sub(work.AgreedAt), minWorkWait), maxWorkWait)
+	var throttled *calendar.ThrottledError
+	if errors.As(why, &throttled) {
+		wait = max(wait, throttled.RetryAfter)
+	}
+	wait += rand.N(wait / waitSpread) //nolint:gosec // spreads people, not security
+	err := w.Planner.place(ctx, work, work.AgreedAt, now.Add(wait))
+	if errors.Is(err, repository.ErrConflict) {
+		return nil // there is another message for it by now
+	}
+	if err == nil {
+		util.Log(ctx).WithError(why).Info("calendar work waits", "id", work.GoalID, "wait", wait.String())
+	}
+	return err
+}
+
+func (w *bookingWorker) sync(ctx context.Context, goalID string) error {
 	for {
 		booking, syncErr := w.Calendar.Sync(ctx, goalID)
 		if syncErr != nil || booking == nil {
 			return syncErr
 		}
-		if err = w.tell(ctx, goal.UserID, booking); err != nil {
+		if err := w.tell(ctx, booking); err != nil {
 			return err
 		}
 		util.Log(ctx).Info("calendar followed a goal", "goal_id", goalID, "reason", booking.Reason)
-		if err = w.Calendar.Settle(ctx, booking); err != nil {
+		if err := w.Calendar.Settle(ctx, booking); err != nil {
 			return err
 		}
 	}
@@ -100,7 +186,8 @@ func (w *bookingWorker) sync(ctx context.Context, goalID string) error {
 
 // tell writes the outcome of b to the person, if there is anything to say and they
 // have a conversation. It may run again: the message id stays the same.
-func (w *bookingWorker) tell(ctx context.Context, userID string, b *business.Booking) error {
+func (w *bookingWorker) tell(ctx context.Context, b *business.Booking) error {
+	userID := b.UserID
 	if w.Conversations == nil {
 		return nil
 	}

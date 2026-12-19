@@ -367,7 +367,7 @@ const turnLeaseMargin = 15 * time.Second
 
 // minQueueBackoff is how long a queue has to wait before it
 // delivers a message again. It is also the consumer's ack_wait, so it must be
-// longer than ConversationTurnLease. A booking, which keeps trying for 70 seconds,
+// longer than ConversationTurnLease. A booking, which keeps trying for 20 seconds,
 // is over by then too.
 const minQueueBackoff = 5 * time.Minute
 

@@ -57,7 +57,14 @@ func (s *NATSSuite) TestDocumentedURIRedeliversAfterAWait() {
 	t := s.T()
 	readme, err := os.ReadFile("../../../../README.md")
 	require.NoError(t, err)
-	uri := regexp.MustCompile(`nats://\S+`).FindString(string(readme))
+	uris := regexp.MustCompile(`nats://\S+\?\S+`).FindAllString(string(readme), -1)
+	require.Contains(t, uris[3], "consumer_max_ack_pending=1000")
+	s.redelivers(uris[0])
+	s.redelivers(uris[3])
+}
+
+func (s *NATSSuite) redelivers(uri string) {
+	t := s.T()
 	require.Contains(t, uri, "consumer_backoff=5m,15m,1h&")
 	uri = strings.Replace(uri, "consumer_backoff=5m,15m,1h&", "consumer_backoff=1s,2s&", 1)
 	documented, err := url.Parse(uri)

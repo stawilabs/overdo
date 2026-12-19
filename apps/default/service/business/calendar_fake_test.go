@@ -224,7 +224,7 @@ func (e *env) limitedReplica(
 ) *business.CalendarService {
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: e.repos.CalendarEntry, Connections: e.repos.OAuthToken, Preferences: e.repos.UserPreferences,
-		Goals: e.repos.Goal, Events: e.repos.Event, Queue: e.queue,
+		Goals: e.repos.Goal, Events: e.repos.Event, Queue: e.queue, Work: e.repos.CalendarWork,
 		StartTokens: e.repos.StartToken, PublicURL: "https://overdo.test/overdo/calendar",
 		Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 			models.CalendarProviderGoogle: calendar.NewGoogleProvider("id", "secret", "https://overdo.test/cb",

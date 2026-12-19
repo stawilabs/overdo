@@ -29,8 +29,9 @@ type CalendarDeps struct {
 	Preferences repository.UserPreferencesRepository
 	Goals       repository.GoalRepository
 	Events      repository.EventRepository
-	// Queue carries the work that Sync does.
+	// Queue carries the work that Sync does, and Work keeps where it is.
 	Queue     QueuePublisher
+	Work      repository.CalendarWorkRepository
 	Providers map[models.CalendarProvider]calendar.Provider
 	// EncryptionKey seals the stored tokens.
 	EncryptionKey []byte

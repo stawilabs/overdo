@@ -214,13 +214,18 @@ func (s *BrowserSuite) run(fn func(t *testing.T, e *browserEnv)) {
 		e.conns = &hookedConnections{OAuthTokenRepository: e.repos.OAuthToken}
 		e.links = &hookedLinks{CalendarStartTokenRepository: e.repos.StartToken}
 		e.cal = business.NewCalendarService(business.CalendarDeps{
-			Connections: e.conns, Queue: e.queue, Preferences: e.repos.UserPreferences, StartTokens: e.links,
+			Connections: e.conns,
+			Queue:       e.queue,
+			Work:        e.repos.CalendarWork,
+			Preferences: e.repos.UserPreferences,
+			StartTokens: e.links,
 			Providers: map[models.CalendarProvider]calendar.Provider{ //nolint:exhaustive // one will do
 				models.CalendarProviderGoogle: e.provider,
 			},
-			EncryptionKey: bytes.Repeat([]byte{7}, 32), PublicURL: publicURL,
-			StateSigner: business.NewOAuthStateSigner(bytes.Repeat([]byte{9}, 32), time.Hour),
-			Now:         func() time.Time { return e.now },
+			EncryptionKey: bytes.Repeat([]byte{7}, 32),
+			PublicURL:     publicURL,
+			StateSigner:   business.NewOAuthStateSigner(bytes.Repeat([]byte{9}, 32), time.Hour),
+			Now:           func() time.Time { return e.now },
 		})
 		conv := &models.Conversation{UserID: "alice", Channel: "chat", Status: models.ConversationActive}
 		conv.TenantID, conv.PartitionID = "tenant", "partition"

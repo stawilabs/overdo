@@ -161,11 +161,19 @@ in the browser that opened it. Using one ends the person's other links, and so d
 `CALENDAR_PUBLIC_URL` + `/callback` as a redirect URI there. These two paths are the only ones that need no token. Their
 addresses carry secrets: whatever is in front of Overdo must not log the query of either.
 
-The queue of bookings:
+The queue of calendar work, which is what to book, what to remove, and the message about a new connection:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1
+nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=1000
 ```
+
+Each goal has at most one message waiting there, and one delivery tries for about 20 seconds. Work that has to wait longer,
+for a provider that is down, a person's limits or because three others of the same person are going on, is taken off the
+queue and brought back by the timers of check-ins: after a minute at first, then less often, every 15 minutes at most, or
+when the provider allows it. So nobody's work holds up anyone else's. `consumer_max_ack_pending` is how many messages all
+replicas together have in hand at most, with those whose replica died until they are delivered again; more replicas do not
+raise it. A message is usually in hand for a few seconds. With `CONVERSATIONS_ENABLED=false` there are no timers: work that has to wait stays on the
+queue and counts as in hand.
 
 `LLM_REQUEST_TIMEOUT` x (`LLM_MAX_RETRIES` + 1) must not exceed 2m45s, so that a model call ends within the lease on its
 message.

@@ -25,6 +25,8 @@ const (
 	FireRescheduled = "rescheduled"
 	// FireSent means the person has the message.
 	FireSent = "sent"
+	// FireQueued means that it is work on a calendar, which is on its queue now.
+	FireQueued = "queued"
 	// FireMissed means a block began too long ago to say so now.
 	FireMissed = "missed"
 )
@@ -53,6 +55,8 @@ type FirerDeps struct {
 	States        repository.StateRepository
 	Usage         repository.LLMUsageRepository
 	Messenger     Messenger
+	// Calendar is nil when no calendar can be connected.
+	Calendar *business.CalendarService
 }
 
 // Firer says what a check-in is about when its time has come.
@@ -104,6 +108,12 @@ func (f *Firer) Fire(ctx context.Context, checkinID string, version uint) (strin
 		return FireSent, f.afterStart(ctx, c)
 	case c.Status == models.CheckinMissed:
 		return FireMissed, f.afterStart(ctx, c)
+	case c.Status != models.CheckinScheduled:
+		return FireStale, nil // calendar work that was begun without its timer
+	case c.Kind == models.CheckinCalendar && f.Calendar == nil:
+		return f.cancel(ctx, c)
+	case c.Kind == models.CheckinCalendar:
+		return FireQueued, f.Calendar.Resume(ctx, c)
 	}
 	result, err := f.fire(ctx, c)
 	if errors.Is(err, repository.ErrConflict) {

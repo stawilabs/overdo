@@ -74,12 +74,45 @@ func (s *CalendarService) NotBooked(ctx context.Context, goalID, acceptedID stri
 	}), err
 }
 
-// Requeue is Enqueue without looking for a connection.
+// Requeue is Enqueue without looking for a connection. While a message for the same
+// goal or link is waiting, there is no need for another.
 func (s *CalendarService) Requeue(ctx context.Context, op CalendarOp) error {
-	if err := s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
-		return fmt.Errorf("queue calendar work: %w", err)
+	return s.queue(ctx, op, op.Work())
+}
+
+func (s *CalendarService) queue(ctx context.Context, op CalendarOp, work *models.Checkin) error {
+	needed, err := s.Work.Queue(ctx, work, s.Now())
+	if err != nil || !needed {
+		return err
+	}
+	if err = s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
+		return fmt.Errorf("queue calendar work: %w", errors.Join(err, s.Work.Unqueue(ctx, work)))
 	}
 	return nil
+}
+
+// Resume queues the work that waited for its time.
+func (s *CalendarService) Resume(ctx context.Context, work *models.Checkin) error {
+	op := CalendarOp{UserID: work.UserID, GoalID: work.GoalID}
+	if work.SlotKey == models.CalendarSlotLink {
+		op.GoalID, op.LinkID = "", work.GoalID
+	}
+	// It stays scheduled until it is begun, so that maintenance sees it if this is lost.
+	if err := s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
+		return fmt.Errorf("queue calendar work again: %w", err)
+	}
+	return nil
+}
+
+// Work is the row that says where the work of op is.
+func (op CalendarOp) Work() *models.Checkin {
+	work := &models.Checkin{
+		UserID: op.UserID, GoalID: op.GoalID, Kind: models.CheckinCalendar, SlotKey: models.CalendarSlotGoal,
+	}
+	if op.LinkID != "" {
+		work.GoalID, work.SlotKey = op.LinkID, models.CalendarSlotLink
+	}
+	return work
 }
 
 // Follow returns events with the calendar following them: when a step or a goal
@@ -163,9 +196,9 @@ func lastAccepted(events []*models.Event, proposal *models.Event) (*models.Event
 
 // Booking is what became of an agreed time, for the person to be told.
 type Booking struct {
-	GoalID, TaskEventID, Step string
-	Minutes                   int
-	Start                     time.Time
+	UserID, GoalID, TaskEventID, Step string
+	Minutes                           int
+	Start                             time.Time
 	// Reason is empty when the event is in the calendar, else one of the Reason
 	// values.
 	Reason string
@@ -470,9 +503,13 @@ func untold(e *models.CalendarEntry) bool {
 
 func newNotice(ctx context.Context, entry *models.CalendarEntry) *Booking {
 	return &Booking{
-		GoalID: entry.GoalID, Reason: entry.Reason, Start: entry.StartsAt, AcceptedAt: entry.ModifiedAt,
-		MessageID: turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.ModifiedAt), "message"),
-		entry:     entry,
+		UserID:     entry.UserID,
+		GoalID:     entry.GoalID,
+		Reason:     entry.Reason,
+		Start:      entry.StartsAt,
+		AcceptedAt: entry.ModifiedAt,
+		MessageID:  turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.ModifiedAt), "message"),
+		entry:      entry,
 	}
 }
 
@@ -494,7 +531,8 @@ func (s *CalendarService) record(ctx context.Context, agreed *agreedStep, entry 
 
 func newBooking(ctx context.Context, agreed *agreedStep, entry *models.CalendarEntry) *Booking {
 	return &Booking{
-		GoalID: entry.GoalID, TaskEventID: entry.TaskEventID, Step: agreed.description, Minutes: agreed.minutes,
+		UserID: entry.UserID, GoalID: entry.GoalID, TaskEventID: entry.TaskEventID,
+		Step: agreed.description, Minutes: agreed.minutes,
 		Start: entry.StartsAt, Reason: entry.Reason, NextSlot: entry.NextSlot, AcceptedAt: agreed.acceptedAt,
 		MessageID: turnEntityID(WithTurnKey(ctx, "booking:"+agreed.acceptedID, agreed.acceptedAt), "message"),
 		entry:     entry,
@@ -509,7 +547,10 @@ func (s *CalendarService) SyncMissed(ctx context.Context, after, before time.Tim
 		return 0, err
 	}
 	for i, g := range goals {
-		if err = s.Requeue(ctx, CalendarOp{UserID: g.UserID, GoalID: g.GoalID}); err != nil {
+		op := CalendarOp{UserID: g.UserID, GoalID: g.GoalID}
+		work := op.Work()
+		work.TenantID, work.PartitionID = g.TenantID, g.PartitionID
+		if err = s.queue(ctx, op, work); err != nil {
 			return int64(i), err
 		}
 	}

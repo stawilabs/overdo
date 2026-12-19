@@ -112,7 +112,7 @@ func main() {
 		frame.WithHTTPHandler(mux),
 	}
 	var withoutToken []string
-	booking := conversation.BookingDeps{Calendar: calSvc, Goals: repos.Goal}
+	booking := conversation.BookingDeps{Calendar: calSvc, Goals: repos.Goal, Planner: planner}
 	if cfg.ConversationsEnabled {
 		deps := buildConversations(ctx, &cfg, repos, conversation.InboundDeps{
 			Goals: goalSvc, Coach: coachSvc, Reviews: reviewSvc, Preferences: prefsSvc, Interpreter: coach,
@@ -300,7 +300,7 @@ func buildCalendarService(
 
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: repos.CalendarEntry, Connections: repos.OAuthToken, Preferences: repos.UserPreferences,
-		Goals: repos.Goal, Events: repos.Event, Queue: publisher,
+		Goals: repos.Goal, Events: repos.Event, Queue: publisher, Work: repos.CalendarWork,
 		Providers: providers, EncryptionKey: encKey,
 		StateSigner: business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
 		PublicURL:   cfg.CalendarPublicURL, StartTokens: repos.StartToken,
@@ -325,7 +325,7 @@ func serveConversations(
 	)).RegisterRoutes(mux)
 	firer := conversation.NewFirer(conversation.FirerDeps{
 		Planner: deps.Planner, Goals: deps.Goals, Conversations: repos.Conversation, States: repos.State,
-		Usage: repos.LLMUsage, Messenger: deps.Messenger,
+		Usage: repos.LLMUsage, Messenger: deps.Messenger, Calendar: deps.Calendar,
 	})
 	maintainer := conversation.NewMaintainer(conversation.MaintainerDeps{
 		Planner: deps.Planner, Retention: repos.Retention, Workers: svc.WorkManager(), Calendar: deps.Calendar,

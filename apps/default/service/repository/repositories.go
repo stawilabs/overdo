@@ -56,6 +56,7 @@ type Repositories struct {
 	Event           EventRepository
 	Goal            GoalRepository
 	CalendarEntry   CalendarEntryRepository
+	CalendarWork    CalendarWorkRepository
 	OAuthToken      OAuthTokenRepository
 	StartToken      CalendarStartTokenRepository
 	UserPreferences UserPreferencesRepository
@@ -75,6 +76,7 @@ func NewRepositories(ctx context.Context, dbPool pool.Pool, workMan workerpool.M
 		Event:           NewEventRepository(ctx, dbPool, workMan),
 		Goal:            NewGoalRepository(ctx, dbPool, workMan),
 		CalendarEntry:   NewCalendarEntryRepository(dbPool),
+		CalendarWork:    NewCalendarWorkRepository(dbPool),
 		OAuthToken:      NewOAuthTokenRepository(dbPool),
 		StartToken:      NewCalendarStartTokenRepository(dbPool),
 		UserPreferences: NewUserPreferencesRepository(ctx, dbPool, workMan),

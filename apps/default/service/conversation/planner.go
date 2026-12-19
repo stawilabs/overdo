@@ -223,7 +223,8 @@ func (p *Planner) load(ctx context.Context, goalID string) (*models.Goal, []*mod
 		return nil, nil, err
 	}
 	rows, err := p.Checkins.ListByGoal(ctx, goal.UserID, goalID)
-	return goal, rows, err
+	// Work on the calendar goes on whatever becomes of the goal.
+	return goal, slices.DeleteFunc(rows, func(c *models.Checkin) bool { return c.Kind == models.CheckinCalendar }), err
 }
 
 // planGoal makes one pass and reports whether it scheduled anything. It reads

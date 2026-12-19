@@ -39,7 +39,6 @@ func (w *bookingWorker) tellConnected(ctx context.Context, linkID string) error 
 	if err != nil {
 		return err
 	}
-	ctx = actAs(ctx, link.UserID, link.TenantID, link.PartitionID)
 	connection, err := w.Calendar.LinkOutcome(ctx, link)
 	if err != nil || connection == nil {
 		return err

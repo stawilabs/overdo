@@ -420,7 +420,11 @@ func TestEveryRequestIsLimited(t *testing.T) {
 	require.Len(t, f.got, 1, "a redirect would be a request of its own")
 
 	shut := errors.New("not now")
-	refuse := WithGate(t.Context(), "alice", func(context.Context) (func(time.Time, time.Duration), error) { return nil, shut })
+	refuse := WithGate(
+		t.Context(),
+		"alice",
+		func(context.Context) (func(time.Time, time.Duration), error) { return nil, shut },
+	)
 	f.script(answer{status: 200, body: `{"access_token":"a"}`})
 	for _, p := range []Provider{g, m} {
 		require.ErrorIs(t, second(p.ExchangeCode(refuse, "c", "")), shut)

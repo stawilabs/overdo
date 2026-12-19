@@ -13,6 +13,14 @@ const (
 	CheckinReviewDue     = "review_due"
 	CheckinStalled       = "stalled_checkin"
 	CheckinResumeGoal    = "resume_goal"
+	// CheckinCalendar is work on a calendar that waits to be done. Nothing is said.
+	CheckinCalendar = "calendar"
+)
+
+// Slots of calendar work, which say what its GoalID is the id of.
+const (
+	CalendarSlotGoal = "goal"
+	CalendarSlotLink = "link"
 )
 
 // Check-in statuses.
@@ -22,6 +30,11 @@ const (
 	CheckinCancelled = "cancelled"
 	// CheckinMissed is a block start that came too late to be said.
 	CheckinMissed = "missed"
+
+	// CheckinQueued and CheckinWorking are for calendar work: its message is on the
+	// queue, or is being worked on. It is cancelled once it is done.
+	CheckinQueued  = "queued"
+	CheckinWorking = "working"
 )
 
 // Ingest statuses: whether Trustage has the timer of a check-in's version.

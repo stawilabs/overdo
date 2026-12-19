@@ -86,6 +86,18 @@ func (b *booker) book(goalID string) *business.Booking {
 	return booking
 }
 
+// taken returns what is on the calendar queue, which a worker has dealt with then.
+func (b *booker) taken() []business.CalendarOp {
+	b.t.Helper()
+	ops := b.queue.take()
+	for _, op := range ops {
+		work, err := b.repos.CalendarWork.Begin(b.ctx, op.Work(), time.Now())
+		require.NoError(b.t, err)
+		require.NoError(b.t, b.repos.CalendarWork.End(b.ctx, work))
+	}
+	return ops
+}
+
 // events returns how many events of a type the goal has.
 func (b *booker) count(goalID, eventType string) int {
 	b.t.Helper()
@@ -124,9 +136,9 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 		require.NoError(t, err)
 		require.Len(t, upcoming, 1)
 
-		b.queue.take()
+		b.taken()
 		require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", "plans changed"))
-		require.Equal(t, []business.CalendarOp{{UserID: "alice", GoalID: id}}, b.queue.take())
+		require.Equal(t, []business.CalendarOp{{UserID: "alice", GoalID: id}}, b.taken())
 		require.Nil(t, b.book(id))
 		require.Empty(t, b.google.live(), "the calendar block is removed")
 		upcoming, err = b.cal.ListUpcoming(ctx, "alice", 10)
@@ -138,7 +150,7 @@ func (s *Suite) TestCalendarConnectScheduleCancel() {
 		require.True(t, repository.IsNotFound(err))
 		id, _ = b.goal("Swim")
 		require.Equal(t, business.SchedulingNone, b.accept(id, tomorrow(11, 0)).Scheduling)
-		require.Empty(t, b.queue.take())
+		require.Empty(t, b.taken())
 		require.Nil(t, b.book(id))
 	})
 }
@@ -163,7 +175,7 @@ func (s *Suite) TestAcceptEnqueuesExactSlot() {
 		require.Equal(t, business.SchedulingPending, result.Scheduling)
 		require.Equal(t, []business.CalendarOp{want}, e.queue.take(), "an accept that did not get that far queues it")
 		require.Equal(t, business.SchedulingPending, b.accept(id, at).Scheduling)
-		require.Len(t, e.queue.take(), 1, "and so does one over REST, without a turn")
+		require.Empty(t, e.queue.take(), "one message for it is enough")
 		require.Equal(t, 1, b.count(id, models.EventTaskAccepted))
 
 		var wg sync.WaitGroup
@@ -236,9 +248,9 @@ func (s *Suite) TestEndedStepsLeaveTheCalendar() {
 			b.accept(id, tomorrow(10, 0))
 			require.Empty(t, b.book(id).Reason, name)
 			require.Len(t, b.google.live(), 2)
-			b.queue.take()
+			b.taken()
 			require.NoError(t, end(id), name)
-			require.Len(t, b.queue.take(), 1, name)
+			require.Len(t, b.taken(), 1, name)
 			require.Nil(t, b.book(id))
 			require.Len(t, b.google.live(), 1, name)
 			require.Equal(t, models.CalendarStatusCancelled, b.entries(id)[0].Status)
@@ -381,9 +393,9 @@ func (s *Suite) TestAcceptingAgainAfterAFailure() {
 
 		b.google.revoked = false
 		authorize(t, b.cal)
-		b.queue.take()
+		b.taken()
 		require.Equal(t, business.SchedulingPending, b.accept(id, at).Scheduling)
-		require.Len(t, b.queue.take(), 1)
+		require.Len(t, b.taken(), 1)
 		require.Equal(t, 2, b.count(id, models.EventTaskAccepted))
 		b.accept(id, at)
 		require.Equal(t, 2, b.count(id, models.EventTaskAccepted), "this one is still to be booked")
@@ -540,7 +552,7 @@ func (s *Suite) TestStepEndsWhileItIsBooked() {
 		b := e.booker(ctx, t)
 		id, _ := b.goal("Write")
 		b.accept(id, tomorrow(10, 0))
-		b.queue.take()
+		b.taken()
 		rejected := false
 		var rejectErr, busyErr error
 		b.google.answer = func(method, path string) *http.Response {
@@ -555,7 +567,7 @@ func (s *Suite) TestStepEndsWhileItIsBooked() {
 		require.True(t, rejected)
 		require.NoError(t, rejectErr)
 		require.ErrorIs(t, busyErr, business.ErrBookingBusy)
-		require.Len(t, b.queue.take(), 1, "so the removal is queued")
+		require.Len(t, b.taken(), 1, "so the removal is queued")
 		require.Nil(t, b.book(id))
 		require.Empty(t, b.google.live())
 	})
@@ -871,7 +883,7 @@ func (s *Suite) TestMissedCalendarWorkIsFound() {
 		_, err = e.coach.AcceptProposal(ctx, "bob", other.GetID(), "", 0, &at)
 		require.NoError(t, err)
 
-		b.queue.take()
+		b.taken()
 		now := time.Now()
 		n, err := b.cal.SyncMissed(ctx, now.Add(-2*time.Hour), now.Add(-time.Minute), 100)
 		require.NoError(t, err)
@@ -881,7 +893,7 @@ func (s *Suite) TestMissedCalendarWorkIsFound() {
 		require.EqualValues(t, 2, n)
 		require.ElementsMatch(t, []business.CalendarOp{
 			{UserID: "alice", GoalID: missed}, {UserID: "alice", GoalID: ended},
-		}, b.queue.take())
+		}, b.taken())
 	})
 }
 
