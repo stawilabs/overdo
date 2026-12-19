@@ -166,8 +166,8 @@ in the same tenancy, or goals made over REST and in conversation would not see e
   greenfield seed). Both routes are created in that tenant and partition. Overdo's bot identity (`bot_overdo`) is an
   internal account in the platform's root partition, the only kind of account the platform allows here, like those of
   the other integrations. Its grants cover the Stawi partition only, but its token is more powerful than one of that
-  partition's own accounts would be. So
-  bot rooms sit beside the person's other rooms and every inbound notification carries that tenancy in its headers.
+  partition's own accounts would be. Bot
+  rooms sit beside the person's other rooms and every inbound notification carries that tenancy in its headers.
 - Overdo runs each turn under claims built from those tenancy headers plus the sender's profile id as subject. It
   accepts only tenancies listed in `CONVERSATION_PARTITIONS` (launch: the Stawi partition) and drops others.
 - Check-in fires and ingests use the tenancy stored on the check-in row, never the Trustage token's.
