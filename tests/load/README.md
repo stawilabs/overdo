@@ -30,7 +30,7 @@ on a port of its own choice on 127.0.0.1, at `/metrics`; Frame opens two such po
 
 - `seed` makes people `-from` to `-from` + `-people`.
 - `talk` sends messages at each of `-rates` a minute for `-step`, at fixed times whether or not the service keeps up. Each
-  person says "yes" to their step, then "status", "help" and "status", which take no model. With `-model-share`, that part
+  person says "yes" to their step, then "status", "help" and "status", which take no model; they start one after the other, so these are mixed for most of the step. With `-model-share`, that part
   of the messages comes from other people and needs one model call of `-model-takes`. The queue gets `-repeats` of them
   twice. People can be used once: the program prints the number of the next one.
 - `fire` has one check-in of each person fired, all put on the job queue at once.

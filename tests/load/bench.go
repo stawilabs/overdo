@@ -210,16 +210,21 @@ func (b *bench) seed(ctx context.Context) error {
 	return nil
 }
 
-// plan returns the messages of a step: each person says yes, and then asks three
-// times, a quarter of the step apart. Those of other people need the model.
+// plan returns the messages of a step, with the number of people it takes. Each person
+// says yes and then asks three times. They start one after the other, so that what they
+// say is mixed for most of the step. Those of other people need the model.
 func (b *bench) plan(first, rate int) ([]*message, int) {
 	total := int(float64(rate) * b.step.Minutes())
 	withModel := int(float64(total) * b.modelShare)
 	quick := (total - withModel) / turnsEach
+	says := [turnsEach]string{"yes", "status", "help", "status"}
+	apart := max(1, quick/turnsEach) // how many others start between two messages of a person
 	var messages []*message
-	for _, text := range []string{"yes", "status", "help", "status"} {
-		for n := range quick {
-			messages = append(messages, &message{id: xid.New().String(), person: person(first + n), text: text})
+	for at := range quick + turnsEach*apart {
+		for turn, text := range says {
+			if n := at - turn*apart; n >= 0 && n < quick {
+				messages = append(messages, &message{id: xid.New().String(), person: person(first + n), text: text})
+			}
 		}
 	}
 	others := (withModel + turnsEach - 1) / turnsEach
