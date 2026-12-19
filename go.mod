@@ -10,6 +10,7 @@ require (
 	github.com/antinvestor/common/v3 v3.2.0
 	github.com/antinvestor/service-trustage v0.6.5
 	github.com/jackc/pgx/v5 v5.13.0
+	github.com/nats-io/nats.go v1.56.0
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/pitabwire/frame/v3 v3.0.9
 	github.com/pitabwire/util v0.9.1
@@ -95,7 +96,6 @@ require (
 	github.com/moby/sys/userns v0.2.1 // indirect
 	github.com/moby/term v0.5.2 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/nats-io/nats.go v1.56.0 // indirect
 	github.com/nats-io/nkeys v0.4.17 // indirect
 	github.com/nats-io/nuid v1.0.1 // indirect
 	github.com/nicksnyder/go-i18n/v2 v2.7.0 // indirect
