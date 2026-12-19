@@ -369,6 +369,41 @@ func (s *Suite) TestRevokedConnection() {
 	})
 }
 
+// Agreeing to the same time again, after it could not be booked, is a new agreement.
+func (s *Suite) TestAcceptingAgainAfterAFailure() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		at := tomorrow(10, 0)
+		id, _ := b.goal("Write")
+		b.accept(id, at)
+		b.google.revoked = true
+		require.Equal(t, models.ReasonDisconnected, b.book(id).Reason)
+
+		b.google.revoked = false
+		authorize(t, b.cal)
+		b.queue.take()
+		require.Equal(t, business.SchedulingPending, b.accept(id, at).Scheduling)
+		require.Len(t, b.queue.take(), 1)
+		require.Equal(t, 2, b.count(id, models.EventTaskAccepted))
+		b.accept(id, at)
+		require.Equal(t, 2, b.count(id, models.EventTaskAccepted), "this one is still to be booked")
+		require.Empty(t, b.book(id).Reason)
+		require.Len(t, b.google.live(), 1)
+		b.accept(id, at)
+		require.Equal(t, 2, b.count(id, models.EventTaskAccepted), "and is booked now")
+
+		// Also without naming the time once more.
+		b.google.live()[0].Removed = true
+		entry := b.entries(id)[0]
+		entry.Status, entry.Reason = models.CalendarStatusFailed, models.ReasonRemoved
+		require.NoError(t, e.repos.CalendarEntry.Save(ctx, entry))
+		_, err := b.coach.AcceptProposal(ctx, "alice", id, "", 0, nil)
+		require.NoError(t, err)
+		require.Empty(t, b.book(id).Reason)
+		require.Len(t, b.google.live(), 1)
+	})
+}
+
 // The person is told that the connection is over also when that comes out while an
 // event is removed.
 func (s *Suite) TestRevokedWhileRemoving() {

@@ -35,6 +35,9 @@ type WorkScheduler interface {
 	// Enqueue has op carried out later, and reports false when the person has no
 	// calendar connected. Repeating it has no further effect.
 	Enqueue(ctx context.Context, op CalendarOp) (bool, error)
+	// NotBooked reports whether booking what was agreed with the event acceptedID was
+	// given up.
+	NotBooked(ctx context.Context, goalID, acceptedID string) (bool, error)
 }
 
 // CoachInput assembles all context for the LLM.
@@ -239,7 +242,8 @@ func (s *CoachService) replayedProposal(ctx context.Context, userID, goalID stri
 // that was answered: if another is open by now it returns ErrProposalChanged
 // and changes nothing. An agreed time goes into the user's calendar, if they have
 // one connected. Accepting an accepted proposal again changes only what is given
-// and different: the time or the duration.
+// and different: the time or the duration. When the agreed time could not be booked,
+// it is agreed on anew.
 func (s *CoachService) AcceptProposal(
 	ctx context.Context,
 	userID, goalID, taskEventID string,
@@ -287,8 +291,11 @@ func (s *CoachService) AcceptProposal(
 		DurationMinutes: cmp.Or(decodeProposal(task.Proposal).EstimatedMinutes, minEstimateMinutes),
 	}, false
 	if task.Accepted {
-		_, earlier = lastAccepted(allEvents, task.Proposal)
-		known = true
+		var last *models.Event
+		last, earlier = lastAccepted(allEvents, task.Proposal)
+		if known, err = s.stands(ctx, last, &earlier); err != nil {
+			return nil, err
+		}
 	}
 	if accepted.DurationMinutes == 0 {
 		accepted.DurationMinutes = earlier.DurationMinutes
@@ -305,6 +312,19 @@ func (s *CoachService) AcceptProposal(
 	return s.schedule(ctx, userID, goalID, &accepted)
 }
 
+// stands reports whether accepting the same again adds nothing to the event last.
+func (s *CoachService) stands(
+	ctx context.Context,
+	last *models.Event,
+	accepted *models.TaskAcceptedPayload,
+) (bool, error) {
+	if last == nil || s.scheduler == nil || accepted.ScheduledAt == nil || !accepted.ScheduledAt.After(time.Now()) {
+		return true, nil
+	}
+	notBooked, err := s.scheduler.NotBooked(ctx, last.GoalID, last.GetID())
+	return !notBooked, err
+}
+
 // schedule has the time that was accepted booked, also when that was done before:
 // whoever did may not have got this far.
 func (s *CoachService) schedule(
@@ -315,7 +335,7 @@ func (s *CoachService) schedule(
 	result := &AcceptResult{
 		TaskEventID: accepted.TaskEventID, ScheduledAt: accepted.ScheduledAt, Scheduling: SchedulingNone,
 	}
-	if s.scheduler == nil || accepted.ScheduledAt == nil {
+	if s.scheduler == nil || accepted.ScheduledAt == nil || !accepted.ScheduledAt.After(time.Now()) {
 		return result, nil
 	}
 	queued, err := s.scheduler.Enqueue(ctx, CalendarOp{

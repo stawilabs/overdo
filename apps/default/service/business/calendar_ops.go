@@ -67,6 +67,14 @@ func (s *CalendarService) Enqueue(ctx context.Context, op CalendarOp) (bool, err
 	return true, s.Requeue(ctx, op)
 }
 
+// NotBooked implements WorkScheduler.
+func (s *CalendarService) NotBooked(ctx context.Context, goalID, acceptedID string) (bool, error) {
+	entries, err := s.Entries.ListByGoal(ctx, goalID)
+	return slices.ContainsFunc(entries, func(e *models.CalendarEntry) bool {
+		return e.Status == models.CalendarStatusFailed && e.AcceptedEventID == acceptedID
+	}), err
+}
+
 // Requeue is Enqueue without looking for a connection.
 func (s *CalendarService) Requeue(ctx context.Context, op CalendarOp) error {
 	if err := s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
