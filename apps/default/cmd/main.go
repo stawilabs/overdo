@@ -8,6 +8,7 @@ import (
 	"os"
 	"slices"
 	"time"
+	_ "time/tzdata" // the image has no timezone database
 
 	"github.com/pitabwire/frame/v3"
 	"github.com/pitabwire/frame/v3/client"
