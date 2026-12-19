@@ -122,11 +122,10 @@ Overdo itself retries a message for about 30 seconds, which covers short problem
 after 5 minutes, then 15, then every hour, for as long as it takes, so a longer outage loses no message and no reply.
 NATS takes `ack_wait` from the first `consumer_backoff` step. In staging and production a `nats://` URI is refused
 unless it has `jetstream=true`, explicit acks (the default), a `consumer_durable_name`, `consumer_backoff` steps of 5
-minutes or more, and `consumer_max_deliver=-1`.
-Every queue also needs `receive_batch_max_batch_size=1` and `receive_batch_max_handlers=1`, which nothing checks. The
-driver holds a batch back until it is full or five minutes are over, unless nothing was left in the queue. A batch that
-may grow stops the queue when it asks for more than `consumer_max_ack_pending`, and with several replicas it leaves
-messages lying when another replica took the rest.
+minutes or more, `consumer_max_deliver=-1`, `receive_batch_max_batch_size=1` and `receive_batch_max_handlers=1`.
+The last two keep messages from being held back. Without them, the driver holds a batch until it is full or five minutes
+are over, unless nothing was left in the queue. A batch that may grow stops the queue when it asks for more than
+`consumer_max_ack_pending`, and with several replicas it leaves messages lying when another replica took the rest.
 
 Each person's messages are worked on one at a time. If one is cut short, the person's next message finishes it first, up to
 10 minutes later.
@@ -220,7 +219,7 @@ Frame exports them when a metrics exporter is configured (`OTEL_METRICS_EXPORTER
 | `overdo_checkins_total` | `kind`, `result` | Timers that were `scheduled`, and what became of those that fired. `failed` is one try |
 | `overdo_checkin_ingest_failures_total` | | Deliveries that could not be handed to Trustage |
 | `overdo_maintenance_runs_total` | `result` success, failure, out_of_time | Maintenance passes |
-| `overdo_retention_backlog` | `step` | What the last pass left |
+| `overdo_retention_backlog` | `step` | What the last pass left to do: `republish` check-ins that did not reach Trustage, `rearm` those whose timer never fired, `replan` goals, `requeue` calendar work that was left behind, `delete` what is past its retention. `calendar`, goals whose calendar was not told, is always 0: the next run looks again |
 | `overdo_calendar_ops_total` | `provider`, `outcome` | Bookings and removals: `booked`, `cancelled`, why not, or `throttled` and `error`, which are tried again |
 | `overdo_calendar_throttled_total` | `provider` | Requests the provider answered with "not now" |
 | `overdo_calendar_breaker_open` | `provider` | 1 while the replica holds back its calls, as of its last one |

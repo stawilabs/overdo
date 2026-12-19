@@ -108,7 +108,8 @@ func TestValidateConversations(t *testing.T) {
 }
 
 const durableURI = "nats://svc:secret@nats:4222?jetstream=true&subject=in&stream_name=IN" +
-	"&consumer_durable_name=overdo&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1"
+	"&consumer_durable_name=overdo&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1" +
+	"&receive_batch_max_batch_size=1&receive_batch_max_handlers=1"
 
 // Replies and check-ins must survive an outage of any length, so a queue has to
 // keep the message and wait between deliveries.
@@ -136,6 +137,10 @@ func TestDeployedQueuesKeepMessages(t *testing.T) {
 		"a limit":          {"max_deliver=-1", "max_deliver=10", "consumer_max_deliver=-1"},
 		"acks for all":     {"&consumer_max", "&consumer_ack_policy=all&consumer_max", "explicit"},
 		"no acks":          {"&consumer_max", "&consumer_ack_policy=none&consumer_max", "explicit"},
+		"default batch":    {"&receive_batch_max_batch_size=1", "", "receive_batch_max_batch_size=1"},
+		"a batch":          {"max_batch_size=1", "max_batch_size=10", "receive_batch_max_batch_size=1"},
+		"default handlers": {"&receive_batch_max_handlers=1", "", "receive_batch_max_handlers=1"},
+		"more handlers":    {"max_handlers=1", "max_handlers=2", "receive_batch_max_handlers=1"},
 		"unreadable":       {"nats:4222", "nats:42 22", "not a valid URI"},
 	} {
 		t.Run(name, func(t *testing.T) {

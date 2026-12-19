@@ -403,8 +403,9 @@ func (c *Config) validateQueue(name, uri string, minBackoff time.Duration) []err
 
 // validateNATS checks that the consumer uri describes loses no message:
 // it outlives a restart, waits between deliveries, and never gives up. NATS
-// defaults to none of the first two. Errors leave out the URI, which may hold a
-// password.
+// defaults to none of the first two. It also checks that messages come one by one:
+// the driver holds a batch back until it is full or minutes are over. Errors leave
+// out the URI, which may hold a password.
 func validateNATS(name, uri string, minBackoff time.Duration) []error {
 	u, err := url.Parse(uri)
 	if err != nil {
@@ -433,6 +434,11 @@ func validateNATS(name, uri string, minBackoff time.Duration) []error {
 	}
 	if q.Get("consumer_max_deliver") != "-1" {
 		errs = append(errs, errors.New(name+" needs consumer_max_deliver=-1, so that no message is given up"))
+	}
+	for _, limit := range []string{"receive_batch_max_batch_size", "receive_batch_max_handlers"} {
+		if q.Get(limit) != "1" {
+			errs = append(errs, errors.New(name+" needs "+limit+"=1, so that no message is held back for minutes"))
+		}
 	}
 	return errs
 }
