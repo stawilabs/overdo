@@ -157,9 +157,15 @@ func WorkingWindows(prefs *models.UserPreferences, now time.Time, days int) ([]c
 
 // NextWindowStart returns when a block of the given length can next start in the
 // user's working windows: today, after the lead time that WorkingWindows leaves,
-// when it still ends in the window, or else when the next one opens. It reports
-// false when their preferences leave no working window in the coming week.
-func NextWindowStart(prefs *models.UserPreferences, now time.Time, length time.Duration) (time.Time, bool) {
+// when it still ends in the window, or else when the next one opens, but not while
+// something in busy goes on. It reports false when their preferences leave no working
+// window in the coming week.
+func NextWindowStart(
+	prefs *models.UserPreferences,
+	now time.Time,
+	length time.Duration,
+	busy []calendar.TimeSlot,
+) (time.Time, bool) {
 	windows, err := WorkingWindows(prefs, now, daysPerWeek)
 	if err != nil {
 		return time.Time{}, false
@@ -169,9 +175,15 @@ func NextWindowStart(prefs *models.UserPreferences, now time.Time, length time.D
 		return time.Time{}, false
 	}
 	for _, w := range windows {
+		if slot, ok := calendar.FirstFreeSlot([]calendar.TimeSlot{w}, busy, length); ok {
+			return slot.Start, true
+		}
 		// No window is longer than one from its opening, so that will do for any block.
 		opening := w.Start.Hour() == hour && w.Start.Minute() == minute
-		if opening || !w.Start.Add(length).After(w.End) {
+		taken := slices.ContainsFunc(busy, func(b calendar.TimeSlot) bool {
+			return b.Start.Before(w.Start.Add(length)) && b.End.After(w.Start)
+		})
+		if opening && !taken {
 			return w.Start, true
 		}
 	}

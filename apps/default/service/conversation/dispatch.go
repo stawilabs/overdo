@@ -31,6 +31,12 @@ type plan struct {
 	// the message was read: what a "yes" or "no" answers. Empty when none was.
 	TaskID string     `json:"task_id,omitempty"`
 	At     *time.Time `json:"at,omitempty"`
+	// OwnTime marks that the person named At themselves.
+	OwnTime bool `json:"own_time,omitempty"`
+	// Sure marks that the goal may be ended without asking; after a yes to that, Seen
+	// is the last thing that had happened to the goal when it was asked.
+	Sure bool   `json:"sure,omitempty"`
+	Seen string `json:"seen,omitempty"`
 	// Text is the message, kept so that the turn can be finished without it.
 	Text string `json:"text,omitempty"`
 	// Model marks that the model read the message or thought of the answer.
@@ -78,10 +84,15 @@ func (p *plan) stillAbout(awaiting, text string) *outcome {
 // to be asked first.
 func resolve(r *request, state *models.ConversationState, in *business.Intent) *plan {
 	p := &plan{Intent: *in, Until: in.Until, Awaiting: state.Awaiting}
+	if p.answersEnding(r, state) {
+		return p
+	}
 	p.pickGoal(r, state)
-	if p.GoalID != "" && p.GoalID == state.FocusGoalID {
+	asked := state.Awaiting == awaitingComplete || state.Awaiting == awaitingAbandon
+	if p.GoalID != "" && p.GoalID == state.FocusGoalID && !asked {
 		p.TaskID, p.At = state.OfferedTaskID, state.OfferedAt
 	}
+	p.pickTime(r, state)
 	return p
 }
 
@@ -103,6 +114,8 @@ func (p *plan) pickGoal(r *request, state *models.ConversationState) {
 		p.InFocus = p.GoalID == state.FocusGoalID
 	case business.IntentResume:
 		p.pickPausedGoal(r)
+	case business.IntentCompleteGoal, business.IntentAbandonGoal:
+		p.pickGoalToEnd(r, state)
 	default:
 		if r.goal(state.FocusGoalID) != nil {
 			p.GoalID = state.FocusGoalID
@@ -194,8 +207,7 @@ func (h *inboundHandler) dispatch(ctx context.Context, r *request) (*outcome, er
 	case business.IntentPropose:
 		return h.propose(ctx, r)
 	case business.IntentEncourage:
-		text, err := h.Coach.GetEncouragement(ctx, r.userID, p.GoalID)
-		return say(text), err
+		return h.encourage(ctx, r)
 	case business.IntentReviewAnswer:
 		return h.review(ctx, r)
 	case business.IntentStatus:
@@ -204,6 +216,8 @@ func (h *inboundHandler) dispatch(ctx context.Context, r *request) (*outcome, er
 		return h.pause(ctx, r)
 	case business.IntentResume:
 		return h.resume(ctx, r)
+	case business.IntentCompleteGoal, business.IntentAbandonGoal:
+		return h.endGoal(ctx, r)
 	case business.IntentStop:
 		return say(stoppedText), h.Conversations.SetStatus(ctx, r.userID, models.ConversationStopped, nil)
 	case business.IntentSetTimezone:
@@ -272,6 +286,11 @@ func (h *inboundHandler) createGoal(ctx context.Context, r *request) (*outcome, 
 	}
 }
 
+func (h *inboundHandler) encourage(ctx context.Context, r *request) (*outcome, error) {
+	text, err := h.Coach.GetEncouragement(ctx, r.userID, r.plan.GoalID)
+	return say(text), err
+}
+
 func (h *inboundHandler) propose(ctx context.Context, r *request) (*outcome, error) {
 	proposal, err := h.Coach.ProposeNextAction(ctx, r.userID, r.plan.GoalID, r.text)
 	if err != nil {
@@ -292,7 +311,8 @@ func (h *inboundHandler) propose(ctx context.Context, r *request) (*outcome, err
 	return out, nil
 }
 
-// accept agrees to the step that was offered, at the time that was offered.
+// accept agrees to the step that was offered, at the time that was offered or that the
+// person named instead.
 func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, error) {
 	p := r.plan
 	if p.TaskID == "" {
@@ -303,8 +323,10 @@ func (h *inboundHandler) accept(ctx context.Context, r *request) (*outcome, erro
 	case errors.Is(err, business.ErrProposalChanged):
 		return h.offerCurrent(ctx, r, sameStepLead)
 	case errors.Is(err, business.ErrTimePassed):
+		p.OwnTime = false
 		return h.offerCurrent(ctx, r, "That time has gone by. Still up for this? ")
 	case errors.Is(err, business.ErrTooFarAhead):
+		p.OwnTime = false
 		lead := fmt.Sprintf("I can plan up to %d days ahead. Until then: ", business.MaxDaysAhead)
 		return h.offerCurrent(ctx, r, lead)
 	case err != nil:
@@ -329,6 +351,9 @@ func (h *inboundHandler) reject(ctx context.Context, r *request) (*outcome, erro
 	p := r.plan
 	if p.TaskID == "" {
 		return h.offerCurrent(ctx, r, sameStepLead)
+	}
+	if p.Awaiting == awaitingTime {
+		return p.stillAbout("", leftAsItWasText), nil
 	}
 	if p.Awaiting == awaitingSlot {
 		// That was about the time, not about the step.
@@ -614,7 +639,12 @@ func smalltalk(r *request) *outcome {
 // as far as the calendar can tell soon enough; without one, the next at which the
 // step fits the person's working hours. It is nil when their timezone is unknown,
 // since any time would then be a guess.
-func (h *inboundHandler) suggestTime(ctx context.Context, r *request, minutes int) (*time.Time, string) {
+func (h *inboundHandler) suggestTime(
+	ctx context.Context,
+	r *request,
+	goalID string,
+	minutes int,
+) (*time.Time, string) {
 	if !timezoneKnown(r.conv, r.prefs) {
 		return nil, ""
 	}
@@ -632,7 +662,11 @@ func (h *inboundHandler) suggestTime(ctx context.Context, r *request, minutes in
 			return at, ""
 		}
 	}
-	at, ok := business.NextWindowStart(r.prefs, r.now, time.Duration(minutes)*time.Minute)
+	others, err := h.Planner.otherBlocks(ctx, r.userID, goalID)
+	if err != nil {
+		util.Log(ctx).WithError(err).Warn("suggesting a time without looking at other goals")
+	}
+	at, ok := business.NextWindowStart(r.prefs, r.now, time.Duration(minutes)*time.Minute, others)
 	if !ok {
 		return nil, note
 	}
@@ -646,9 +680,17 @@ func (h *inboundHandler) offer(
 	goalID, taskID, lead, action string,
 	minutes int,
 ) *outcome {
-	at, note := h.suggestTime(ctx, r, minutes)
+	var at *time.Time
+	var note, ask string
+	if r.plan.OwnTime {
+		at = r.plan.At
+		ask = capitalize(r.when(*at)) + " — shall I hold it?"
+	} else {
+		at, note = h.suggestTime(ctx, r, goalID, minutes)
+		ask = r.askText(at)
+	}
 	return &outcome{
-		text: note + lead + stepText(action, minutes) + ".\n" + r.askText(at),
+		text: note + lead + stepText(action, minutes) + ".\n" + ask,
 		next: &focus{goalID: goalID, awaiting: awaitingAccept, taskID: taskID, offeredAt: at},
 	}
 }

@@ -32,6 +32,9 @@ type CheckinRepository interface {
 	Get(ctx context.Context, id string) (*models.Checkin, error)
 	// ListByGoal returns all of the goal's check-ins, whatever their status.
 	ListByGoal(ctx context.Context, userID, goalID string) ([]*models.Checkin, error)
+	// GoalsWithBlocks returns the ids of the user's goals with a block that starts
+	// after from and is still to come or was announced.
+	GoalsWithBlocks(ctx context.Context, userID string, from time.Time) ([]string, error)
 	// MarkIngested records that Trustage has the timer of version. It is a
 	// no-op when the check-in has moved on.
 	MarkIngested(ctx context.Context, id string, version uint) error
@@ -153,6 +156,18 @@ func (r *checkinRepository) ListByGoal(ctx context.Context, userID, goalID strin
 		return nil, fmt.Errorf("list check-ins: %w", err)
 	}
 	return rows, nil
+}
+
+func (r *checkinRepository) GoalsWithBlocks(ctx context.Context, userID string, from time.Time) ([]string, error) {
+	var goals []string
+	err := r.Pool().DB(ctx, false).Table(models.Checkin{}.TableName()).
+		Where("user_id = ? AND kind = ? AND agreed_at > ? AND deleted_at IS NULL", userID, models.CheckinBlockStart, from).
+		Where("status IN ?", []string{models.CheckinScheduled, models.CheckinSent}).
+		Distinct().Pluck("goal_id", &goals).Error
+	if err != nil {
+		return nil, fmt.Errorf("find agreed blocks: %w", err)
+	}
+	return goals, nil
 }
 
 func (r *checkinRepository) MarkIngested(ctx context.Context, id string, version uint) error {

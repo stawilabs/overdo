@@ -258,7 +258,7 @@ func (r *request) bookingText(b *business.Booking) (string, *focus) {
 	case models.ReasonTooLate:
 		return "I couldn't get the block for " + r.when(b.Start) + " into your calendar in time. Our plan stands.", nil
 	case models.ReasonSlotTaken:
-		problem = "That time just filled up"
+		problem = "That time is already taken in your calendar"
 	case models.ReasonDayFull:
 		problem = "That day already has as many Overdo blocks in your calendar as I add"
 	case models.ReasonOutsideHours:

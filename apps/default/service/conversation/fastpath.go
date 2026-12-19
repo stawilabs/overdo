@@ -18,6 +18,11 @@ const (
 	// finish the task.
 	awaitingMinutesOpen = "minutes_open"
 	awaitingGoal        = "goal"
+	// awaitingTime waits for the time of a step, as the one that was named is not clear.
+	awaitingTime = "time"
+	// awaitingComplete and awaitingAbandon wait for a yes to ending a goal.
+	awaitingComplete = "complete"
+	awaitingAbandon  = "abandon"
 )
 
 var (
@@ -67,7 +72,8 @@ func FastPath(text, awaiting string) (business.Intent, bool) {
 		return fast(business.IntentDisconnectCalendar), true
 	}
 
-	if awaiting == awaitingAccept || awaiting == awaitingSlot {
+	switch awaiting {
+	case awaitingAccept, awaitingSlot, awaitingComplete, awaitingAbandon:
 		switch {
 		case yesWords[t]:
 			return fast(business.IntentAccept), true

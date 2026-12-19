@@ -252,7 +252,7 @@ func (s *InboundSuite) TestTakenSlotIsAskedAbout() {
 		require.Contains(t, e.say("alice", "next"), "Today 12:15 works")
 		e.say("alice", "yes")
 		e.google.busy = []calendar.TimeSlot{{Start: e.now, End: e.now.Add(2 * time.Hour)}}
-		require.Equal(t, "That time just filled up — how about today 14:00?", e.told().text)
+		require.Equal(t, "That time is already taken in your calendar — how about today 14:00?", e.told().text)
 		require.Equal(t, "accept_slot", e.state().Awaiting)
 		require.Empty(t, e.google.events)
 
@@ -283,7 +283,7 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 			"Our plan stands. Say “connect my calendar” to link it again."},
 		{"unusable", "Your calendar didn't accept this, so it's not in there. Our plan stands. " +
 			"To link it again, or another one, say “connect my calendar”."},
-		{"no room", "That time just filled up, and I see no free time in the coming days. " +
+		{"no room", "That time is already taken in your calendar, and I see no free time in the coming days. " +
 			"Our plan stands, just not in your calendar."},
 		{"refused", "It's in your calendar for today 12:15: do the next thing, about 45 min."},
 		{"disconnected by them", ""},

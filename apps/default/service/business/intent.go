@@ -1,6 +1,7 @@
 package business
 
 import (
+	"cmp"
 	"math"
 	"strings"
 	"time"
@@ -14,6 +15,8 @@ const (
 	IntentLogSession         = "log_session"
 	IntentBlocked            = "blocked"
 	IntentPropose            = "propose"
+	IntentCompleteGoal       = "complete_goal"
+	IntentAbandonGoal        = "abandon_goal"
 	IntentEncourage          = "encourage"
 	IntentReviewAnswer       = "review_answer"
 	IntentStatus             = "status"
@@ -33,13 +36,18 @@ const (
 // ConfidenceThreshold is the confidence a write intent needs to be acted on.
 const ConfidenceThreshold = 0.6
 
+// completeThreshold is what completing a goal needs, which cannot be taken back.
+const completeThreshold = 0.8
+
 // Bounds on interpreted text beyond the business-service limits.
 const (
 	maxQuestionChars = 300
 	maxFieldChars    = 40
 	maxChannelChars  = 32
+	maxTimeChars     = 40
 	// UnclearQuestion asks again when the model gave no question of its own.
-	UnclearQuestion = "I want to be sure I got that right. Could you say it another way?"
+	UnclearQuestion  = "I want to be sure I got that right. Could you say it another way?"
+	completeQuestion = "Is the whole goal done, or a step of it?"
 )
 
 // intentKinds maps each kind to whether it changes anything (a write).
@@ -50,6 +58,8 @@ var intentKinds = map[string]bool{
 	IntentLogSession:         true,
 	IntentBlocked:            true,
 	IntentPropose:            true,
+	IntentCompleteGoal:       true,
+	IntentAbandonGoal:        true,
 	IntentEncourage:          false,
 	IntentReviewAnswer:       true,
 	IntentStatus:             false,
@@ -88,6 +98,9 @@ type Intent struct {
 	Field    string `json:"field"`
 	Timezone string `json:"timezone"`
 	Channel  string `json:"channel"`
+	// At is the time that someone who accepts names instead of the one proposed, as
+	// YYYY-MM-DDTHH:MM where they are, or any other text when it is not clear.
+	At string `json:"at,omitempty"`
 	// Question is what to ask the person when Kind is unclear.
 	Question   string     `json:"question"`
 	Minutes    int        `json:"minutes"`
@@ -164,6 +177,7 @@ func (in *Intent) Normalize(goals []GoalRef, now time.Time) *Intent {
 	out.Field = truncateRunes(strings.ToLower(strings.TrimSpace(out.Field)), maxFieldChars)
 	out.Channel = truncateRunes(strings.ToLower(strings.TrimSpace(out.Channel)), maxChannelChars)
 	out.Timezone = strings.TrimSpace(out.Timezone)
+	out.At = truncateRunes(strings.TrimSpace(out.At), maxTimeChars)
 	out.Minutes = min(max(out.Minutes, 0), MaxSessionMinutes)
 	out.GoalRef = resolveGoalRef(out.GoalRef, goals)
 	if out.Until != nil && !out.Until.After(now) {
@@ -171,6 +185,10 @@ func (in *Intent) Normalize(goals []GoalRef, now time.Time) *Intent {
 	}
 
 	switch out.Kind {
+	case IntentCompleteGoal:
+		if out.Confidence < completeThreshold {
+			return Unclear(cmp.Or(strings.TrimSpace(in.Question), completeQuestion))
+		}
 	case IntentCreateGoal:
 		if out.Title == "" {
 			return Unclear(in.Question)

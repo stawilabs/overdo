@@ -276,7 +276,9 @@ func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Tur
 		if err != nil {
 			return err
 		}
-		if sent > int64(h.InboundLimit) {
+		// Asking for silence is heard however much they wrote.
+		in, _ := FastPath(text, "")
+		if sent > int64(h.InboundLimit) && in.Kind != business.IntentStop {
 			return h.slowDown(ctx, hd, turn)
 		}
 	}

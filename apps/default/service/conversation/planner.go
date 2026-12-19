@@ -14,6 +14,7 @@ import (
 	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/apps/default/service/repository"
+	"stawi.org/overdo/pkg/calendar"
 )
 
 // CheckinQueue is the reference of the queue that hands check-ins to Trustage.
@@ -517,6 +518,28 @@ func latestBlock(events []*models.Event) (string, time.Time, time.Time) {
 		}
 	}
 	return "", time.Time{}, time.Time{}
+}
+
+// otherBlocks returns the blocks agreed for the person's other goals.
+func (p *Planner) otherBlocks(ctx context.Context, userID, goalID string) ([]calendar.TimeSlot, error) {
+	goals, err := p.Checkins.GoalsWithBlocks(ctx, userID, p.Now().Add(-business.MaxTaskMinutes*time.Minute))
+	if err != nil {
+		return nil, err
+	}
+	var blocks []calendar.TimeSlot
+	for _, other := range goals {
+		if other == goalID {
+			continue
+		}
+		events, listErr := p.Events.ListFromTasks(ctx, other)
+		if listErr != nil {
+			return blocks, listErr
+		}
+		if task, start, end := agreedBlock(events); task != "" {
+			blocks = append(blocks, calendar.TimeSlot{Start: start, End: end})
+		}
+	}
+	return blocks, nil
 }
 
 // agreedBlock returns the goal's accepted step and the block agreed for it.

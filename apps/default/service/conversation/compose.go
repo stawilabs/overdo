@@ -48,6 +48,10 @@ const (
 		"Our plan stands. Say “connect my calendar” to link it again."
 	calendarRefusedText = "Your calendar didn't accept this, so it's not in there. Our plan stands. " +
 		"To link it again, or another one, say “connect my calendar”."
+	askOtherTimeText    = "What day and time do you mean? Something like “tomorrow 15:00” is best."
+	pastTimeText        = "That time has gone by already. What day and time would suit you?"
+	askCityText         = "Which city are you in? Then I know what time that is for you."
+	leftAsItWasText     = "OK, I'll leave it as it was. " + askNextText
 	keepTimeText        = "OK, then I'll leave it out of your calendar. Our plan stands."
 	noCalendarText      = "Calendars aren't available here yet. We can still agree on times together: say “next”."
 	connectCalendarText = "Open this link in your browser to connect your calendar. " +
@@ -60,11 +64,12 @@ const (
 		"• “next” for the next step, then “yes” or “no”\n" +
 		"• “done 45” after a session, or what got in the way\n" +
 		"• “status” to see where you are\n" +
+		"• “I finished my thesis” or “give up on my thesis” when a goal is over\n" +
 		"• “pause” a goal, “stop” to silence me, “resume” to carry on"
 )
 
 var tooManyGoalsText = fmt.Sprintf("You have %d goals open, which is as many as I can hold. "+
-	"Let's move one of those forward instead: say “status” to see them.", business.MaxActiveGoalsPerUser)
+	"Tell me if one of them is finished, or which one to give up on. Say “status” to see them.", business.MaxActiveGoalsPerUser)
 
 // askText asks for a yes to a step, at the suggested time when there is one.
 func (r *request) askText(at *time.Time) string {
@@ -149,6 +154,25 @@ func pausedGoalText(title string) string {
 		return goalGoneText
 	}
 	return fmt.Sprintf("“%s” is paused. Say “resume” to pick it up again.", title)
+}
+
+// endGoalText asks whether to end a goal.
+func endGoalText(kind, title string) string {
+	if kind == business.IntentCompleteGoal {
+		return fmt.Sprintf("Is “%s” done, the whole goal?", title)
+	}
+	return fmt.Sprintf("Give up on “%s”? I'll stop asking about it, and it can't be reopened.", title)
+}
+
+func goalEndedText(kind string, d *business.GoalDashboard) string {
+	if kind == business.IntentAbandonGoal {
+		return fmt.Sprintf("OK, “%s” is closed. Tell me when there's something new you want to work on.", d.Goal.Title)
+	}
+	effort := ""
+	if n := d.Effort.WorkSessions; n > 1 {
+		effort = fmt.Sprintf(" You put %d sessions and %d min into it.", n, d.Effort.TotalTimeSpent)
+	}
+	return fmt.Sprintf("Congratulations! “%s” is done.%s Tell me when you have a new goal.", d.Goal.Title, effort)
 }
 
 func (r *request) goalPausedText(title string, until *time.Time) string {

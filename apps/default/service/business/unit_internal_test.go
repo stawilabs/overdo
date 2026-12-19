@@ -149,14 +149,14 @@ func TestNextWindowStart(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, ok := NextWindowStart(prefs, tt.now, time.Duration(tt.minutes)*time.Minute)
+			got, ok := NextWindowStart(prefs, tt.now, time.Duration(tt.minutes)*time.Minute, nil)
 			require.True(t, ok)
 			require.True(t, tt.want.Equal(got), "got %s", got)
 		})
 	}
 
 	prefs.WorkingDays = nil
-	_, ok := NextWindowStart(prefs, at(17, 6, 0), time.Hour)
+	_, ok := NextWindowStart(prefs, at(17, 6, 0), time.Hour, nil)
 	require.False(t, ok, "no working days, no suggestion")
 }
 

@@ -1,0 +1,90 @@
+package conversation
+
+import (
+	"context"
+
+	"stawi.org/overdo/apps/default/service/business"
+	"stawi.org/overdo/apps/default/service/models"
+)
+
+// answersEnding reads the answer to the question whether to end a goal, which is
+// about that goal only. It reports false when the message is about something else.
+func (p *plan) answersEnding(r *request, state *models.ConversationState) bool {
+	var kind string
+	switch state.Awaiting {
+	case awaitingComplete:
+		kind = business.IntentCompleteGoal
+	case awaitingAbandon:
+		kind = business.IntentAbandonGoal
+	default:
+		return false
+	}
+	in := p.Intent
+	if state.FocusGoalID == "" || in.At != "" || (in.GoalRef != "" && in.GoalRef != state.FocusGoalID) {
+		return false
+	}
+	switch in.Kind {
+	case business.IntentAccept, kind:
+		p.Intent.Kind, p.Sure, p.Seen = kind, true, state.OfferedTaskID
+	case business.IntentReject:
+		p.Ask, p.Awaiting = "OK, “"+r.title(state.FocusGoalID)+"” stays open. "+askNextText, ""
+	default:
+		return false
+	}
+	p.GoalID, p.InFocus = state.FocusGoalID, true
+	return true
+}
+
+// pickGoalToEnd chooses the goal the person named, or the only one there is, and
+// otherwise asks. The one being talked about need not be the one they mean.
+func (p *plan) pickGoalToEnd(r *request, state *models.ConversationState) {
+	switch {
+	case p.Intent.GoalRef != "":
+		p.GoalID, p.Sure = p.Intent.GoalRef, p.Intent.Kind == business.IntentCompleteGoal
+	case len(r.goals) == 0:
+		p.Ask = noGoalText
+	case len(r.goals) == 1:
+		p.GoalID = r.goals[0].GetID()
+	default:
+		p.Ask, p.Awaiting = whichGoalText(r.goals), awaitingGoal
+	}
+	p.InFocus = p.GoalID == state.FocusGoalID
+}
+
+// endGoal completes or gives up the plan's goal, which cannot be taken back. Unless
+// the plan is sure, and the goal is as it was when the person said yes, it asks first.
+func (h *inboundHandler) endGoal(ctx context.Context, r *request) (*outcome, error) {
+	p, kind := r.plan, r.plan.Intent.Kind
+	status, awaiting := models.GoalStatusCompleted, awaitingComplete
+	if kind == business.IntentAbandonGoal {
+		status, awaiting = models.GoalStatusAbandoned, awaitingAbandon
+	}
+	d, err := h.Coach.GetGoalDashboard(ctx, r.userID, p.GoalID)
+	if err != nil {
+		return nil, err
+	}
+	open := d.Goal.Status == models.GoalStatusActive || d.Goal.Status == models.GoalStatusPaused
+	switch {
+	case open:
+		last := ""
+		if n := len(d.RecentEvents); n > 0 {
+			last = d.RecentEvents[n-1].GetID()
+		}
+		if !p.Sure || (p.Seen != "" && p.Seen != last) {
+			return &outcome{
+				text: endGoalText(kind, d.Goal.Title),
+				next: &focus{goalID: p.GoalID, awaiting: awaiting, taskID: last},
+			}, nil
+		}
+	case d.Goal.Status != status: // otherwise an earlier try got this far
+		return say(goalGoneText), nil
+	}
+	if _, err = h.Goals.TransitionGoal(ctx, r.userID, p.GoalID, status, p.Intent.Reason); err != nil {
+		return nil, err
+	}
+	text := goalEndedText(kind, d)
+	if !p.InFocus {
+		return say(text), nil
+	}
+	return sayAbout("", "", text), nil
+}
