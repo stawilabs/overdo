@@ -25,8 +25,7 @@ const (
 	// page to a stored connection. After that the attempt is stopped.
 	connectPatience = 2 * time.Minute
 
-	secretBytes     = 32
-	maxAccountRunes = 100
+	secretBytes = 32
 )
 
 // ErrLinkUnusable means a link that connects a calendar is unknown, used or too
@@ -129,8 +128,7 @@ func (s *CalendarService) ClaimLink(ctx context.Context, state, secret string) (
 	return link, s.StartTokens.EndAll(ctx, link.UserID, now)
 }
 
-// ConnectLink exchanges code for the person that the claimed link is for, and
-// returns what the provider calls the calendar, or "" when it does not say.
+// ConnectLink exchanges code for the person that the claimed link is for.
 //
 // What tells the person is queued before anything is stored, so a connection without
 // a notice to come cannot exist, whatever happens to the browser or to this process.
@@ -138,13 +136,13 @@ func (s *CalendarService) ConnectLink(
 	ctx context.Context,
 	link *models.CalendarStartToken,
 	code string,
-) (string, error) {
+) error {
 	p, ok := s.Providers[link.Provider]
 	if !ok {
-		return "", ErrLinkUnusable
+		return ErrLinkUnusable
 	}
 	if err := s.Requeue(ctx, CalendarOp{UserID: link.UserID, LinkID: link.GetID()}); err != nil {
-		return "", err
+		return err
 	}
 	return s.connect(ctx, &models.OAuthToken{
 		UserID: link.UserID, Provider: link.Provider, ConnectID: link.GetID(),

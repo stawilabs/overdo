@@ -34,7 +34,7 @@ type OAuthTokenRepository interface {
 	// Prepare begins the attempt connectID to connect, in place of any other. It makes
 	// sure there is a row, so that calls can be reserved before there are tokens.
 	Prepare(ctx context.Context, userID string, provider models.CalendarProvider, connectID string) error
-	// Connect stores the sealed tokens and account of token, makes the connection
+	// Connect stores the sealed tokens of token, makes the connection
 	// active and the one that the person uses, all or nothing. It does so only while
 	// token's ConnectID is the pending attempt, and reports whether it was.
 	Connect(ctx context.Context, token *models.OAuthToken) (bool, error)
@@ -135,7 +135,7 @@ func (r *oauthTokenRepository) Connect(ctx context.Context, token *models.OAuthT
 			Updates(map[string]any{
 				columnStatus: models.ConnectionActive, columnAccessToken: token.AccessToken,
 				columnRefreshToken: token.RefreshToken, "token_type": token.TokenType, "expires_at": token.ExpiresAt,
-				columnPendingConnectID: "", "connect_id": token.ConnectID, "account": token.Account,
+				columnPendingConnectID: "", "connect_id": token.ConnectID,
 				columnModifiedAt: now,
 			})
 		if connected = res.RowsAffected == 1; res.Error != nil || !connected {
@@ -189,7 +189,7 @@ func (r *oauthTokenRepository) End(
 	status, refreshToken string,
 ) (bool, error) {
 	return r.change(ctx, userID, provider, refreshToken, map[string]any{
-		columnStatus: status, columnAccessToken: "", columnRefreshToken: "", "account": "",
+		columnStatus: status, columnAccessToken: "", columnRefreshToken: "",
 	})
 }
 

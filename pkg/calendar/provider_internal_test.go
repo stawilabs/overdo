@@ -247,21 +247,6 @@ func TestPermanentAnswers(t *testing.T) {
 	require.Len(t, f.got, 20)
 }
 
-func TestAccount(t *testing.T) {
-	f, g, m := newFake(t)
-	f.script(answer{status: 200, body: `{"summary":"alice@example.com"}`})
-	name, err := g.Account(f.ctx(), tokens)
-	require.NoError(t, err)
-	require.Equal(t, "alice@example.com", name)
-	require.Equal(t, "/calendars/primary/events", f.got[0].path)
-	require.Equal(t, "1", f.got[0].query.Get("maxResults"))
-	f.script(answer{status: 200, body: `{"owner":{"name":"Alice","address":"alice@example.org"}}`})
-	name, err = m.Account(f.ctx(), tokens)
-	require.NoError(t, err)
-	require.Equal(t, "alice@example.org", name)
-	require.Equal(t, "/me/calendar", f.got[0].path)
-}
-
 func TestRedirectOfEachFlow(t *testing.T) {
 	_, g, m := newFake(t)
 	for _, p := range []Provider{g, m} {

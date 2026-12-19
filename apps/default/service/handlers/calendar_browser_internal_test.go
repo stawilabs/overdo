@@ -40,7 +40,6 @@ const publicURL = "https://overdo.test/overdo/calendar"
 type fakeAccount struct {
 	calendar.Provider
 
-	name  string
 	codes []string
 	fail  error
 	// during runs while a code is exchanged.
@@ -57,13 +56,6 @@ func (f *fakeAccount) ExchangeCode(_ context.Context, code, redirectURI string) 
 		f.during()
 	}
 	return &calendar.OAuthTokens{AccessToken: "a", RefreshToken: "r", ExpiresAt: time.Now().Add(time.Hour)}, f.fail
-}
-
-func (f *fakeAccount) Account(context.Context, *calendar.OAuthTokens) (string, error) {
-	if f.name == "" {
-		return "", errors.New("no name")
-	}
-	return f.name, nil
 }
 
 type sentText struct{ user, channel, id, text string }
@@ -206,7 +198,7 @@ func (s *BrowserSuite) run(fn func(t *testing.T, e *browserEnv)) {
 		db.SetMaxOpenConns(1) // nothing may need two at a time
 
 		e := &browserEnv{
-			t: t, ctx: ctx, provider: &fakeAccount{name: "alice@example.com"}, messenger: &fakeMessenger{},
+			t: t, ctx: ctx, provider: &fakeAccount{}, messenger: &fakeMessenger{},
 			queue: &opsQueue{},
 			repos: repository.NewRepositories(ctx, dbPool, svc.WorkManager()),
 			mux:   http.NewServeMux(), now: time.Now(),
@@ -418,7 +410,7 @@ func (s *BrowserSuite) TestConnectedMessageSent() {
 		resp := e.callback(state, cookie)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		html := bodyOf(t, resp)
-		require.Contains(t, html, "alice@example.com is now connected")
+		require.Contains(t, html, "Your calendar is now connected to the Overdo chat")
 		require.Contains(t, html, "To undo this, say “disconnect”")
 		require.Empty(t, e.messenger.sent, "nobody waits for the notification service")
 		e.messenger.failures = 2
@@ -428,7 +420,8 @@ func (s *BrowserSuite) TestConnectedMessageSent() {
 		require.NoError(t, e.work())
 		require.Len(t, e.messenger.sent, 1)
 		sent := e.messenger.sent[0]
-		require.Equal(t, "Connected alice@example.com — reply 'disconnect' if that wasn't you.", sent.text)
+		require.Equal(t,
+			"Connected your Google calendar — reply 'disconnect' if that wasn't you.", sent.text)
 		require.Equal(t, "alice", sent.user)
 		require.Equal(t, "chat", sent.channel)
 		_, err := xid.FromString(sent.id)
@@ -438,21 +431,6 @@ func (s *BrowserSuite) TestConnectedMessageSent() {
 		require.Equal(t, sent, e.messenger.sent[1], "the same message, which is delivered once")
 		e.messenger.sent = e.messenger.sent[:1]
 
-		e.provider.name = "<script>alert(1)</script>\nConnected\tto"
-		state, cookie = e.begin(e.link())
-		html = bodyOf(t, e.callback(state, cookie))
-		require.NotContains(t, html, "<script>")
-		require.Contains(t, html, "&lt;script&gt;")
-		require.NoError(t, e.work())
-		require.NotContains(t, e.messenger.sent[1].text, "\n")
-
-		e.provider.name = ""
-		state, cookie = e.begin(e.link())
-		require.Equal(t, http.StatusOK, e.callback(state, cookie).StatusCode)
-		require.NoError(t, e.work())
-		require.Equal(t, "Connected your Google calendar — reply 'disconnect' if that wasn't you.",
-			e.messenger.sent[2].text)
-
 		require.NoError(t, e.cal.DisconnectAll(e.ctx, "alice"))
 		e.provider.fail = errors.New("away")
 		state, cookie = e.begin(e.link())
@@ -460,7 +438,7 @@ func (s *BrowserSuite) TestConnectedMessageSent() {
 		require.Error(t, e.work(), "it may still come")
 		e.now = e.now.Add(3 * time.Minute)
 		require.NoError(t, e.work())
-		require.Len(t, e.messenger.sent, 3, "nothing was connected, nothing to say")
+		require.Len(t, e.messenger.sent, 1, "nothing was connected, nothing to say")
 
 		declined := e.serve(httptest.NewRequest(http.MethodGet, "/calendar/callback?error=access_denied", nil))
 		require.Contains(t, bodyOf(t, declined), "No calendar was connected")

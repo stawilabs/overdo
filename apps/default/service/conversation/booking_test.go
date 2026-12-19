@@ -93,10 +93,6 @@ func (f *fakeCalendar) FindEvent(
 	return "", nil
 }
 
-func (f *fakeCalendar) Account(context.Context, *calendar.OAuthTokens) (string, error) {
-	return "alice@example.com", nil
-}
-
 func (f *fakeCalendar) DeleteEvent(_ context.Context, _ *calendar.OAuthTokens, _ string, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

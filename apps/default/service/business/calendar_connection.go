@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/pitabwire/util"
@@ -134,54 +133,44 @@ func (s *CalendarService) HandleOAuthCallback(
 	if err = s.Connections.Prepare(ctx, userID, provider, connectID); err != nil {
 		return err
 	}
-	_, err = s.connect(ctx, &models.OAuthToken{UserID: userID, Provider: provider, ConnectID: connectID}, p, code, "")
-	return err
+	return s.connect(ctx, &models.OAuthToken{UserID: userID, Provider: provider, ConnectID: connectID}, p, code, "")
 }
 
 // connect exchanges code and makes the result the calendar of conn's person, if
-// the attempt that conn names is still the pending one. It returns what the provider
-// calls the calendar, or "" when it does not say.
+// the attempt that conn names is still the pending one.
 func (s *CalendarService) connect(
 	ctx context.Context,
 	conn *models.OAuthToken,
 	p calendar.Provider,
 	code, redirectURI string,
-) (string, error) {
+) error {
 	if _, err := getOrCreatePreferences(ctx, s.Preferences, conn.UserID); err != nil {
-		return "", err
+		return err
 	}
-	gated := s.gated(ctx, conn.UserID, conn.Provider)
-	tokens, err := p.ExchangeCode(gated, code, redirectURI)
+	tokens, err := p.ExchangeCode(s.gated(ctx, conn.UserID, conn.Provider), code, redirectURI)
 	if err != nil {
-		return "", fmt.Errorf("%w: exchange code: %w", ErrUnavailable, err)
+		return fmt.Errorf("%w: exchange code: %w", ErrUnavailable, err)
 	}
 	if tokens.RefreshToken == "" {
 		// Without a refresh token the connection dies within the hour.
-		return "", fmt.Errorf("%w: provider returned no refresh token", ErrUnavailable)
+		return fmt.Errorf("%w: provider returned no refresh token", ErrUnavailable)
 	}
-	account, err := p.Account(gated, tokens)
-	if err != nil {
-		// It can be connected all the same.
-		util.Log(ctx).WithError(err).Warn("could not read whose calendar is connected")
-	}
-	// One line: it goes into a message.
-	conn.Account = truncateRunes(strings.Join(strings.Fields(account), " "), maxAccountRunes)
 	if conn.AccessToken, err = s.seal(tokens.AccessToken); err != nil {
-		return "", fmt.Errorf("encrypt access token: %w", err)
+		return fmt.Errorf("encrypt access token: %w", err)
 	}
 	if conn.RefreshToken, err = s.seal(tokens.RefreshToken); err != nil {
-		return "", fmt.Errorf("encrypt refresh token: %w", err)
+		return fmt.Errorf("encrypt refresh token: %w", err)
 	}
 	conn.TokenType, conn.ExpiresAt = tokens.TokenType, tokens.ExpiresAt
 	connected, err := s.Connections.Connect(ctx, conn)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if !connected {
-		return "", ErrLinkUnusable // disconnected, or connected anew, meanwhile
+		return ErrLinkUnusable // disconnected, or connected anew, meanwhile
 	}
 	util.Log(ctx).Info("calendar connected", "provider", string(conn.Provider))
-	return conn.Account, nil
+	return nil
 }
 
 // Disconnect forgets the user's stored tokens for provider. Links that were not used

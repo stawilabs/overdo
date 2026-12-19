@@ -1,7 +1,6 @@
 package conversation
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,11 +18,11 @@ import (
 type CalendarConnector struct{ *business.CalendarService }
 
 // Finish connects the calendar that code is for, if state and secret belong to a
-// link that was not used yet. It returns what the provider calls the calendar.
-func (c *CalendarConnector) Finish(ctx context.Context, state, secret, code string) (string, error) {
+// link that was not used yet.
+func (c *CalendarConnector) Finish(ctx context.Context, state, secret, code string) error {
 	link, err := c.ClaimLink(ctx, state, secret)
 	if err != nil {
-		return "", err
+		return err
 	}
 	return c.ConnectLink(actAs(ctx, link.UserID, link.TenantID, link.PartitionID), link, code)
 }
@@ -50,10 +49,10 @@ func (w *bookingWorker) tellConnected(ctx context.Context, linkID string) error 
 	if err != nil {
 		return err
 	}
-	// The link's id is a message id that belongs to this message only.
+	// The link's id is a message id that belongs to this message only. Nothing in the
+	// text comes from the provider, as whoever connected it may have chosen that.
 	err = w.Messenger.Send(ctx, link.UserID, conv.Channel, link.GetID(), "",
-		"Connected "+cmp.Or(connection.Account, "your "+ProviderName(link.Provider))+
-			" — reply 'disconnect' if that wasn't you.")
+		"Connected your "+ProviderName(link.Provider)+" — reply 'disconnect' if that wasn't you.")
 	if errors.Is(err, ErrRefused) {
 		util.Log(ctx).WithError(err).Error("the message about a connected calendar was refused")
 		return nil

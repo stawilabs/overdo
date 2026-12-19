@@ -73,10 +73,6 @@ type Provider interface {
 	FindEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		event *Event) (string, error)
 
-	// Account returns what the provider calls the calendar that tokens are for,
-	// usually an email address.
-	Account(ctx context.Context, tokens *OAuthTokens) (string, error)
-
 	// DeleteEvent removes a calendar event. One that is gone already is fine.
 	DeleteEvent(ctx context.Context, tokens *OAuthTokens, calendarID string,
 		externalEventID string) error

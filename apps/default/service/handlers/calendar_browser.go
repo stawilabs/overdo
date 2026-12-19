@@ -126,18 +126,14 @@ func (h *CalendarBrowserHandler) finish(w http.ResponseWriter, r *http.Request) 
 		fail(w, r, business.ErrLinkUnusable)
 		return
 	}
-	account, err := h.connector.Finish(r.Context(), query.Get("state"), cookie.Value, query.Get("code"))
-	if err != nil {
+	if err = h.connector.Finish(r.Context(), query.Get("state"), cookie.Value, query.Get("code")); err != nil {
 		fail(w, r, err)
 		return
 	}
 	h.setCookie(w, "", -1)
-	if account == "" {
-		account = "Your calendar"
-	}
 	render(w, r, http.StatusOK, &pageData{
 		Title: "Connected",
-		Text: account + " is now connected to the Overdo chat where the link was created. " +
+		Text: "Your calendar is now connected to the Overdo chat where the link was created. " +
 			"To undo this, say “disconnect” in that chat. If that chat isn't yours, remove Overdo's access " +
 			"in the settings of your Google or Microsoft account.",
 	})

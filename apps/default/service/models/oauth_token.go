@@ -24,10 +24,8 @@ type OAuthToken struct {
 
 	// PendingConnectID is the attempt to connect that may still store its tokens.
 	PendingConnectID string `gorm:"column:pending_connect_id;not null;default:''"`
-	// ConnectID is the attempt that the stored tokens came from, and Account what the
-	// provider called the calendar.
+	// ConnectID is the attempt that the stored tokens came from.
 	ConnectID string `gorm:"column:connect_id;not null;default:''"`
-	Account   string `gorm:"column:account;not null;default:''"`
 }
 
 // The statuses of a calendar connection.

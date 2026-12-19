@@ -213,21 +213,6 @@ func (m *MicrosoftProvider) FindEvent(ctx context.Context, tokens *OAuthTokens, 
 	return "", nil
 }
 
-// Account implements Provider.
-func (m *MicrosoftProvider) Account(ctx context.Context, tokens *OAuthTokens) (string, error) {
-	var result struct {
-		Owner struct {
-			Address string `json:"address"`
-		} `json:"owner"`
-	}
-	err := m.api.call(ctx, http.MethodGet, m.apiURL+"/me/calendar?$select=owner", tokens.AccessToken, nil, &result,
-		http.StatusOK)
-	if err != nil {
-		return "", fmt.Errorf("get account: %w", err)
-	}
-	return result.Owner.Address, nil
-}
-
 // DeleteEvent implements Provider.
 func (m *MicrosoftProvider) DeleteEvent(ctx context.Context, tokens *OAuthTokens, _ string,
 	externalEventID string) error {
