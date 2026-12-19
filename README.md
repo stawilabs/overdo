@@ -51,8 +51,8 @@ refused, so a shared link cannot attach someone's calendar to another account.
 A step that is accepted for a time is booked in the person's calendar shortly after: the answer says `"scheduling":
 "pending"`, or `"none"` when there is no calendar or no time. Overdo books exactly that time, or nothing: not when
 something else is there by then, outside the person's working hours, or as the fifth block of a day. A time can be agreed for up to 90 days ahead.
-When the provider refuses the calendar for good, the person is told, and nothing is tried again. Accepting the step
-again for another time moves it. When the step is rejected, replaced or done, or its goal ends, its event is removed.
+When the provider refuses the calendar for good, the person is told, and nothing is tried again until they accept a
+time again. Accepting the step for another time moves the event. When the step is rejected, replaced or done, or its goal ends, its event is removed.
 Without conversations, a `503` on accept, on reject, on completing a step or on ending a goal means that the calendar work
 could not be queued: send the same request again.
 
@@ -61,7 +61,7 @@ Calls to Google and Microsoft stay within their limits whatever the number of re
 | Variable | Purpose |
 |---|---|
 | `GOOGLE_CALENDAR_QPS`, `MICROSOFT_CALENDAR_QPS` | Requests a second to the provider from all replicas together (`10`). Google allows a project 10,000 a minute |
-| `MAX_REPLICAS` | The most replicas that ever run at once (`5`): the autoscaler's maximum **plus** the surge of a rolling update **plus** the pods that are still shutting down, which finish their calls and which Kubernetes does not count; twice the autoscaler's maximum plus the surge is always enough. Each replica takes that share of the quota, so a number that is too low breaks the limit |
+| `MAX_REPLICAS` | The most replicas that ever run at once (`5`): the autoscaler's maximum **plus** the surge of a rolling update **plus** the pods that are still shutting down, which finish their calls and which Kubernetes does not count; twice the autoscaler's maximum plus the surge is enough unless one rollout follows another before the old pods are gone. Each replica takes that share of the quota, so a number that is too low breaks the limit |
 | `CALENDAR_USER_MIN_INTERVAL` | The least time between two calls for one person (`1s`, which is also the minimum) |
 | `CALENDAR_HTTP_TIMEOUT` | Timeout of each call (`15s`, at most that) |
 | `QUEUE_CALENDAR_OPS_URI` | Overdo's own queue of bookings to make and remove, which it publishes to and consumes; same rules as the inbound queue below |
