@@ -163,8 +163,11 @@ subject into a domain's stream, with the JetStream ack returned.
 Overdo's rows are tenant-scoped, and REST requests take their tenancy from the user's token. Conversations must land
 in the same tenancy, or goals made over REST and in conversation would not see each other.
 - The Stawi chat app's client lives in tenant `9bsv0s0hijjg02z5lbjg`, partition `9bsv0s0hijjg02qk7l1g` (tenancy
-  greenfield seed). Overdo's bot identity (`bot_overdo`) and both routes are created in that tenant and partition, so
-  bot rooms sit beside the person's other rooms and every inbound notification carries that tenancy in its headers.
+  greenfield seed). Both routes are created in that tenant and partition. Overdo's bot identity (`bot_overdo`) is an
+  internal account in the platform's root partition, the only kind of account the platform allows here, like those of
+  the other integrations. Its grants cover the Stawi partition only, but its token is more powerful than one of that
+  partition's own accounts would be. Bot
+  rooms sit beside the person's other rooms and every inbound notification carries that tenancy in its headers.
 - Overdo runs each turn under claims built from those tenancy headers plus the sender's profile id as subject. It
   accepts only tenancies listed in `CONVERSATION_PARTITIONS` (launch: the Stawi partition) and drops others.
 - Check-in fires and ingests use the tenancy stored on the check-in row, never the Trustage token's.
@@ -236,9 +239,9 @@ the profile id, channel type, text and message id. For each message:
    The inbound consumer's `ack_wait` is 5 minutes, longer than the worst turn (two LLM calls with retries).
 3. Apply the per-user inbound limit (20 messages per 10 minutes, counted from `turns`). Over the limit, send one
    "You're sending a lot — give me a moment." per window and ack.
-4. Interpret the message (5.5) and apply it through the business services with `WithTurnKey(ctx, message_id)`. A
-   conflict on `conversation_state.version` (two messages from one person at once) returns an error, so the later
-   message is redelivered and applied after the earlier one; no per-user ordering is needed.
+4. Claim the person (a conditional update with an expiry, not a lock), so one message of theirs is handled at a time
+   and waiting messages go in arrival order (`turns.seq`). Then interpret the message (5.5) and apply it through the
+   business services with `WithTurnKey(ctx, message_id, started_at)`. The queue itself stays unordered and shared.
    Store the intent, reply text and a pre-generated reply id, and set status `applied`. The user's channel becomes
    the channel they wrote on.
 5. `messenger.Send` the reply, set `replied`, and ack.
@@ -259,19 +262,22 @@ Interpretation goes cheapest first:
 2. **Otherwise one JSON-mode call** to the configured model, with a closed intent set: `create_goal`, `accept`,
    `reject`, `log_session`, `blocked`, `propose`, `encourage`, `review_answer`, `status`, `pause{goal_ref?, until?}`,
    `resume`, `stop`, `connect_calendar`, `disconnect_calendar`, `set_preferences`, `set_timezone`, `set_channel`,
-   `smalltalk` and `unclear{question}`, plus `goal_ref` and `confidence`. Any write below confidence 0.6 becomes a
+   `complete_goal`, `abandon_goal`, `smalltalk` and `unclear{question}`, plus `goal_ref` and `confidence`. Any write below confidence 0.6 becomes a
    question instead.
 3. **Each intent maps to a fixed sequence of business calls** under the user's identity (usually one;
    `create_goal` is create then propose). Every LLM call, the interpreter included, is
    counted in `llm_usage(user_id, day, calls)` with a conditional increment (`calls < quota`), replacing the count
    of metered events; the quota is per config (`LLM_DAILY_CALLS_PER_USER`, 30 when conversations are on). If the model is down, the reply is "I couldn't think that
    through just now — try again in a minute.", the turn is marked `deferred`, and the message is acked.
+   - `accept` may carry another time ("yes, but at 3pm"). A time that is unreadable, past or ambiguous gets a question,
+     and nothing is accepted. The proposed time is never confirmed when the person named another one.
+   - `complete_goal` needs a plain statement that the goal itself is done. `abandon_goal` is asked once, then applied.
 4. **Replies come from templates** filled with the coach's outputs (proposal, rationale, encouragement, review
    improvement). There's no extra LLM call just to phrase them.
 
 **Pause and stop**
 - "pause <goal> until X" sets the goal's `paused` status and schedules a `resume_goal` check-in at X.
-- "stop" silences check-ins (`conversations.status = stopped`) until "resume".
+- "stop" silences check-ins (`conversations.status = stopped`) until "resume". It works over the message limit too.
 - "pause messages until X" sets `paused_until`.
 - The coach always answers what the user writes.
 
@@ -282,14 +288,15 @@ Interpretation goes cheapest first:
 
 ### 5.6 Check-ins: Trustage timers, event-driven
 
-Table `checkins(id, user_id, goal_id, kind, slot_key, due_at, version, status, ingest_status, message_id)`, unique on
+Table `checkins(id, user_id, goal_id, kind, slot_key, agreed_at, due_at, version, status, ingest_status, message_id)`, unique on
 `(user_id, goal_id, kind, slot_key)`. Every kind is created or cancelled by the activity observer:
 
 | Overdo event | Check-in | Due |
 |---|---|---|
 | `task.accepted` with `scheduled_at` | `block_start` (slot = task id) | `scheduled_at` |
 | `block_start` delivered | `block_followup` | block end + 30 min |
-| `session.completed` for the task | cancels `block_followup` | — |
+| `session.completed` for the block | cancels `block_followup` | — |
+| step replaced, rejected, skipped or completed | cancels its `block_start`, and its `block_followup` unless the newer step is only proposed or has no time | — |
 | `goal.created`, `review.completed` | `review_due` | next review per cadence |
 | goal created or resumed (and no live stalled timer) | `stalled_checkin` (slot `stalled`) | now + 3 days |
 | pause until X | `resume_goal` | X |
@@ -326,10 +333,13 @@ of `fnv32(user_id) % 3600` seconds, so a timezone's mornings arrive over an hour
 - **No longer relevant:** the goal is inactive or the task is done → `cancelled`.
 - **Not allowed yet → reschedule.** A new version means a new timer at the next allowed time, and the result is
   `{"result":"rescheduled"}`. This happens when:
-  - it's outside the message window (`block_start` and `resume_goal` are exempt; they fire at the agreed time);
-  - there's no timezone yet;
-  - the conversation is stopped or paused;
-  - 3 check-ins were already sent today.
+  - it's outside the message window (`block_start` is exempt; it fires at the agreed time);
+  - 3 check-ins were already sent today, counted per send on the person's local day and claimed before sending.
+    `block_start` and `resume_goal` don't count: the person agreed to those times.
+- **Nobody to tell now:** while the conversation is stopped or paused, or there is no timezone, the check-in is
+  cancelled and planned again when that changes. A goal's pause still ends on time, without a message.
+- **How it runs:** Trustage makes one call and does not retry. The route answers `queued`, and the work is done from
+  the durable queue `overdo.jobs`, whose retries are Overdo's own.
 - **Otherwise:** `messenger.Send` with a stored message id, set `status = sent`, and return `{"result":"sent"}`.
   `resume_goal` also resumes the goal. Check-ins are sent as notification **templates** (`overdo_block_start`,
   `overdo_block_followup`, `overdo_review_due`, `overdo_stalled`, `overdo_resumed`) with payload variables,
@@ -338,13 +348,15 @@ of `fnv32(user_id) % 3600` seconds, so a timezone's mornings arrive over an hour
   stay free text.
 
 **Safety net without polling a schedule.** The hourly maintenance workflow is the only periodic job. Trustage
-workflows cannot loop, so each run does one bounded batch (5,000 rows per table); at the expected volume that keeps
-up, and the metric `overdo_retention_backlog` alerts if it doesn't. Each run:
+workflows cannot loop, so each run works through batches of 5,000 rows within a time budget and reports what remains;
+the metric `overdo_retention_backlog` alerts if it doesn't keep up. Each run:
 - deletes `turns` and finished `checkins` older than 30 days;
 - re-publishes check-ins whose `ingest_status` has been `pending` for more than 10 minutes;
-- re-plans goals with events in the last 2 hours that have no live check-in of a kind they should have. This catches
-  a planner failure after a committed append (the observer cannot fail the append). It reads by `events.created_at`
-  (indexed), so its cost grows with recent activity, not with users.
+- re-schedules check-ins still `scheduled` more than an hour after they were due (Trustage gave up or never started
+  the timer);
+- re-plans goals marked in `pending_plans`. The mark is written with the event and removed once planning is done, so a
+  planner failure after a committed append is found, at a cost that grows with failures and not with users;
+- queues calendar work again that was left queued or in hand for more than 10 minutes.
 
 Job routes accept only tokens whose `service_name` is in `JOB_CALLERS` (default `service_trustage`). User tokens get
 403.
@@ -365,12 +377,15 @@ Job routes accept only tokens whose `service_name` is in `JOB_CALLERS` (default 
 
 Unchanged from revision 1, except that results are delivered through `messenger`.
 
-**Booking is asynchronous.** It runs on Overdo's queue `overdo.calendar.ops`. Accepting enqueues the exact agreed
+**Booking is asynchronous.** It runs on Overdo's queue `overdo.calendar.ops`. Work that has to wait for a provider
+leaves the queue for a Trustage timer, so one person or provider holds nobody else up, and one person has at most three
+pieces of work in hand. Accepting enqueues the exact agreed
 slot. If the slot is taken by then, nothing is booked and the coach offers the next one; a booking is never moved
 silently.
 
 **Limits**
-- **Global, per provider:** each replica's token bucket is `PROVIDER_QPS / MAX_REPLICAS` (the HPA maximum), so all
+- **Global, per provider:** each replica's token bucket is `PROVIDER_QPS / MAX_REPLICAS` (all pods that can run at once, those
+  shutting down included: 9 for an HPA maximum of 4), so all
   replicas together can never exceed the quota.
 - **Per user:** a `next_allowed_at` conditional update keeps a user's calls at least 1 s apart.
 - **Throttling:** `Retry-After` is honoured (seconds or HTTP-date); otherwise exponential backoff with full jitter
@@ -387,8 +402,8 @@ silently.
 
 **Connecting from a conversation**
 - Overdo sends a single-use, 10-minute start link. Opening it sets a cookie nonce bound to the signed state.
-- The callback checks the state, the nonce and the token, stores the connection, then confirms the connected account
-  in the conversation.
+- The callback checks the state, the nonce and the token, stores the connection, then says in the conversation that a
+  calendar was connected. It names the provider only: account names can be chosen by a stranger.
 - The authenticated `POST /api/v1/calendar/callback` stays for app clients.
 
 ### 5.9 Scale, hop by hop
@@ -398,8 +413,10 @@ silently.
   adding replicas, which share durable consumers. Room resolution is cached per replica and idempotent.
 - **Overdo**
   - At least 2 stateless replicas, autoscaled on CPU and inbound backlog. The HPA maximum is fixed in values and also
-    set as `MAX_REPLICAS`. A PDB keeps one available.
-  - Inbound, check-in ingest and calendar ops are shared durable consumers, each with a bounded `max_ack_pending`.
+    part of `MAX_REPLICAS`. A PDB keeps one available.
+  - Inbound, check-in ingest, jobs and calendar ops are shared durable consumers, each with a bounded
+    `max_ack_pending`. Every pod fetches one message at a time: the driver (natspubsub v0.8.6) otherwise holds
+    part-filled batches back for up to five minutes. Overdo refuses to start in production without that setting.
   - Correctness under parallelism comes from unique keys, idempotency keys and optimistic versions, never from locks
     or ordering.
   - Hot queries are indexed: `turns(message_id)`, the `checkins` unique key, and `events(goal_id, seq)`.
@@ -428,8 +445,8 @@ silently.
 ## 6. Data model (Overdo migrations)
 
 - `conversations(user_id unique, channel, status active|stopped, paused_until, welcome_message_id)`
-- `turns(message_id unique, user_id, channel, status received|applied|replied|dropped|deferred, leased_until,
-  intent, reply_message_id, reply_text)`, index `(user_id, created_at)`
+- `turns(message_id unique, user_id, channel, status received|applied|replied|refused|dropped|deferred,
+  leased_until, seq, intent, reply_message_id, reply_text)`, index `(user_id, created_at)`
 - `llm_usage(user_id, day, calls)`, unique `(user_id, day)`
 - `conversation_state(user_id unique, focus_goal_id, awaiting, turns jsonb, version)`
 - `checkins(...)` as in 5.6 plus the turn's tenancy, index `(ingest_status, modified_at)` for the safety net
