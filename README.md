@@ -134,17 +134,17 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 A complete inbound queue URI for NATS:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=64&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
+nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m&consumer_max_deliver=-1&consumer_max_ack_pending=256&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
-Overdo itself retries a message for about 30 seconds, which covers short problems. After that the queue brings it back:
-after 5 minutes, then 15, then every hour.
+Overdo itself retries a message for about 30 seconds, which covers short problems. After that the queue brings it back
+every 5 minutes.
 
 `consumer_max_ack_pending` is how many messages all replicas together have in hand, and those that wait for another try
-count too: 64 of them stop the queue for everyone until the first comes back. So a message that still fails 6 hours after
+count too: 256 of them stop the queue for everyone until the first comes back. That is why there are many places and
+short waits: after an outage the queue goes on within 5 minutes. For the same reason a message that still fails 6 hours after
 Overdo first saw it is given up, and the person is asked to send it again if they can be reached. An outage that long
-costs at most the messages in hand; the others are still in the queue and are answered afterwards. After an outage of
-more than 20 minutes it can take up to an hour until the queue goes on.
+costs at most the messages in hand; the others are still in the queue and are answered afterwards.
 
 NATS takes `ack_wait` from the first `consumer_backoff` step. In staging and production a `nats://` URI is refused
 unless it has `jetstream=true`, explicit acks (the default), a `consumer_durable_name`, `consumer_backoff` steps of 5
@@ -155,8 +155,11 @@ are over, unless nothing was left in the queue. A batch that may grow stops the 
 
 Each person's messages are worked on one at a time. If one is cut short, the person's next message finishes it first, up to
 10 minutes later.
-An old message that comes back after a newer one was applied is not applied; the person is told so and can send it again. Messages
-that wait are taken in the order they arrived. Three of a person's messages may wait at a time; more go back to the queue.
+An old message that comes back after a newer one was applied is not applied; the person is told so and can send it again.
+
+Messages that wait are taken in the order they arrived. Three of a person's messages may wait at a time. More are closed
+without being applied, so that nobody fills the queue: the person is told, once a minute at most, and asked to send them
+again. A "stop" waits too, and is closed only when the message before it is a "stop" that waits.
 
 A reply that the notification service refuses as invalid is logged as an error and not sent again. Every other failure,
 a missing route or permission included, is retried.

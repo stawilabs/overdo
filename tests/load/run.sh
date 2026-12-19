@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 # What one pod has in production. PODS of them run.
-CPUS=${CPUS:-0.5} MEMORY=${MEMORY:-256m} DB_CONNECTIONS=${DB_CONNECTIONS:-3} IN_HAND=${IN_HAND:-64} PODS=${PODS:-1}
+CPUS=${CPUS:-0.5} MEMORY=${MEMORY:-256m} DB_CONNECTIONS=${DB_CONNECTIONS:-3} IN_HAND=${IN_HAND:-256} PODS=${PODS:-1}
 
 nats=nats://127.0.0.1:14222
 database='postgres://overdo:overdo@127.0.0.1:15432/overdo?sslmode=disable'
@@ -37,7 +37,7 @@ overdo() { # container name, port, docker flags, argument
 		-e LLM_REQUEST_TIMEOUT=60s -e LLM_MAX_RETRIES=1 -e LLM_DAILY_CALLS_PER_USER=60 \
 		-e CONVERSATIONS_ENABLED=true -e CONVERSATION_PARTITIONS=load/load \
 		-e NOTIFICATION_SERVICE_URI=http://127.0.0.1:18090 -e TRUSTAGE_SERVICE_URI=http://127.0.0.1:18090 \
-		-e QUEUE_CONVERSATION_INBOUND_URI="$(queue svc.overdo.conversation.inbound svc_overdo_conversation_inbound 5m,15m,1h "&consumer_max_ack_pending=$IN_HAND")" \
+		-e QUEUE_CONVERSATION_INBOUND_URI="$(queue svc.overdo.conversation.inbound svc_overdo_conversation_inbound 5m "&consumer_max_ack_pending=$IN_HAND")" \
 		-e QUEUE_CHECKIN_INGEST_URI="$(queue svc.overdo.checkins.ingest svc_overdo_checkins_ingest 5m,15m,1h)" \
 		-e QUEUE_JOBS_URI="$(queue svc.overdo.jobs svc_overdo_jobs 1m,5m,15m,1h)" \
 		cgr.dev/chainguard/static:latest $argument >/dev/null

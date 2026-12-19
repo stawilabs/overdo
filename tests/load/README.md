@@ -22,7 +22,7 @@ tests/load/run.sh load fire -from 1000 -people 1000
 tests/load/run.sh down                                 # removes the containers and all data
 ```
 
-`run.sh service` starts `PODS` pods (1) with `CPUS` (0.5), `MEMORY` (256m), `DB_CONNECTIONS` (3) and `IN_HAND` (64, the
+`run.sh service` starts `PODS` pods (1) with `CPUS` (0.5), `MEMORY` (256m), `DB_CONNECTIONS` (3) and `IN_HAND` (256, the
 `consumer_max_ack_pending` of the inbound queue). `run.sh usage` shows what the containers take. The metrics of a pod are
 on a port of its own choice on 127.0.0.1, at `/metrics`; Frame opens two such ports, and the one to read is where
 `target_info` names the service.

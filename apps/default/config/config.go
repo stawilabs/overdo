@@ -428,7 +428,7 @@ func validateNATS(name, uri string, minBackoff time.Duration) []error {
 	for _, wait := range strings.Split(q.Get("consumer_backoff"), ",") {
 		if d, parseErr := time.ParseDuration(wait); parseErr != nil || d < minBackoff {
 			errs = append(errs, fmt.Errorf(
-				"%s needs a consumer_backoff of at least %s at every step, such as 5m,15m,1h", name, minBackoff))
+				"%s needs a consumer_backoff of at least %s at every step, such as 5m or 5m,15m,1h", name, minBackoff))
 			break
 		}
 	}
