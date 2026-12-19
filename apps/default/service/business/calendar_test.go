@@ -561,6 +561,46 @@ func (s *Suite) TestStepEndsWhileItIsBooked() {
 	})
 }
 
+// An event that was created when its entry had gone to another time is removed, even
+// if that does not work at once.
+func (s *Suite) TestEventWithoutAnEntryIsRemoved() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		id, _ := b.goal("Write")
+		b.accept(id, tomorrow(10, 0))
+		taken, failed := false, false
+		var takeErr error
+		b.google.answer = func(method, _ string) *http.Response {
+			if method == http.MethodPost && len(b.google.events) == 0 && !taken {
+				entries, err := e.repos.CalendarEntry.ListByGoal(ctx, id)
+				if taken = err == nil && len(entries) == 1 && entries[0].Version > 1; !taken {
+					return nil // only the look-up so far
+				}
+				// Another worker, long after this one seemed to be gone.
+				entries[0].AcceptedEventID, entries[0].StartsAt = xid.New().String(), tomorrow(11, 0)
+				entries[0].Status, entries[0].ExternalEventID = models.CalendarStatusScheduled, "x"
+				takeErr = e.repos.CalendarEntry.Save(ctx, entries[0])
+			}
+			if method == http.MethodDelete && !failed {
+				failed = true
+				return status(http.StatusInternalServerError)
+			}
+			return nil
+		}
+		_, err := b.cal.Sync(ctx, id)
+		require.Error(t, err)
+		require.NoError(t, takeErr)
+		require.True(t, taken && failed)
+		require.Len(t, b.google.live(), 1)
+		require.Len(t, b.entries(id), 2)
+
+		require.Empty(t, b.book(id).Reason)
+		live := b.google.live()
+		require.Len(t, live, 1)
+		require.True(t, tomorrow(10, 0).Equal(live[0].Start), "what is agreed")
+	})
+}
+
 // A time that another goal is just being booked for is taken, before the calendar
 // shows it.
 func (s *Suite) TestTimeOfAnotherBookingIsTaken() {

@@ -329,23 +329,27 @@ func (s *CalendarService) book(
 	return err
 }
 
-// discard removes the event that was created for entry, unless the stored entry is
-// still for the same acceptance.
+// discard leaves the event that was created for entry to be removed, in an entry of
+// its own, unless the stored entry is still for the same acceptance.
 func (s *CalendarService) discard(ctx context.Context, entry *models.CalendarEntry) error {
 	entries, err := s.Entries.ListByGoal(ctx, entry.GoalID)
 	if err != nil {
 		return err
 	}
-	for _, e := range entries {
-		if e.TaskEventID == entry.TaskEventID && e.Live() && e.AcceptedEventID == entry.AcceptedEventID {
-			return nil
-		}
-	}
-	conn, ok := s.connectionOf(entry, nil)
-	if !ok {
+	if slices.ContainsFunc(entries, func(e *models.CalendarEntry) bool {
+		return e.Live() && e.AcceptedEventID == entry.AcceptedEventID
+	}) {
 		return nil
 	}
-	return conn.delete(conn.gated(ctx), entry.ExternalEventID)
+	left := &models.CalendarEntry{
+		UserID: entry.UserID, GoalID: entry.GoalID,
+		// There is one entry for each step, and the step's is taken.
+		TaskEventID: entry.AcceptedEventID, AcceptedEventID: entry.AcceptedEventID,
+		Provider: entry.Provider, CalendarID: entry.CalendarID, ExternalEventID: entry.ExternalEventID,
+		StartsAt: entry.StartsAt, EndsAt: entry.EndsAt, Status: models.CalendarStatusScheduled,
+	}
+	left.CopyPartitionInfo(&entry.BaseModel)
+	return s.Entries.Save(ctx, left)
 }
 
 // place puts the event in the calendar if the time is free, within working hours
