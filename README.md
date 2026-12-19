@@ -109,3 +109,7 @@ UPDATE oauth_tokens SET status = 'active' WHERE refresh_token <> '' AND status <
 
 How to run conversations, check-ins and calendars, with the queues, settings and metrics they need, is in
 [docs/conversations.md](docs/conversations.md).
+
+## License
+
+[Apache License 2.0](LICENSE). It covers the code, not the Stawi or Overdo names and logos.
