@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"time"
 
 	"github.com/rs/xid"
@@ -16,41 +17,49 @@ import (
 	"stawi.org/overdo/apps/default/service/models"
 )
 
-// These use the provider that Frame sets up, but not Frame's BusinessMetrics: that
-// adds the tenant to every measurement, and its gauges are exported with "_ratio" after
-// their name. Labels are words from small fixed sets, never an id or a text.
-//
-// An instrument with a valid name cannot fail to be created.
-var (
-	meter = otel.Meter("overdo")
+// instruments are the metrics of this package. Labels are words from small fixed
+// sets, never an id or a text.
+type instruments struct {
+	turns, inboundGivenUp, sends, checkins, ingestFailures, maintenanceRuns metric.Int64Counter
+	replySeconds, inboundLagSeconds, calendarWaitingSeconds                 metric.Float64Histogram
+	retentionBacklog                                                        metric.Int64Gauge
+}
 
-	turnsTotal, _ = meter.Int64Counter("overdo_turns_total", metric.WithDescription(
+// metrics makes them on first use. Frame sets a provider before it has read the
+// configuration and another one after, and an instrument made earlier would stay with
+// the first, which does not know the service's name. They are not Frame's
+// BusinessMetrics: those add the tenant to every measurement, and its gauges are
+// exported with "_ratio" after their name.
+//
+// An instrument with a valid name cannot fail to be made.
+var metrics = sync.OnceValue(func() *instruments {
+	var m instruments
+	meter := otel.Meter("overdo")
+	m.turns, _ = meter.Int64Counter("overdo_turns_total", metric.WithDescription(
 		"Messages from people by how they were answered, and deliveries that went back to the queue"))
-	replySeconds, _ = meter.Float64Histogram("overdo_reply_seconds", metric.WithUnit("s"),
+	m.replySeconds, _ = meter.Float64Histogram("overdo_reply_seconds", metric.WithUnit("s"),
 		metric.WithDescription("From the first time Overdo saw a message until its reply was handed over"),
 		metric.WithExplicitBucketBoundaries([]float64{.05, .1, .25, .5, 1, 2, 3, 5, 10, 20, 30, 60, 120, 300, 900}...))
-	inboundLagSeconds, _ = meter.Float64Histogram("overdo_inbound_lag_seconds", metric.WithUnit("s"),
+	m.inboundLagSeconds, _ = meter.Float64Histogram("overdo_inbound_lag_seconds", metric.WithUnit("s"),
 		metric.WithDescription("From when a message was written until Overdo first saw it, to the second"),
 		metric.WithExplicitBucketBoundaries([]float64{1, 2, 3, 5, 10, 30, 60, 300, 900, 3600, 21600, 86400}...))
-	inboundGivenUpTotal, _ = meter.Int64Counter("overdo_inbound_given_up_total",
+	m.inboundGivenUp, _ = meter.Int64Counter("overdo_inbound_given_up_total",
 		metric.WithDescription("Inbound deliveries that were dropped for good without becoming a turn"))
-	sendsTotal, _ = meter.Int64Counter("overdo_sends_total",
+	m.sends, _ = meter.Int64Counter("overdo_sends_total",
 		metric.WithDescription("Messages handed to the notification service, each try, by outcome"))
-
-	checkinsTotal, _ = meter.Int64Counter("overdo_checkins_total",
+	m.checkins, _ = meter.Int64Counter("overdo_checkins_total",
 		metric.WithDescription("Timers of check-ins that were set, and what became of those that fired"))
-	ingestFailuresTotal, _ = meter.Int64Counter("overdo_checkin_ingest_failures_total",
+	m.ingestFailures, _ = meter.Int64Counter("overdo_checkin_ingest_failures_total",
 		metric.WithDescription("Deliveries of a check-in that could not be handed to Trustage"))
-
-	maintenanceRunsTotal, _ = meter.Int64Counter("overdo_maintenance_runs_total",
+	m.maintenanceRuns, _ = meter.Int64Counter("overdo_maintenance_runs_total",
 		metric.WithDescription("Maintenance passes, which include retention, by result"))
-	retentionBacklog, _ = meter.Int64Gauge("overdo_retention_backlog", metric.WithDescription(
+	m.retentionBacklog, _ = meter.Int64Gauge("overdo_retention_backlog", metric.WithDescription(
 		"Rows that the last maintenance pass did not get to, by step; 20 batches means at least that many"))
-
-	calendarWaitingSeconds, _ = meter.Float64Histogram("overdo_calendar_waiting_seconds", metric.WithUnit("s"),
+	m.calendarWaitingSeconds, _ = meter.Float64Histogram("overdo_calendar_waiting_seconds", metric.WithUnit("s"),
 		metric.WithDescription("How long calendar work has waited, each time that it has to wait again"),
 		metric.WithExplicitBucketBoundaries([]float64{60, 300, 900, 1800, 3600, 7200, 21600, 86400}...))
-)
+	return &m
+})
 
 // How a turn was answered.
 const (
@@ -82,7 +91,7 @@ func count(ctx context.Context, counter metric.Int64Counter, labels ...attribute
 }
 
 func countTurn(ctx context.Context, turn *models.Turn, status string) {
-	count(ctx, turnsTotal, attribute.String("path", pathOf(turn)),
+	count(ctx, metrics().turns, attribute.String("path", pathOf(turn)),
 		attribute.String("intent", cmp.Or(turn.Intent, none)), attribute.String("status", status))
 }
 
@@ -102,7 +111,7 @@ func countReturned(ctx context.Context, turn *models.Turn, err error) {
 }
 
 func recordReply(ctx context.Context, turn *models.Turn) {
-	replySeconds.Record(ctx, max(0, time.Since(turn.CreatedAt).Seconds()),
+	metrics().replySeconds.Record(ctx, max(0, time.Since(turn.CreatedAt).Seconds()),
 		metric.WithAttributes(attribute.String("path", pathOf(turn))))
 }
 
@@ -115,7 +124,7 @@ func recordLag(ctx context.Context, messageID string) {
 	}
 	lag := time.Since(id.Time())
 	if lag >= 0 && lag <= maxLag {
-		inboundLagSeconds.Record(ctx, lag.Seconds())
+		metrics().inboundLagSeconds.Record(ctx, lag.Seconds())
 	}
 }
 
@@ -153,17 +162,17 @@ func countSend(ctx context.Context, err error) {
 	case err != nil:
 		outcome = "failed"
 	}
-	count(ctx, sendsTotal, attribute.String("outcome", outcome))
+	count(ctx, metrics().sends, attribute.String("outcome", outcome))
 }
 
 func countGivenUp(ctx context.Context, reason string) {
-	count(ctx, inboundGivenUpTotal, attribute.String("reason", reason))
+	count(ctx, metrics().inboundGivenUp, attribute.String("reason", reason))
 }
 
 func countCheckin(ctx context.Context, kind, result string) {
-	count(ctx, checkinsTotal, attribute.String("kind", kind), attribute.String("result", result))
+	count(ctx, metrics().checkins, attribute.String("kind", kind), attribute.String("result", result))
 }
 
 func countRun(ctx context.Context, result string) {
-	count(ctx, maintenanceRunsTotal, attribute.String("result", result))
+	count(ctx, metrics().maintenanceRuns, attribute.String("result", result))
 }

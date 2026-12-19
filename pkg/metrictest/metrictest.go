@@ -15,8 +15,8 @@ import (
 
 var reader = sdkmetric.NewManualReader()
 
-// Instruments that a package keeps in variables belong to the first provider that is
-// set, and the services that tests start each set one. This runs before any of them.
+// The packages under test make their instruments in an init of their own tests, which
+// runs after this one, and before any service that a test starts sets a provider.
 func init() { otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))) }
 
 // Values are measurements by name and labels, like `overdo_turns_total{path="fast"}`.

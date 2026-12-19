@@ -155,7 +155,7 @@ func (m *Maintainer) step(ctx context.Context, s maintenanceStep, report *Report
 		}
 	}
 	report.Left[s.name] = left
-	retentionBacklog.Record(ctx, left, metric.WithAttributes(attribute.String("step", s.name)))
+	metrics().retentionBacklog.Record(ctx, left, metric.WithAttributes(attribute.String("step", s.name)))
 	return done, more, err
 }
 

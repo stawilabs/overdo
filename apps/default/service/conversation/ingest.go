@@ -54,7 +54,7 @@ func (w *checkinIngester) Handle(ctx context.Context, _ map[string]string, body 
 	}
 	err := retry(ctx, w.retryFor, timer.CheckinID, func() error { return w.ingest(ctx, timer) })
 	if err != nil && ctx.Err() == nil {
-		count(ctx, ingestFailuresTotal)
+		count(ctx, metrics().ingestFailures)
 	}
 	return err
 }

@@ -105,7 +105,7 @@ func (a *api) send(req *http.Request) (int, []byte, error) {
 	}
 	about, throttled := throttle(status, header, body)
 	if throttled {
-		throttledTotal.Add(ctx, 1, a.label)
+		metrics().throttled.Add(ctx, 1, a.label)
 		wait, asked := RetryAfter(header, now)
 		if status == http.StatusServiceUnavailable {
 			a.breaker.Failure(now, admitted.person, wait)

@@ -3,6 +3,7 @@ package business
 import (
 	"context"
 	"errors"
+	"sync"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -13,8 +14,13 @@ import (
 	"stawi.org/overdo/pkg/calendar"
 )
 
-var calendarOpsTotal, _ = otel.Meter("overdo").Int64Counter("overdo_calendar_ops_total",
-	metric.WithDescription("Events booked in and removed from calendars, each try, by outcome"))
+// calendarOps is made on first use: an instrument made before Frame has read the
+// configuration stays with a provider that does not know the service's name.
+var calendarOps = sync.OnceValue(func() metric.Int64Counter {
+	counter, _ := otel.Meter("overdo").Int64Counter("overdo_calendar_ops_total",
+		metric.WithDescription("Events booked in and removed from calendars, each try, by outcome"))
+	return counter
+})
 
 // Outcomes beside the models.Reason values.
 const (
@@ -26,7 +32,7 @@ const (
 )
 
 func countCalendarOp(ctx context.Context, provider models.CalendarProvider, outcome string) {
-	calendarOpsTotal.Add(ctx, 1, metric.WithAttributes(
+	calendarOps().Add(ctx, 1, metric.WithAttributes(
 		attribute.String("provider", string(provider)), attribute.String("outcome", outcome)))
 }
 
