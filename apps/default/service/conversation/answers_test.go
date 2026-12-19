@@ -314,6 +314,25 @@ func (s *InboundSuite) TestYesFromBeforeTheQuestionEndsNothing() {
 	})
 }
 
+// A phone whose clock is slow makes every yes look older than the question.
+func (s *InboundSuite) TestYesFromASlowPhoneCountsTheSecondTime() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		spanish := e.goal("Learn Spanish")
+		e.llm.answers(map[string]business.Intent{"drop Spanish": {Kind: "abandon_goal", GoalRef: spanish.GetID()}})
+		say := func(text string) string {
+			require.NoError(t, e.deliver(xid.NewWithTime(time.Now().Add(-10*time.Minute)).String(), "alice", text))
+			sent := e.messenger.Sent()
+			return sent[len(sent)-1].text
+		}
+		require.Contains(t, say("drop Spanish"), "Give up on “Learn Spanish”?")
+		require.Contains(t, say("yes"), "Give up on “Learn Spanish”?")
+		require.Equal(t, models.GoalStatusActive, e.status(spanish.GetID()))
+		require.Contains(t, say("yes"), "“Learn Spanish” is closed")
+		require.Equal(t, models.GoalStatusAbandoned, e.status(spanish.GetID()))
+	})
+}
+
 func (s *InboundSuite) TestModelIsToldWhichTimesAreMeant() {
 	s.run(func(t *testing.T, e *inboundEnv) {
 		e.start()

@@ -240,7 +240,7 @@ func (h *inboundHandler) takeTurn(ctx context.Context, hd *hold, m *inbound) (*m
 		var created bool
 		turn, created, err = h.Turns.Insert(ctx, &models.Turn{
 			MessageID: m.id, UserID: m.userID, Channel: knownChannel(h.Routes, m.channel), LeasedUntil: until,
-			Intent: stopOrNone(m.text),
+			Intent: silenceKind(m.text),
 		})
 		if created {
 			hd.fresh = true
@@ -274,23 +274,23 @@ func (h *inboundHandler) takeTurn(ctx context.Context, hd *hold, m *inbound) (*m
 // process applies turn, after anything the person wrote before it that was
 // understood but never finished.
 func (h *inboundHandler) process(ctx context.Context, hd *hold, turn *models.Turn, text string) error {
-	stop := stopOrNone(text) != ""
+	silence := silenceKind(text)
 	if len(turn.Plan) == 0 {
 		sent, err := h.Turns.CountUpTo(ctx, turn, h.InboundWindow)
 		if err != nil {
 			return err
 		}
 		// Asking for silence is heard however much they wrote.
-		if sent > int64(h.InboundLimit) && !stop {
+		if sent > int64(h.InboundLimit) && silence != business.IntentStop {
 			return h.slowDown(ctx, hd, turn)
 		}
 	}
-	surplus, err := h.awaitTurn(ctx, hd, turn, stop)
+	surplus, err := h.awaitTurn(ctx, hd, turn, silence)
 	if err != nil {
 		return err
 	}
 	if surplus {
-		return h.closeSurplus(ctx, hd, turn, stop)
+		return h.closeSurplus(ctx, hd, turn, silence != "")
 	}
 	if err = h.claimPerson(ctx, hd); err != nil {
 		return err
@@ -341,7 +341,7 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 	}
 	// Doing an old message now could undo what a newer one did.
 	idle := []string{models.TurnDeferred, intentSlowDown, intentOverQuota, intentBurst}
-	if stopOrNone(text) != "" {
+	if silenceKind(text) == business.IntentStop {
 		// Only what ends a silence says that this one is not wanted any more.
 		idle = append(idle, business.KindsBesides(business.IntentResume, business.IntentPause)...)
 	}
@@ -362,7 +362,7 @@ func (h *inboundHandler) apply(ctx context.Context, hd *hold, turn *models.Turn,
 	if err != nil {
 		return err
 	}
-	r.written = writtenAt(hd)
+	r.messageID, r.seen = turn.MessageID, seenAt(hd)
 	if p == nil {
 		if p, err = h.understand(ctx, hd, r, turn); err != nil {
 			return err
@@ -474,10 +474,10 @@ func (h *inboundHandler) slowDown(ctx context.Context, hd *hold, turn *models.Tu
 }
 
 // closeSurplus closes one message too many. The first of a burst says so, at once
-// and before the answers to those that wait. A stop needs no words: one that waits
-// does what it asks for.
-func (h *inboundHandler) closeSurplus(ctx context.Context, hd *hold, turn *models.Turn, stop bool) error {
-	if stop {
+// and before the answers to those that wait. A repeated stop or resume needs no
+// words: the one that waits does what it asks for.
+func (h *inboundHandler) closeSurplus(ctx context.Context, hd *hold, turn *models.Turn, repeated bool) error {
+	if repeated {
 		return h.drop(ctx, turn)
 	}
 	// It may be about their first messages ever.
@@ -512,12 +512,13 @@ type request struct {
 	userID string
 	text   string
 	now    time.Time
-	// written is when the message was written.
-	written time.Time
-	conv    *models.Conversation
-	prefs   *models.UserPreferences
-	goals   []*models.Goal // open goals (active or paused), newest first
-	plan    *plan
+	// messageID is the message's, and seen when Overdo first saw it.
+	messageID string
+	seen      time.Time
+	conv      *models.Conversation
+	prefs     *models.UserPreferences
+	goals     []*models.Goal // open goals (active or paused), newest first
+	plan      *plan
 }
 
 func (h *inboundHandler) newRequest(
@@ -607,7 +608,7 @@ func (h *inboundHandler) interpret(
 	if r.text == "" {
 		return business.Unclear(textOnlyText), false, nil
 	}
-	awaiting, unfinished := state.Awaiting, false
+	awaiting, unfinished := strings.TrimSuffix(state.Awaiting, askedAgain), false
 	if awaiting == awaitingMinutesOpen {
 		awaiting, unfinished = awaitingMinutes, true
 	}

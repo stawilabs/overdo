@@ -39,6 +39,8 @@ type plan struct {
 	// is the last thing that had happened to the goal when it was asked.
 	Sure bool   `json:"sure,omitempty"`
 	Seen string `json:"seen,omitempty"`
+	// Again is askedAgain, for when the question to end the goal is put once more.
+	Again bool `json:"again,omitempty"`
 	// Text is the message, kept so that the turn can be finished without it.
 	Text string `json:"text,omitempty"`
 	// Model marks that the model read the message or thought of the answer.

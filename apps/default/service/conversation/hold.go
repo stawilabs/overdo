@@ -11,7 +11,6 @@ import (
 	"github.com/pitabwire/util"
 
 	appconfig "stawi.org/overdo/apps/default/config"
-	"stawi.org/overdo/apps/default/service/business"
 	"stawi.org/overdo/apps/default/service/models"
 	"stawi.org/overdo/pkg/calendar"
 )
@@ -123,17 +122,17 @@ func (h *inboundHandler) release(ctx context.Context, hd *hold, own bool) {
 // working on has no lease and is not waited for.
 //
 // It reports true for a message that came while enough were waiting. One that waited
-// before keeps its place. So does a stop, unless the message before it is a stop that
-// waits: only stops wait in excess, so these are few too.
-func (h *inboundHandler) awaitTurn(ctx context.Context, hd *hold, turn *models.Turn, stop bool) (bool, error) {
+// before keeps its place. So does a stop or resume, as silence says, unless the message
+// before it is the same and waits.
+func (h *inboundHandler) awaitTurn(ctx context.Context, hd *hold, turn *models.Turn, silence string) (bool, error) {
 	now := h.clock()
 	older, err := h.Turns.ActiveBefore(ctx, turn, now, catchUpWindow)
 	if err != nil || older == 0 {
 		return false, err
 	}
 	surplus := older > maxWaiting && len(turn.Plan) == 0 // besides these, one is being worked on
-	if surplus && stop {
-		surplus, err = h.Turns.FollowsWaiting(ctx, turn, business.IntentStop, now, catchUpWindow)
+	if surplus && silence != "" {
+		surplus, err = h.Turns.FollowsWaiting(ctx, turn, silence, now, catchUpWindow)
 	} else if hd.waiting || !hd.fresh {
 		surplus = false
 	}

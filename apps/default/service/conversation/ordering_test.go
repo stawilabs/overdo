@@ -624,6 +624,34 @@ func (s *InboundSuite) TestMessagesThatWaitedKeepTheirPlace() {
 	})
 }
 
+// A resume after a stop is not closed among too many either, or the silence would stay.
+func (s *InboundSuite) TestResumeInABurstIsHeard() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		e.start()
+		e.goal("Run")
+		e.retrying(20 * time.Second)
+		started, release := e.blockProposals()
+		pending := []<-chan error{e.background("m0", "next")}
+		<-started
+		for i, text := range []string{"status", "status", "status", "stop", "resume"} {
+			id := fmt.Sprintf("w%d", i)
+			pending = append(pending, e.background(id, text))
+			e.arrived(id)
+		}
+		require.NoError(t, e.deliver("again", "alice", "Resume."))
+		require.Equal(t, models.TurnDropped, e.turn("again").Status, "one that waits is enough")
+		close(release)
+		for _, done := range pending {
+			require.NoError(t, <-done)
+		}
+		require.Equal(t, models.TurnReplied, e.turn("w4").Status)
+		require.Equal(t, "resume", e.turn("w4").Intent)
+		conv, err := e.repos.Conversation.Get(e.ctx, "alice")
+		require.NoError(t, err)
+		require.Equal(t, models.ConversationActive, conv.Status)
+	})
+}
+
 // A stop that comes back after newer messages is still done, unless one of those
 // ended the silence it asks for.
 func (s *InboundSuite) TestLateStopIsStillHeard() {

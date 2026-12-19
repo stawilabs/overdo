@@ -23,6 +23,9 @@ const (
 	// awaitingComplete and awaitingAbandon wait for a yes to ending a goal.
 	awaitingComplete = "complete"
 	awaitingAbandon  = "abandon"
+	// askedAgain, after either of those, marks that a yes was not taken as its id made
+	// it older than the question. The phone's clock may be slow, so ids do not count now.
+	askedAgain = "_again"
 )
 
 var (
@@ -110,9 +113,10 @@ func FastPath(text, awaiting string) (business.Intent, bool) {
 	return business.Intent{}, false
 }
 
-// stopOrNone returns IntentStop for a message that plainly asks for silence, else "".
-func stopOrNone(text string) string {
-	if in, _ := FastPath(text, ""); in.Kind == business.IntentStop {
+// silenceKind returns IntentStop or IntentResume for a message that plainly asks for
+// silence or for its end, else "".
+func silenceKind(text string) string {
+	if in, _ := FastPath(text, ""); in.Kind == business.IntentStop || in.Kind == business.IntentResume {
 		return in.Kind
 	}
 	return ""
