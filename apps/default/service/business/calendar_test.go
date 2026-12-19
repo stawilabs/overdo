@@ -422,6 +422,89 @@ func (s *Suite) TestRevokedWhileRemoving() {
 	})
 }
 
+// What the person has to know of an event that stays is returned until it is
+// settled, whatever was agreed since and wherever an attempt stops.
+func (s *Suite) TestRefusedRemovalIsNotForgotten() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		refuse := func(method, _ string) *http.Response {
+			if method == http.MethodDelete {
+				return status(http.StatusForbidden)
+			}
+			return nil
+		}
+		id, _ := b.goal("Write")
+		b.accept(id, tomorrow(10, 0))
+		require.Empty(t, b.book(id).Reason)
+		b.accept(id, tomorrow(11, 0))
+		b.google.answer = refuse
+		first, err := b.cal.Sync(ctx, id)
+		require.NoError(t, err)
+		require.Equal(t, models.ReasonNotRemoved, first.Reason)
+		b.accept(id, tomorrow(12, 0)) // before that was sent
+		again := b.book(id)
+		require.Equal(t, first.MessageID, again.MessageID, "the same message")
+		require.True(t, tomorrow(10, 0).Equal(again.Start))
+		moved := b.book(id)
+		require.Empty(t, moved.Reason)
+		require.True(t, tomorrow(12, 0).Equal(moved.Start))
+		require.NotEqual(t, first.MessageID, moved.MessageID)
+		require.Nil(t, b.book(id))
+
+		// A booking that found the connection over, and then another time.
+		b.google.answer = nil
+		lost, _ := b.goal("Read")
+		b.accept(lost, tomorrow(14, 0))
+		b.google.revoked = true
+		booking, err := b.cal.Sync(ctx, lost)
+		require.NoError(t, err)
+		require.Equal(t, models.ReasonDisconnected, booking.Reason)
+		b.accept(lost, tomorrow(15, 0))
+		require.Equal(t, models.ReasonDisconnected, b.book(lost).Reason)
+		require.Nil(t, b.book(lost))
+
+		// The other events stay too, which is not the same message again.
+		require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", ""))
+		require.Equal(t, models.ReasonNotRemoved, b.book(id).Reason)
+		require.Nil(t, b.book(id))
+	})
+}
+
+// A process that dies between finding out that a connection is over and storing
+// that does not keep it from the person.
+func (s *Suite) TestLostConnectionSurvivesACrash() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		id, _ := b.goal("Write")
+		b.accept(id, tomorrow(10, 0))
+		b.google.revoked = true
+		crashing := business.NewCalendarService(b.cal.CalendarDeps)
+		crashing.Entries = &failingEntries{CalendarEntryRepository: e.repos.CalendarEntry, failAt: 2}
+		_, err := crashing.Sync(ctx, id)
+		require.ErrorIs(t, err, errCrash)
+		require.Equal(t, models.ReasonDisconnected, b.book(id).Reason)
+	})
+}
+
+// Someone who disconnected a calendar knows that.
+func (s *Suite) TestDisconnectIsNoLoss() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		booked, _ := b.goal("Read")
+		b.accept(booked, tomorrow(9, 0))
+		require.Empty(t, b.book(booked).Reason)
+		id, _ := b.goal("Write")
+		b.accept(id, tomorrow(10, 0))
+		b.google.answer = func(string, string) *http.Response { return status(http.StatusInternalServerError) }
+		_, err := b.cal.Sync(ctx, id)
+		require.Error(t, err)
+		require.NoError(t, b.cal.Disconnect(ctx, "alice", models.CalendarProviderGoogle))
+		require.Equal(t, models.ReasonNotConnected, b.book(id).Reason)
+		require.NoError(t, b.coach.RejectProposal(ctx, "alice", booked, "", ""))
+		require.Nil(t, b.book(booked))
+	})
+}
+
 // Wherever an attempt stops, the next one ends with one event and one outcome.
 func (s *Suite) TestBookingSurvivesACrash() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {

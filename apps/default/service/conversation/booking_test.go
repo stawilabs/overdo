@@ -31,6 +31,8 @@ type fakeCalendar struct {
 	fail []error
 	// stuck look-ups end only with their context.
 	stuck bool
+	// keep is why events cannot be removed, if they cannot.
+	keep error
 }
 
 func (f *fakeCalendar) Name() string { return "google" }
@@ -97,8 +99,10 @@ func (f *fakeCalendar) Account(context.Context, *calendar.OAuthTokens) (string, 
 func (f *fakeCalendar) DeleteEvent(_ context.Context, _ *calendar.OAuthTokens, _ string, id string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	delete(f.events, id)
-	return nil
+	if f.keep == nil {
+		delete(f.events, id)
+	}
+	return f.keep
 }
 
 // calendarQueue keeps the calendar work that is published.
@@ -266,6 +270,7 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 		{"no room", "That time just filled up, and I see no free time in the coming days. " +
 			"Our plan stands, just not in your calendar."},
 		{"refused", "It's in your calendar for today 12:15: do the next thing, about 45 min."},
+		{"disconnected by them", ""},
 		{"quiet, just asked", "It's in your calendar for "},
 		{"quiet, long ago", ""},
 		{"no conversations", ""},
@@ -279,6 +284,10 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 				e.google.fail = []error{calendar.ErrUnauthorized}
 			case "unusable":
 				e.google.fail = []error{calendar.ErrUnusable}
+			case "disconnected by them":
+				e.google.fail = []error{errors.New("away")}
+				require.Error(t, e.work())
+				require.NoError(t, e.cal.DisconnectAll(e.ctx, "alice"))
 			case "no room":
 				e.google.busy = []calendar.TimeSlot{{Start: e.now, End: e.now.AddDate(0, 0, 20)}}
 			case "refused":
@@ -304,6 +313,31 @@ func (s *InboundSuite) TestOtherBookingOutcomes() {
 			require.NotNil(t, entries[0].SettledAt, tc.name)
 		})
 	}
+}
+
+// Both what became of the old time and of the new one is said, also when the first
+// message does not get through at once.
+func (s *InboundSuite) TestRefusedRemovalIsSaidToo() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		goal := e.goal("Write")
+		e.say("alice", "next")
+		e.say("alice", "yes")
+		require.Contains(t, e.told().text, "It's in your calendar for today 12:15")
+		later := e.now.Add(3 * time.Hour)
+		_, err := e.coach.AcceptProposal(e.rest(), "alice", goal.GetID(), "", 0, &later)
+		require.NoError(t, err)
+		e.google.keep = calendar.ErrUnusable
+		e.messenger.failures = 1
+		require.Error(t, e.work())
+		before := len(e.messenger.Sent())
+		require.NoError(t, e.work())
+		sent := e.messenger.Sent()[before-1:]
+		require.Len(t, sent, 3)
+		require.Equal(t, "I couldn't take the block for today 12:15 out of your calendar. "+
+			"Please delete it there yourself.", sent[1].text)
+		require.Equal(t, sent[0], sent[1], "the same message as the one that may have arrived")
+		require.Contains(t, sent[2].text, "It's in your calendar for today 15:00")
+	})
 }
 
 // An offer does without a calendar that is slow, fails or is gone.

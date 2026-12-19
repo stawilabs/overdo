@@ -57,7 +57,7 @@ func (r *calendarEntryRepository) Save(ctx context.Context, entry *models.Calend
 		}
 		return nil
 	}
-	now := time.Now()
+	now := time.Now().Truncate(time.Microsecond) // as it is stored, since message ids depend on it
 	res := db.Table(models.CalendarEntry{}.TableName()).
 		Where("id = ? AND version = ? AND deleted_at IS NULL", entry.ID, entry.Version).
 		Updates(map[string]any{

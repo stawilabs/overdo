@@ -28,6 +28,9 @@ const (
 // ErrCalendarNotConnected means the user has no usable calendar connection.
 var ErrCalendarNotConnected = errors.New("calendar not connected")
 
+// errRevokedBefore means that it was known already that the connection is over.
+var errRevokedBefore = fmt.Errorf("%w before", calendar.ErrRevoked)
+
 // errConnectionChanged means someone else replaced the tokens that were in use.
 var errConnectionChanged = errors.New("the calendar connection changed meanwhile")
 
@@ -62,14 +65,14 @@ func (s *CalendarService) gated(
 					}
 				}, nil
 			}
-			next, err := s.Connections.NextAllowedAt(callCtx, userID, name)
+			row, err := s.Connections.Get(callCtx, userID, provider)
 			if repository.IsNotFound(err) {
 				return nil, ErrCalendarNotConnected
 			}
 			if err != nil {
 				return nil, err
 			}
-			wait := time.Until(next)
+			wait := time.Until(row.NextAllowedAt)
 			// The margin is for replicas whose clocks differ.
 			if wait > lease+callMargin || time.Now().After(giveUpAt) {
 				return nil, &calendar.ThrottledError{RetryAfter: max(wait, gatePoll)}
@@ -283,12 +286,16 @@ func (c *connection) revoked(ctx context.Context, sealed string) error {
 // renew is set, with the refresh token as it is stored.
 func (c *connection) tokens(ctx context.Context, renew bool) (*calendar.OAuthTokens, string, error) {
 	s := c.service
-	stored, err := s.Connections.GetByUserAndProvider(ctx, c.userID, c.name)
-	if repository.IsNotFound(err) {
+	stored, err := s.Connections.Get(ctx, c.userID, c.name)
+	switch {
+	case repository.IsNotFound(err):
 		return nil, "", ErrCalendarNotConnected
-	}
-	if err != nil {
+	case err != nil:
 		return nil, "", err
+	case stored.Status == models.ConnectionRevoked:
+		return nil, "", errRevokedBefore
+	case stored.Status != models.ConnectionActive:
+		return nil, "", ErrCalendarNotConnected
 	}
 	access, err := s.open(stored.AccessToken)
 	if err != nil {

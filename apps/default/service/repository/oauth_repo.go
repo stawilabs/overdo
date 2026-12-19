@@ -23,6 +23,8 @@ const (
 // OAuthTokenRepository keeps people's calendar connections: one row for each person
 // and provider, which stays when the connection ends, as the provider's limits do.
 type OAuthTokenRepository interface {
+	// Get returns the connection whatever its status, or a not-found error.
+	Get(ctx context.Context, userID string, provider models.CalendarProvider) (*models.OAuthToken, error)
 	// GetByUserAndProvider returns an active connection, or a not-found error.
 	GetByUserAndProvider(
 		ctx context.Context,
@@ -54,8 +56,6 @@ type OAuthTokenRepository interface {
 	// ReleaseCall ends a call that was reserved until reservedUntil: the next may
 	// be made at next. A next that is later than what is stored always counts.
 	ReleaseCall(ctx context.Context, userID, provider string, reservedUntil, next time.Time) error
-	// NextAllowedAt returns when the next call may be made, or a not-found error.
-	NextAllowedAt(ctx context.Context, userID, provider string) (time.Time, error)
 }
 
 type oauthTokenRepository struct{ pool pool.Pool }
@@ -71,6 +71,18 @@ func NewOAuthTokenRepository(dbPool pool.Pool) OAuthTokenRepository {
 func (r *oauthTokenRepository) connection(ctx context.Context, userID, provider string) *gorm.DB {
 	return r.pool.DB(ctx, false).Table(models.OAuthToken{}.TableName()).
 		Where("user_id = ? AND provider = ? AND deleted_at IS NULL", userID, provider)
+}
+
+func (r *oauthTokenRepository) Get(
+	ctx context.Context,
+	userID string,
+	provider models.CalendarProvider,
+) (*models.OAuthToken, error) {
+	token := &models.OAuthToken{}
+	if err := r.connection(ctx, userID, string(provider)).First(token).Error; err != nil {
+		return nil, fmt.Errorf("get calendar connection: %w", err)
+	}
+	return token, nil
 }
 
 func (r *oauthTokenRepository) GetByUserAndProvider(
@@ -226,12 +238,4 @@ func (r *oauthTokenRepository) ReleaseCall(
 		return fmt.Errorf("release calendar call: %w", err)
 	}
 	return nil
-}
-
-func (r *oauthTokenRepository) NextAllowedAt(ctx context.Context, userID, provider string) (time.Time, error) {
-	token := &models.OAuthToken{}
-	if err := r.connection(ctx, userID, provider).Select(columnNextAllowedAt).First(token).Error; err != nil {
-		return time.Time{}, fmt.Errorf("get next calendar call: %w", err)
-	}
-	return token.NextAllowedAt, nil
 }

@@ -1,7 +1,6 @@
 package business
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -183,7 +182,8 @@ type Booking struct {
 // Sync brings the calendar in line with the goal: it removes the events to come of
 // steps that are not agreed any more, and books the agreed time of the current one,
 // at exactly that time or not at all. It can be called again at any point, and by
-// several at once, to the same effect. A Booking is returned until it is settled.
+// several at once, to the same effect. A Booking is returned until it is settled;
+// after that there may be another.
 func (s *CalendarService) Sync(ctx context.Context, goalID string) (*Booking, error) {
 	for range syncTries {
 		booking, again, err := s.sync(ctx, goalID)
@@ -199,9 +199,6 @@ func (s *CalendarService) Sync(ctx context.Context, goalID string) (*Booking, er
 
 // Settle notes that the person was told of the booking.
 func (s *CalendarService) Settle(ctx context.Context, b *Booking) error {
-	if b.entry == nil {
-		return nil
-	}
 	b.entry.SettledAt = timePtr(s.Now())
 	err := s.Entries.Save(ctx, b.entry)
 	if errors.Is(err, repository.ErrConflict) {
@@ -236,21 +233,24 @@ func (s *CalendarService) sync(ctx context.Context, goalID string) (*Booking, bo
 
 	now := s.Now()
 	var entry *models.CalendarEntry
-	var notice *Booking
 	for _, e := range entries {
-		if e.Live() && e.StartsAt.After(now) && (agreed == nil || e.AcceptedEventID != agreed.acceptedID) {
-			problem, removeErr := s.remove(ctx, e)
-			if removeErr != nil {
-				return nil, false, removeErr
-			}
-			notice = cmp.Or(problem, notice)
-		}
 		if agreed != nil && e.TaskEventID == agreed.taskID {
 			entry = e
 		}
+		if agreed != nil && e.AcceptedEventID == agreed.acceptedID {
+			continue
+		}
+		if e.Live() && e.StartsAt.After(now) {
+			if err = s.remove(ctx, e); err != nil {
+				return nil, false, err
+			}
+		}
+		if untold(e) { // comes first, as a new booking may take over the entry
+			return newNotice(ctx, e), false, nil
+		}
 	}
-	if agreed == nil || (notice != nil && notice.Reason == models.ReasonDisconnected) {
-		return notice, false, nil
+	if agreed == nil {
+		return nil, false, nil
 	}
 	if entry == nil || entry.AcceptedEventID != agreed.acceptedID {
 		if goal.Status != models.GoalStatusActive || !agreed.start.After(now) {
@@ -306,8 +306,10 @@ func (s *CalendarService) book(
 ) error {
 	externalID, reason, next, err := s.place(ctx, goal, agreed, entry)
 	switch {
-	case errors.Is(err, calendar.ErrRevoked), errors.Is(err, ErrCalendarNotConnected):
+	case errors.Is(err, calendar.ErrRevoked):
 		reason = models.ReasonDisconnected
+	case errors.Is(err, ErrCalendarNotConnected):
+		reason = models.ReasonNotConnected
 	case errors.Is(err, calendar.ErrEventRemoved):
 		reason = models.ReasonRemoved
 	case errors.Is(err, calendar.ErrUnusable):
@@ -428,35 +430,43 @@ func eventKey(entry *models.CalendarEntry) string {
 	return fmt.Sprintf("%s:%d", entry.AcceptedEventID, entry.StartsAt.Unix())
 }
 
-// remove takes the event of entry, and no other, out of the calendar. The person
-// is told when the connection turns out to be over, or the event has to stay.
-func (s *CalendarService) remove(ctx context.Context, entry *models.CalendarEntry) (*Booking, error) {
+// remove takes the event of entry, and no other, out of the calendar. When the
+// connection turns out to be over, or the event has to stay, the entry says so.
+func (s *CalendarService) remove(ctx context.Context, entry *models.CalendarEntry) error {
 	if entry.Status == models.CalendarStatusBooking && s.Now().Sub(entry.ModifiedAt) < bookingLease {
-		return nil, ErrBookingBusy
-	}
-	var problem *Booking
-	notice := func(reason string) *Booking {
-		return &Booking{
-			GoalID: entry.GoalID, Reason: reason, Start: entry.StartsAt, AcceptedAt: s.Now(),
-			MessageID: turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.CreatedAt), "message"),
-		}
+		return ErrBookingBusy
 	}
 	if conn, ok := s.connectionOf(entry, nil); ok {
 		err := conn.remove(conn.gated(ctx), entry)
 		switch {
+		case errors.Is(err, calendar.ErrUnusable), errors.Is(err, errRevokedBefore):
+			util.Log(ctx).WithError(err).Warn("a calendar event cannot be removed", "goal_id", entry.GoalID)
+			entry.Reason, entry.SettledAt = models.ReasonNotRemoved, nil
 		case errors.Is(err, calendar.ErrRevoked):
-			problem = notice(models.ReasonDisconnected)
-		case errors.Is(err, calendar.ErrUnusable):
-			util.Log(ctx).WithError(err).Warn("a calendar refuses to remove an event", "goal_id", entry.GoalID)
-			problem = notice(models.ReasonNotRemoved)
+			entry.Reason, entry.SettledAt = models.ReasonDisconnected, nil
 		case errors.Is(err, ErrCalendarNotConnected):
 			util.Log(ctx).Info("a calendar event stays, as the calendar is disconnected", "goal_id", entry.GoalID)
 		case err != nil:
-			return nil, err
+			return err
 		}
 	}
 	entry.Status = models.CalendarStatusCancelled
-	return problem, s.Entries.Save(ctx, entry)
+	return s.Entries.Save(ctx, entry)
+}
+
+// untold reports whether the person has yet to learn something from an entry that
+// is not the current one.
+func untold(e *models.CalendarEntry) bool {
+	return !e.Live() && e.SettledAt == nil &&
+		(e.Reason == models.ReasonDisconnected || e.Reason == models.ReasonNotRemoved)
+}
+
+func newNotice(ctx context.Context, entry *models.CalendarEntry) *Booking {
+	return &Booking{
+		GoalID: entry.GoalID, Reason: entry.Reason, Start: entry.StartsAt, AcceptedAt: entry.ModifiedAt,
+		MessageID: turnEntityID(WithTurnKey(ctx, "calendar-lost:"+eventKey(entry), entry.ModifiedAt), "message"),
+		entry:     entry,
+	}
 }
 
 // record stores the outcome of a booking in the goal's events, once.

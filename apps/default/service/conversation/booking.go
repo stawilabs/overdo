@@ -83,15 +83,19 @@ func (w *bookingWorker) sync(ctx context.Context, goalID string) error {
 		return err
 	}
 	ctx = actAs(ctx, goal.UserID, goal.TenantID, goal.PartitionID)
-	booking, err := w.Calendar.Sync(ctx, goalID)
-	if err != nil || booking == nil {
-		return err
+	for {
+		booking, syncErr := w.Calendar.Sync(ctx, goalID)
+		if syncErr != nil || booking == nil {
+			return syncErr
+		}
+		if err = w.tell(ctx, goal.UserID, booking); err != nil {
+			return err
+		}
+		util.Log(ctx).Info("calendar followed a goal", "goal_id", goalID, "reason", booking.Reason)
+		if err = w.Calendar.Settle(ctx, booking); err != nil {
+			return err
+		}
 	}
-	if err = w.tell(ctx, goal.UserID, booking); err != nil {
-		return err
-	}
-	util.Log(ctx).Info("calendar followed a goal", "goal_id", goalID, "reason", booking.Reason)
-	return w.Calendar.Settle(ctx, booking)
 }
 
 // tell writes the outcome of b to the person, if there is anything to say and they
