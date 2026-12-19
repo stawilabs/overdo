@@ -115,11 +115,18 @@ on the inbound queue, is applied to the same goals the API serves, and gets one 
 A complete inbound queue URI for NATS:
 
 ```text
-nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
+nats://nats:4222?jetstream=true&subject=overdo.conversation.inbound&stream_name=OVERDO_CONVERSATION&stream_subjects=overdo.conversation.inbound&stream_retention=workqueue&consumer_durable_name=overdo_conversation_inbound&consumer_filter_subject=overdo.conversation.inbound&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=64&receive_batch_max_batch_size=1&receive_batch_max_handlers=1
 ```
 
 Overdo itself retries a message for about 30 seconds, which covers short problems. After that the queue brings it back:
-after 5 minutes, then 15, then every hour, for as long as it takes, so a longer outage loses no message and no reply.
+after 5 minutes, then 15, then every hour.
+
+`consumer_max_ack_pending` is how many messages all replicas together have in hand, and those that wait for another try
+count too: 64 of them stop the queue for everyone until the first comes back. So a message that still fails 6 hours after
+Overdo first saw it is given up, and the person is asked to send it again if they can be reached. An outage that long
+costs at most the messages in hand; the others are still in the queue and are answered afterwards. After an outage of
+more than 20 minutes it can take up to an hour until the queue goes on.
+
 NATS takes `ack_wait` from the first `consumer_backoff` step. In staging and production a `nats://` URI is refused
 unless it has `jetstream=true`, explicit acks (the default), a `consumer_durable_name`, `consumer_backoff` steps of 5
 minutes or more, `consumer_max_deliver=-1`, `receive_batch_max_batch_size=1` and `receive_batch_max_handlers=1`.
@@ -213,7 +220,7 @@ Frame exports them when a metrics exporter is configured (`OTEL_METRICS_EXPORTER
 | `overdo_turns_total` | `path` fast, llm, none; `intent`; `status` | Messages that were `replied`, `deferred`, `refused` or `dropped`; also deliveries that were `returned` to the queue after a failure or went back `waiting` for the person's other messages |
 | `overdo_reply_seconds` | `path` | From when Overdo first saw a message until its reply was handed over |
 | `overdo_inbound_lag_seconds` | | From when a message was written until Overdo first saw it. The time is the one in its id, which the sender chose: whole seconds, and left out when impossible |
-| `overdo_inbound_given_up_total` | `reason` undecodable, unaddressed, partition | Messages dropped for good before they became a turn |
+| `overdo_inbound_given_up_total` | `reason` undecodable, unaddressed, partition, failing | Messages dropped for good: unusable ones, and those that kept failing for 6 hours |
 | `overdo_sends_total` | `outcome` sent, refused, failed | Tries to hand a message to the notification service |
 | `overdo_llm_seconds` | `op`, `outcome` ok, failed, unusable | Model calls, with their retries |
 | `overdo_checkins_total` | `kind`, `result` | Timers that were `scheduled`, and what became of those that fired. `failed` is one try |

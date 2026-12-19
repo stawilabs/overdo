@@ -44,7 +44,7 @@ var metrics = sync.OnceValue(func() *instruments {
 		metric.WithDescription("From when a message was written until Overdo first saw it, to the second"),
 		metric.WithExplicitBucketBoundaries([]float64{1, 2, 3, 5, 10, 30, 60, 300, 900, 3600, 21600, 86400}...))
 	m.inboundGivenUp, _ = meter.Int64Counter("overdo_inbound_given_up_total",
-		metric.WithDescription("Inbound deliveries that were dropped for good without becoming a turn"))
+		metric.WithDescription("Inbound messages that were dropped for good: unusable, or failing for hours"))
 	m.sends, _ = meter.Int64Counter("overdo_sends_total",
 		metric.WithDescription("Messages handed to the notification service, each try, by outcome"))
 	m.checkins, _ = meter.Int64Counter("overdo_checkins_total",
@@ -104,10 +104,15 @@ func countReturned(ctx context.Context, turn *models.Turn, err error) {
 		turn = &models.Turn{}
 	}
 	status := statusReturned
-	if errors.Is(err, errTooManyWait) || errors.Is(err, errPersonClaimed) || errors.Is(err, errTurnLeased) {
+	if waits(err) {
 		status = statusWaiting
 	}
 	countTurn(ctx, turn, status)
+}
+
+// waits reports whether err only says that the person's other messages come first.
+func waits(err error) bool {
+	return errors.Is(err, errTooManyWait) || errors.Is(err, errPersonClaimed) || errors.Is(err, errTurnLeased)
 }
 
 func recordReply(ctx context.Context, turn *models.Turn) {

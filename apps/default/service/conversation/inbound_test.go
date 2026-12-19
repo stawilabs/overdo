@@ -16,6 +16,7 @@ import (
 	"github.com/pitabwire/frame/v3/datastore/pool"
 	"github.com/pitabwire/frame/v3/frametests"
 	"github.com/pitabwire/frame/v3/frametests/definition"
+	"github.com/pitabwire/frame/v3/frametests/deps/testnats"
 	"github.com/pitabwire/frame/v3/frametests/deps/testpostgres"
 	"github.com/pitabwire/frame/v3/queue"
 	"github.com/pitabwire/frame/v3/security"
@@ -478,7 +479,9 @@ func TestInbound(t *testing.T) {
 
 func (s *InboundSuite) SetupSuite() {
 	s.InitResourceFunc = func(_ context.Context) []definition.TestResource {
-		return []definition.TestResource{testpostgres.NewWithOpts("overdo_test", definition.WithUserName("overdo"))}
+		return []definition.TestResource{
+			testpostgres.NewWithOpts("overdo_test", definition.WithUserName("overdo")), testnats.New(),
+		}
 	}
 	s.FrameBaseTestSuite.SetupSuite()
 }

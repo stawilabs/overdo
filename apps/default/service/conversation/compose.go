@@ -21,6 +21,7 @@ const (
 	slowDownText  = "You're sending a lot — give me a moment."
 	overQuotaText = "I've done all the thinking I can for today, but the simple things still work: " +
 		"“yes”, “no”, “done 45”, “status” or “stop”. Ask me the rest tomorrow."
+	givenUpText    = "Sorry, something went wrong with your message and I couldn't finish it. Could you send it again?"
 	textOnlyText   = "I can only read text for now. Could you write that out for me?"
 	askGoalText    = "What's one goal you want real progress on?"
 	noGoalText     = "You don't have a goal yet. " + askGoalText

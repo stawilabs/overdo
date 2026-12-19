@@ -25,8 +25,11 @@ const (
 	maxWaiting = 3
 
 	defaultRetryFor = 30 * time.Second
-	firstRetryPause = 200 * time.Millisecond
-	maxRetryPause   = 2 * time.Second
+	// defaultGiveUpAfter outlasts most outages. One that is longer costs the replies
+	// of the few messages in hand; the others were not tried yet.
+	defaultGiveUpAfter = 6 * time.Hour
+	firstRetryPause    = 200 * time.Millisecond
+	maxRetryPause      = 2 * time.Second
 )
 
 var (

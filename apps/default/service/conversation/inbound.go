@@ -43,6 +43,7 @@ const (
 	// turn uses models.TurnDeferred.
 	intentOverQuota = "over_quota"
 	intentSlowDown  = "slow_down"
+	intentGivenUp   = "given_up"
 )
 
 var errTenancySkipped = errors.New("tenancy checks are disabled on this delivery")
@@ -83,6 +84,9 @@ type InboundDeps struct {
 	// RetryFor is how long one delivery keeps trying past a short problem before
 	// it goes back to the queue; 0 means 30 seconds.
 	RetryFor time.Duration
+	// GiveUpAfter is how long after it was first seen a message that fails is
+	// given up; 0 means 6 hours.
+	GiveUpAfter time.Duration
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }
@@ -105,6 +109,9 @@ type inboundHandler struct {
 func NewInboundHandler(deps InboundDeps) queue.SubscribeWorker {
 	if deps.RetryFor == 0 {
 		deps.RetryFor = defaultRetryFor
+	}
+	if deps.GiveUpAfter == 0 {
+		deps.GiveUpAfter = defaultGiveUpAfter
 	}
 	if deps.Now == nil {
 		deps.Now = time.Now
@@ -152,8 +159,36 @@ func (h *inboundHandler) Handle(ctx context.Context, headers map[string]string, 
 	hd := &hold{userID: userID, messageID: messageID, leases: map[string]time.Time{}}
 	defer h.release(ctx, hd, true)
 	err := retry(ctx, h.RetryFor, messageID, func() error { return h.handleTurn(ctx, hd, m) })
+	if err != nil && ctx.Err() == nil && !waits(err) && hd.turn != nil &&
+		time.Since(hd.turn.CreatedAt) > h.GiveUpAfter {
+		err = h.giveUp(ctx, hd, err)
+	}
 	countReturned(ctx, hd.turn, err)
 	return err
+}
+
+// giveUp ends a turn that has failed with why for too long. A message that waits for
+// another try counts as in hand on the queue, so a few that never succeed would keep
+// everyone's from being delivered. The person is told, unless telling them is what fails.
+func (h *inboundHandler) giveUp(ctx context.Context, hd *hold, why error) error {
+	turn := hd.turn
+	if turn.Status == models.TurnReceived {
+		if err := h.markApplied(ctx, hd, turn, intentGivenUp, givenUpText); err != nil {
+			return errors.Join(why, err)
+		}
+	}
+	if turn.Intent != intentGivenUp || h.reply(ctx, turn) != nil {
+		err := h.Turns.MarkStatus(ctx, turn.MessageID, models.TurnRefused)
+		if err != nil && !errors.Is(err, repository.ErrConflict) {
+			return errors.Join(why, err)
+		}
+		if err == nil {
+			countTurn(ctx, turn, models.TurnRefused)
+		}
+	}
+	util.Log(ctx).WithError(why).Error("gave up a message that kept failing", "message_id", turn.MessageID)
+	countGivenUp(ctx, "failing")
+	return nil
 }
 
 // inbound is one delivery of a message.
