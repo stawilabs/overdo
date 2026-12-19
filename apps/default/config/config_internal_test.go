@@ -36,6 +36,30 @@ func TestValidateRuntime(t *testing.T) {
 	require.ErrorContains(t, (&Config{}).ValidateRuntime(), "LLM_API_KEY")
 }
 
+// The first release goes out with conversations off and no calendar. It knows nothing of
+// queues, so none may be asked of it.
+func TestProductionStartsWithoutConversations(t *testing.T) {
+	for _, name := range []string{
+		"CONVERSATIONS_ENABLED", "GOOGLE_CLIENT_ID", "MICROSOFT_CLIENT_ID", "QUEUE_CALENDAR_OPS_URI",
+		"QUEUE_CONVERSATION_INBOUND_URI", "QUEUE_CHECKIN_INGEST_URI", "QUEUE_JOBS_URI",
+	} {
+		t.Setenv(name, "") // restores it afterwards
+		require.NoError(t, os.Unsetenv(name))
+	}
+	t.Setenv("SERVICE_ENVIRONMENT", "production")
+	t.Setenv("CONVERSATIONS_ENABLED", "false")
+	t.Setenv("LLM_API_KEY", "k")
+	t.Setenv("LLM_MODEL", "m")
+	cfg, err := frameconfig.FromEnv[Config]()
+	require.NoError(t, err)
+	require.True(t, cfg.inDeployedEnvironment())
+	require.NoError(t, cfg.ValidateRuntime())
+	require.False(t, cfg.CalendarEnabled())
+
+	cfg.GoogleClientID = "id"
+	require.ErrorContains(t, cfg.ValidateRuntime(), "QUEUE_CALENDAR_OPS_URI must not be mem://")
+}
+
 // Each of these would let the calendar exceed a provider's limits.
 func TestCalendarLimitsAreRequired(t *testing.T) {
 	valid := func(t *testing.T) Config {

@@ -21,6 +21,15 @@ make tests  # go test -race ./...; the business tests start Postgres with testco
 make lint
 ```
 
+How well a model understands what people write is checked by hand, as it costs model calls. This sends about 30 made-up
+sentences and prints what came back for each. Name the model that reads messages, `LLM_FAST_MODEL` or else `LLM_MODEL`;
+without a URL and a model it does nothing:
+
+```sh
+MODEL_CHECK_URL=https://llm.example.org/v1 MODEL_CHECK_MODEL=small MODEL_CHECK_API_KEY=... \
+  go test ./pkg/llm -run TestModelUnderstands -count=1 -v
+```
+
 ## Release and deploy
 
 Publishing a `v*.*.*` tag builds `ghcr.io/stawilabs/overdo` (`.github/workflows/release.yaml`). Production runs from
@@ -68,6 +77,16 @@ Calls to Google and Microsoft stay within their limits whatever the number of re
 | `CALENDAR_HTTP_TIMEOUT` | Timeout of each call (`15s`, at most that) |
 | `QUEUE_CALENDAR_OPS_URI` | Overdo's own queue of bookings to make and remove, which it publishes to and consumes; same rules as the inbound queue below |
 | `CALENDAR_PUBLIC_URL` | Where browsers reach `/calendar`, like `https://api.example.org/overdo/calendar`. With conversations on, people can then say "connect my calendar" |
+
+### Upgrading from v0.1.1
+
+- Run `setup` first. The migrations only add.
+- `POST /api/v1/goals/{id}/accept` answers with `scheduled_at` and `scheduling` (`pending` or `none`) instead of `scheduled`
+  and `schedule_error`. It books the time given in `scheduled_at`, and no longer picks the first free one by itself: without
+  a time nothing is booked.
+- Add no calendar provider keys before `QUEUE_CALENDAR_OPS_URI` names a queue that lasts. It is in memory by default, which
+  loses waiting bookings on a restart, and staging and production refuse to start with that.
+- Without conversations and provider keys, no queue has to be configured.
 
 ### Going back to v0.1.1
 
