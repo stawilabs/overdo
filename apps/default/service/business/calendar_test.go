@@ -93,7 +93,8 @@ func (b *booker) taken() []business.CalendarOp {
 	for _, op := range ops {
 		work, err := b.repos.CalendarWork.Begin(b.ctx, op.Work(), time.Now())
 		require.NoError(b.t, err)
-		require.NoError(b.t, b.repos.CalendarWork.End(b.ctx, work))
+		_, err = b.repos.CalendarWork.End(b.ctx, work, time.Now())
+		require.NoError(b.t, err)
 	}
 	return ops
 }

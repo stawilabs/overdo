@@ -41,6 +41,8 @@ const (
 const (
 	IngestPending = "pending"
 	IngestDone    = "done"
+	// IngestMore is for calendar work that a worker is at: there is more to do.
+	IngestMore = "more"
 )
 
 // Checkin is one thing Overdo plans to say to a person first. The embedded

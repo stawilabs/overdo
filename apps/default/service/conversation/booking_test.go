@@ -14,6 +14,7 @@ import (
 
 	"github.com/pitabwire/frame/v3/queue"
 	"github.com/rs/xid"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"stawi.org/overdo/apps/default/service/business"
@@ -30,6 +31,8 @@ type fakeCalendar struct {
 	events map[string]calendar.Event
 	// fail are the errors of the next look-ups of free time.
 	fail []error
+	// slow is how long a look-up takes.
+	slow time.Duration
 	// stuck look-ups end only with their context.
 	stuck bool
 	// keep is why events cannot be removed, if they cannot.
@@ -59,6 +62,7 @@ func (f *fakeCalendar) BusyPeriods(
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
+	time.Sleep(f.slow)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.fail) > 0 {
@@ -103,13 +107,27 @@ func (f *fakeCalendar) DeleteEvent(_ context.Context, _ *calendar.OAuthTokens, _
 }
 
 // calendarQueue keeps the calendar work that is published.
-type calendarQueue struct{ bodies [][]byte }
+type calendarQueue struct {
+	mu     sync.Mutex
+	bodies [][]byte
+}
+
+// take empties the queue.
+func (q *calendarQueue) take() [][]byte {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	bodies := q.bodies
+	q.bodies = nil
+	return bodies
+}
 
 func (q *calendarQueue) Publish(_ context.Context, ref string, payload any, _ ...map[string]string) error {
 	if ref != business.CalendarQueue {
 		return errors.New("unexpected queue " + ref)
 	}
 	raw, err := json.Marshal(payload)
+	q.mu.Lock()
+	defer q.mu.Unlock()
 	q.bodies = append(q.bodies, raw)
 	return err
 }
@@ -407,6 +425,8 @@ func (s *InboundSuite) TestMaintenanceQueuesMissedBookings() {
 		e.say("alice", "next")
 		e.say("alice", "yes")
 		e.ops.bodies = nil
+		require.NoError(t, e.repos.CalendarWork.Unqueue(e.ctx,
+			business.CalendarOp{UserID: "alice", GoalID: goal.GetID()}.Work()))
 		e.now = time.Now().Add(20 * time.Minute)
 		report, err := conversation.NewMaintainer(conversation.MaintainerDeps{
 			Planner: e.planner, Retention: e.repos.Retention, Workers: e.workers, Calendar: e.cal,
@@ -597,5 +617,117 @@ func (s *InboundSuite) TestOnePersonsWorkIsCapped() {
 		require.Equal(t, models.CheckinScheduled, c.Status)
 		require.NoError(t, e.cal.Resume(e.ctx, c))
 		require.JSONEq(t, string(op), string(e.ops.bodies[0]))
+	})
+}
+
+// watchedWork counts the workers on each piece of work.
+type watchedWork struct {
+	repository.CalendarWorkRepository
+
+	mu           sync.Mutex
+	active, most map[string]int
+}
+
+func (w *watchedWork) Begin(ctx context.Context, work *models.Checkin, now time.Time) (*models.Checkin, error) {
+	w.mu.Lock() // so that what is counted is in the order it happened
+	defer w.mu.Unlock()
+	begun, err := w.CalendarWorkRepository.Begin(ctx, work, now)
+	if begun != nil {
+		w.active[begun.GoalID]++
+		w.most[begun.GoalID] = max(w.most[begun.GoalID], w.active[begun.GoalID])
+	}
+	return begun, err
+}
+
+func (w *watchedWork) End(ctx context.Context, begun *models.Checkin, now time.Time) (bool, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.active[begun.GoalID]--
+	return w.CalendarWorkRepository.End(ctx, begun, now)
+}
+
+// Someone who keeps agreeing on other times for one goal keeps one worker busy, and
+// the last time counts.
+func (s *InboundSuite) TestOneWorkerForAGoal() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		work := &watchedWork{
+			CalendarWorkRepository: e.repos.CalendarWork, active: map[string]int{}, most: map[string]int{},
+		}
+		e.cal.Work = work
+		e.google.slow = 20 * time.Millisecond
+		e.worker.Planner, e.worker.RetryFor = e.planner, 10*time.Second
+		worker := conversation.NewBookingWorker(e.worker)
+		id, op := e.agreedBy("alice", models.CalendarProviderGoogle, "Write")
+		_, bobs := e.agreedBy("bob", models.CalendarProviderGoogle, "Read")
+
+		var wg sync.WaitGroup
+		deliver := func(body []byte) {
+			wg.Go(func() { assert.NoError(t, worker.Handle(e.ctx, nil, body)) })
+		}
+		deliver(op)
+		var last time.Time
+		for i := range 50 {
+			last = e.now.Add(time.Duration(60+i) * time.Minute)
+			_, err := e.coach.AcceptProposal(e.rest(), "alice", id, "", 0, &last)
+			require.NoError(t, err)
+			deliver(op) // as if each accept had sent one
+			if i == 10 {
+				deliver(bobs)
+			}
+		}
+		for {
+			wg.Wait()
+			bodies := e.ops.take()
+			if len(bodies) == 0 {
+				break
+			}
+			for _, body := range bodies {
+				deliver(body)
+			}
+		}
+		require.Equal(t, 1, work.most[id])
+		require.Equal(t, models.CheckinCancelled, e.waiting(id).Status)
+		require.Len(t, e.google.events, 2)
+		starts := map[int64]bool{}
+		for _, ev := range e.google.events {
+			starts[ev.Start.Unix()] = true
+		}
+		require.True(t, starts[last.Unix()], "the last time")
+		require.True(t, starts[e.now.Add(3*time.Hour).Unix()], "bob's")
+	})
+}
+
+// A worker that is gone is replaced after a while. If it was only slow, it changes
+// nothing any more.
+func (s *InboundSuite) TestGoneWorkerIsReplaced() {
+	s.run(func(t *testing.T, e *inboundEnv) {
+		rows := e.repos.CalendarWork
+		op := business.CalendarOp{UserID: "alice", GoalID: "g"}
+		first, err := rows.Begin(e.ctx, op.Work(), e.now)
+		require.NoError(t, err)
+		refused, err := rows.Begin(e.ctx, op.Work(), e.now.Add(3*time.Minute))
+		require.NoError(t, err)
+		require.Nil(t, refused)
+		later := e.now.Add(5 * time.Minute) // the first time the queue delivers it again
+		second, err := rows.Begin(e.ctx, op.Work(), later)
+		require.NoError(t, err)
+		require.NotNil(t, second)
+
+		more, err := rows.End(e.ctx, first, later)
+		require.NoError(t, err)
+		require.False(t, more)
+		_, err = e.repos.Checkin.Schedule(e.ctx, first, "")
+		require.ErrorIs(t, err, repository.ErrConflict)
+		needed, err := rows.Queue(e.ctx, op.Work(), later)
+		require.NoError(t, err)
+		require.False(t, needed, "the second one is still at it")
+		more, err = rows.End(e.ctx, second, later)
+		require.NoError(t, err)
+		require.True(t, more)
+		third, err := rows.Begin(e.ctx, op.Work(), later)
+		require.NoError(t, err)
+		more, err = rows.End(e.ctx, third, later)
+		require.NoError(t, err)
+		require.False(t, more)
 	})
 }

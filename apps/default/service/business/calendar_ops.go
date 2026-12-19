@@ -91,6 +91,16 @@ func (s *CalendarService) queue(ctx context.Context, op CalendarOp, work *models
 	return nil
 }
 
+// Finish notes that begun work is done. If there is more for it by now, that is
+// queued.
+func (s *CalendarService) Finish(ctx context.Context, begun *models.Checkin) error {
+	more, err := s.Work.End(ctx, begun, s.Now())
+	if err != nil || !more {
+		return err
+	}
+	return s.Resume(ctx, begun)
+}
+
 // Resume queues the work that waited for its time.
 func (s *CalendarService) Resume(ctx context.Context, work *models.Checkin) error {
 	op := CalendarOp{UserID: work.UserID, GoalID: work.GoalID}

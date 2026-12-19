@@ -100,17 +100,18 @@ func (w *bookingWorker) Handle(ctx context.Context, _ map[string]string, body []
 	}
 	switch {
 	case err == nil:
-		if err = w.Calendar.Work.End(ctx, work); err != nil {
-			util.Log(ctx).WithError(err).Warn("could not note that calendar work is done", "id", id)
-		}
-		return nil
-	case ctx.Err() != nil || w.Planner == nil:
+		// If this fails, the message comes again, as there may be more to do.
+		return w.Calendar.Finish(ctx, work)
+	case ctx.Err() != nil:
 		return err
+	case w.Planner == nil:
+		return errors.Join(err, w.Calendar.Work.Return(ctx, work, w.Now()))
 	}
 	return w.wait(ctx, work, err)
 }
 
-// begin takes up the work of op. It returns nil when its goal or link is gone.
+// begin takes up the work of op. It returns nil when its goal or link is gone, or
+// another worker is at it, who does it once more then.
 func (w *bookingWorker) begin(ctx context.Context, op business.CalendarOp) (*models.Checkin, error) {
 	var of data.BaseModel
 	if op.LinkID != "" {
@@ -160,7 +161,7 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 	wait += rand.N(wait / waitSpread) //nolint:gosec // spreads people, not security
 	err := w.Planner.place(ctx, work, work.AgreedAt, now.Add(wait))
 	if errors.Is(err, repository.ErrConflict) {
-		return nil // there is another message for it by now
+		return nil // another worker took over
 	}
 	if err == nil {
 		util.Log(ctx).WithError(why).Info("calendar work waits", "id", work.GoalID, "wait", wait.String())

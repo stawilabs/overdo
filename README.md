@@ -185,7 +185,7 @@ The queue of calendar work, which is what to book, what to remove, and the messa
 nats://nats:4222?jetstream=true&subject=overdo.calendar.ops&stream_name=OVERDO_CALENDAR&stream_subjects=overdo.calendar.ops&stream_retention=workqueue&consumer_durable_name=overdo_calendar_ops&consumer_filter_subject=overdo.calendar.ops&consumer_ack_policy=explicit&consumer_deliver_policy=all&consumer_backoff=5m,15m,1h&consumer_max_deliver=-1&consumer_max_ack_pending=1000
 ```
 
-Each goal has at most one message waiting there, and one delivery tries for about 20 seconds. Work that has to wait longer,
+Each goal has at most one message waiting there and one worker, who does what came in meanwhile next. One delivery tries for about 20 seconds. Work that has to wait longer,
 for a provider that is down, a person's limits or because three others of the same person are going on, is taken off the
 queue and brought back by the timers of check-ins: after a minute at first, then less often, every 15 minutes at most, or
 when the provider allows it. So nobody's work holds up anyone else's. `consumer_max_ack_pending` is how many messages all

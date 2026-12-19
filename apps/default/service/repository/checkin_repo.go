@@ -13,7 +13,10 @@ import (
 	"stawi.org/overdo/apps/default/service/models"
 )
 
-const columnIngestStatus = "ingest_status"
+const (
+	columnAgreedAt     = "agreed_at"
+	columnIngestStatus = "ingest_status"
+)
 
 // CheckinRepository stores the check-ins planned for each goal.
 type CheckinRepository interface {
@@ -94,7 +97,7 @@ func (r *checkinRepository) Schedule(
 		Where("id = ? AND version = ? AND status = ? AND deleted_at IS NULL", c.ID, c.Version, c.Status).
 		Where("message_id = ?", c.MessageID).
 		Updates(map[string]any{
-			"agreed_at":        next.AgreedAt,
+			columnAgreedAt:     next.AgreedAt,
 			"due_at":           next.DueAt,
 			columnStatus:       next.Status,
 			columnIngestStatus: next.IngestStatus,
