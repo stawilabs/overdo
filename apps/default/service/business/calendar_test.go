@@ -46,10 +46,18 @@ func (e *env) booker(ctx context.Context, t *testing.T) *booker {
 	authorize(t, b.cal)
 	_, err := e.prefs.Update(ctx, "alice", &business.PreferencesUpdate{WorkingDays: []int{0, 1, 2, 3, 4, 5, 6}})
 	require.NoError(t, err)
-	events := b.cal.Follow(e.repos.Event, true)
-	b.coach = business.NewCoachService(events, e.repos.Goal, e.repos.LLMUsage, e.llm, b.cal, 0)
-	b.goals = business.NewGoalService(e.repos.Goal, events)
+	b.noTimers(false)
 	return b
+}
+
+// noTimers is for a service without conversations.
+func (b *booker) noTimers(without bool) {
+	deps := b.cal.CalendarDeps
+	deps.NoTimers = without
+	b.cal = business.NewCalendarService(deps)
+	events := b.cal.Follow(b.repos.Event)
+	b.coach = business.NewCoachService(events, b.repos.Goal, b.repos.LLMUsage, b.llm, b.cal, 0)
+	b.goals = business.NewGoalService(b.repos.Goal, events)
 }
 
 // tomorrow is a time within working hours, which are from 9 to 17 in UTC.
@@ -210,6 +218,7 @@ func (s *Suite) TestAcceptEnqueuesExactSlot() {
 func (s *Suite) TestEndingWaitsForTheQueue() {
 	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
 		b := e.booker(ctx, t)
+		b.noTimers(true)
 		for name, end := range map[string]func(id string) error{
 			"rejected": func(id string) error { return b.coach.RejectProposal(ctx, "alice", id, "", "") },
 			"done":     func(id string) error { return b.coach.CompleteSession(ctx, "alice", id, "", 30, "", true) },
@@ -238,15 +247,71 @@ func (s *Suite) TestEndingWaitsForTheQueue() {
 		}
 
 		// With maintenance, it goes on.
+		b.noTimers(false)
 		id, _ := b.goal("maintained")
 		b.accept(id, tomorrow(10, 0))
 		require.Empty(t, b.book(id).Reason)
 		b.taken()
 		e.queue.err = errors.New("broker down")
-		events := b.cal.Follow(e.repos.Event, false)
-		coach := business.NewCoachService(events, e.repos.Goal, e.repos.LLMUsage, e.llm, b.cal, 0)
-		require.NoError(t, coach.RejectProposal(ctx, "alice", id, "", ""))
+		require.NoError(t, b.coach.RejectProposal(ctx, "alice", id, "", ""))
 	})
+}
+
+// A request that ends between noting its message and sending it, with no chance to
+// take that back, does not keep the next one from sending it.
+func (s *Suite) TestUnsentMessageIsSentByTheRepeat() {
+	s.run(0, func(t *testing.T, ctx context.Context, e *env) {
+		b := e.booker(ctx, t)
+		for _, without := range []bool{false, true} {
+			b.noTimers(without)
+			id, _ := b.goal(strconv.FormatBool(without))
+			at := tomorrow(10, 0)
+			request, cancel := context.WithCancel(ctx)
+			e.queue.during = cancel
+			_, err := b.coach.AcceptProposal(request, "alice", id, "", 30, &at)
+			require.ErrorIs(t, err, business.ErrTryAgain)
+			e.queue.during = nil
+			require.Empty(t, e.queue.take())
+			require.Equal(t, business.SchedulingPending, b.accept(id, at).Scheduling)
+			require.Len(t, e.queue.take(), 1)
+
+			// One that was sent is enough, if there is somebody to bring it back.
+			b.accept(id, at)
+			require.Len(t, e.queue.take(), map[bool]int{false: 0, true: 1}[without])
+		}
+
+		// The same for work whose timer is not there.
+		b.noTimers(false)
+		id, _ := b.goal("Read")
+		at := tomorrow(12, 0)
+		b.accept(id, at)
+		e.queue.take()
+		for _, c := range []struct {
+			ingest   string
+			due, set time.Duration
+			sent     int
+		}{
+			{models.IngestDone, time.Hour, -time.Hour, 0},
+			{models.IngestDone, -time.Hour, -time.Hour, 1},
+			{models.IngestPending, time.Hour, 0, 0},
+			{models.IngestPending, time.Hour, -time.Hour, 1},
+		} {
+			require.NoError(t, b.waits(id, c.ingest, time.Now().Add(c.due), time.Now().Add(c.set)))
+			b.accept(id, at)
+			require.Len(t, e.queue.take(), c.sent, "%+v", c)
+		}
+	})
+}
+
+// waits makes the work for a goal wait for a timer.
+func (b *booker) waits(goalID, ingest string, due, set time.Time) error {
+	return b.pool.DB(b.ctx, false).
+		Table(models.Checkin{}.TableName()).
+		Where("goal_id = ? AND kind = ?", goalID, models.CheckinCalendar).
+		Updates(map[string]any{
+			"status": models.CheckinScheduled, "ingest_status": ingest, "due_at": due, "modified_at": set,
+		}).
+		Error
 }
 
 // A step accepted for another time moves, and back again.

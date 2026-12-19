@@ -75,18 +75,22 @@ func (s *CalendarService) NotBooked(ctx context.Context, goalID, acceptedID stri
 }
 
 // Requeue is Enqueue without looking for a connection. While a message for the same
-// goal or link is waiting, there is no need for another.
+// goal or link is waiting, there is no need for another, unless NoTimers is set.
 func (s *CalendarService) Requeue(ctx context.Context, op CalendarOp) error {
 	return s.queue(ctx, op, op.Work())
 }
 
 func (s *CalendarService) queue(ctx context.Context, op CalendarOp, work *models.Checkin) error {
-	needed, err := s.Work.Queue(ctx, work, s.Now())
-	if err != nil || !needed {
+	queued, err := s.Work.Queue(ctx, work, s.Now(), s.NoTimers)
+	if err != nil || queued == nil {
 		return err
 	}
 	if err = s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
-		return fmt.Errorf("queue calendar work: %w", errors.Join(err, s.Work.Unqueue(ctx, work)))
+		return fmt.Errorf("queue calendar work: %w", err)
+	}
+	if err = s.Work.Queued(ctx, queued); err != nil {
+		// It was sent. The next request sends another, which does no harm.
+		util.Log(ctx).WithError(err).Warn("could not note that calendar work is queued", "id", queued.GoalID)
 	}
 	return nil
 }
@@ -127,16 +131,15 @@ func (op CalendarOp) Work() *models.Checkin {
 
 // Follow returns events with the calendar following them: when a step or a goal
 // ends, the event that is to come for it is removed. What cannot be queued is left
-// to maintenance. Without that, strict has nothing stored then, and the error is
-// ErrTryAgain.
-func (s *CalendarService) Follow(events repository.EventRepository, strict bool) repository.EventRepository {
-	return &followedEvents{EventRepository: events, calendar: s, strict: strict}
+// to maintenance. With NoTimers there is none: then nothing is stored, and the error
+// is ErrTryAgain.
+func (s *CalendarService) Follow(events repository.EventRepository) repository.EventRepository {
+	return &followedEvents{EventRepository: events, calendar: s}
 }
 
 type followedEvents struct {
 	repository.EventRepository
 	calendar *CalendarService
-	strict   bool
 }
 
 // Append implements repository.EventRepository.
@@ -144,7 +147,7 @@ func (r *followedEvents) Append(ctx context.Context, event *models.Event) error 
 	ends := slices.Contains(repository.BlockEndingEvents, event.Type)
 	// A session comes before the event that its step is done, and must not be stored
 	// twice.
-	if r.strict && (ends || event.Type == models.EventSessionCompleted) {
+	if r.calendar.NoTimers && (ends || event.Type == models.EventSessionCompleted) {
 		if err := r.calendar.queueRemoval(ctx, event.UserID, event.GoalID); err != nil {
 			return fmt.Errorf("%w: %w", ErrTryAgain, err)
 		}

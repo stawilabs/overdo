@@ -93,7 +93,7 @@ func main() {
 	if cfg.CalendarEnabled() {
 		calSvc = buildCalendarService(ctx, &cfg, repos, svc.QueueManager())
 		scheduler = calSvc
-		repos.Event = calSvc.Follow(repos.Event, !cfg.ConversationsEnabled)
+		repos.Event = calSvc.Follow(repos.Event)
 	}
 
 	goalSvc := business.NewGoalService(repos.Goal, repos.Event)
@@ -301,6 +301,7 @@ func buildCalendarService(
 	return business.NewCalendarService(business.CalendarDeps{
 		Entries: repos.CalendarEntry, Connections: repos.OAuthToken, Preferences: repos.UserPreferences,
 		Goals: repos.Goal, Events: repos.Event, Queue: publisher, Work: repos.CalendarWork,
+		NoTimers:  !cfg.ConversationsEnabled,
 		Providers: providers, EncryptionKey: encKey,
 		StateSigner: business.NewOAuthStateSigner(stateSecret, cfg.OAuthStateTTL),
 		PublicURL:   cfg.CalendarPublicURL, StartTokens: repos.StartToken,

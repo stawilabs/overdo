@@ -167,14 +167,19 @@ func (w *bookingWorker) wait(ctx context.Context, work *models.Checkin, why erro
 		wait = max(wait, throttled.RetryAfter)
 	}
 	wait += rand.N(wait / waitSpread) //nolint:gosec // spreads people, not security
-	err := w.Planner.place(ctx, work, work.AgreedAt, now.Add(wait))
+	stored, err := w.Planner.store(ctx, work, work.AgreedAt, now.Add(wait))
 	if errors.Is(err, repository.ErrConflict) {
 		return nil // another worker took over
 	}
-	if err == nil {
-		util.Log(ctx).WithError(why).Info("calendar work waits", "id", work.GoalID, "wait", wait.String())
+	if err != nil {
+		return err
 	}
-	return err
+	// Without its timer the message has to come again.
+	if err = w.Planner.handOn(ctx, stored); err != nil {
+		return err
+	}
+	util.Log(ctx).WithError(why).Info("calendar work waits", "id", work.GoalID, "wait", wait.String())
+	return nil
 }
 
 func (w *bookingWorker) sync(ctx context.Context, goalID string) error {

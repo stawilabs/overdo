@@ -160,7 +160,7 @@ func (s *InboundSuite) withCalendar(fn func(t *testing.T, e *calendarEnv)) {
 			SearchDays: 7, MinInterval: time.Millisecond, CallTimeout: time.Second, Now: now,
 		})
 		e.coach = business.NewCoachService(
-			e.cal.Follow(e.events, false), e.repos.Goal, e.repos.LLMUsage, e.llm, e.cal, 0)
+			e.cal.Follow(e.events), e.repos.Goal, e.repos.LLMUsage, e.llm, e.cal, 0)
 		e.deps.Coach, e.deps.Calendar = e.coach, e.cal
 		e.handler = conversation.NewInboundHandler(e.deps)
 		e.worker = conversation.BookingDeps{
@@ -425,8 +425,10 @@ func (s *InboundSuite) TestMaintenanceQueuesMissedBookings() {
 		e.say("alice", "next")
 		e.say("alice", "yes")
 		e.ops.bodies = nil
-		require.NoError(t, e.repos.CalendarWork.Unqueue(e.ctx,
-			business.CalendarOp{UserID: "alice", GoalID: goal.GetID()}.Work()))
+		begun, err := e.repos.CalendarWork.Begin(e.ctx, e.waiting(goal.GetID()), e.now)
+		require.NoError(t, err)
+		_, err = e.repos.CalendarWork.End(e.ctx, begun, e.now)
+		require.NoError(t, err)
 		e.now = time.Now().Add(20 * time.Minute)
 		report, err := conversation.NewMaintainer(conversation.MaintainerDeps{
 			Planner: e.planner, Retention: e.repos.Retention, Workers: e.workers, Calendar: e.cal,
@@ -567,6 +569,7 @@ func (s *InboundSuite) TestWaitingWorkLeavesTheQueue() {
 			require.Equal(t, tenantID, c.TenantID)
 			require.GreaterOrEqual(t, c.DueAt.Sub(e.now), 3*time.Minute-time.Second, "as asked")
 			require.Less(t, c.DueAt.Sub(e.now), 4*time.Minute)
+			require.NoError(t, e.repos.Checkin.MarkIngested(e.ctx, c.GetID(), c.Version))
 		}
 
 		// Agreeing once more adds no message, and planning check-ins ends no work.
@@ -734,15 +737,15 @@ func (s *InboundSuite) TestGoneWorkerIsReplaced() {
 		require.False(t, more)
 		_, err = e.repos.Checkin.Schedule(e.ctx, first, "")
 		require.ErrorIs(t, err, repository.ErrConflict)
-		needed, err := rows.Queue(e.ctx, op.Work(), later)
+		needed, err := rows.Queue(e.ctx, op.Work(), later, false)
 		require.NoError(t, err)
-		require.False(t, needed, "the second one is still at it")
+		require.Nil(t, needed, "the second one is still at it")
 		more, err = rows.End(e.ctx, second, later)
 		require.NoError(t, err)
 		require.True(t, more)
-		needed, err = rows.Queue(e.ctx, op.Work(), later)
+		needed, err = rows.Queue(e.ctx, op.Work(), later, false)
 		require.NoError(t, err)
-		require.False(t, needed, "End's caller sends the message")
+		require.Nil(t, needed, "End's caller sends the message")
 		third, err := rows.Begin(e.ctx, op.Work(), later)
 		require.NoError(t, err)
 		more, err = rows.End(e.ctx, third, later)
@@ -781,6 +784,20 @@ func (s *InboundSuite) TestBegunWithoutAnAnswer() {
 			require.NoError(t, worker.Handle(e.ctx, nil, op))
 			require.Equal(t, models.CheckinCancelled, e.workOf("alice", goalOrLink).Status)
 		}
+		require.Len(t, e.google.events, 1)
+	})
+}
+
+// Work whose timer could not be handed on stays on the queue.
+func (s *InboundSuite) TestWaitNeedsItsTimer() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		e.worker.Planner = e.planner
+		worker := conversation.NewBookingWorker(e.worker)
+		_, op := e.agreedBy("alice", models.CalendarProviderGoogle, "Write")
+		e.google.fail = []error{errors.New("unavailable")}
+		e.queue.down = true
+		require.ErrorContains(t, worker.Handle(e.ctx, nil, op), "broker down")
+		require.NoError(t, worker.Handle(e.ctx, nil, op))
 		require.Len(t, e.google.events, 1)
 	})
 }

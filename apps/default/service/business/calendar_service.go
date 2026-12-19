@@ -30,8 +30,11 @@ type CalendarDeps struct {
 	Goals       repository.GoalRepository
 	Events      repository.EventRepository
 	// Queue carries the work that Sync does, and Work keeps where it is.
-	Queue     QueuePublisher
-	Work      repository.CalendarWorkRepository
+	Queue QueuePublisher
+	Work  repository.CalendarWorkRepository
+	// NoTimers means that there are no conversations, so neither timers that bring back
+	// work that waits, nor maintenance: every request sends a message of its own.
+	NoTimers  bool
 	Providers map[models.CalendarProvider]calendar.Provider
 	// EncryptionKey seals the stored tokens.
 	EncryptionKey []byte

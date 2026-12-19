@@ -16,9 +16,13 @@ const (
 	// queuedFor is how long a message counts as waiting. After that it may have got
 	// lost, so another may be sent.
 	queuedFor = 10 * time.Minute
+	// timerLate is how long after its time, or without having reached Trustage, a
+	// timer counts as one that will come.
+	timerLate = 2 * time.Minute
 	// workedOnFor is how long work belongs to the worker that began it when nobody
-	// says that it is over. It is longer than a worker takes, and shorter than the 5
-	// minutes after which the queue delivers the message of one that died again: that
+	// says that it is over. Nearly all take far less. One that is slower is replaced,
+	// and cannot change the row any more. It has to be shorter than the 5 minutes
+	// after which the queue delivers the message of a worker that died again: that
 	// must not be refused, as nobody else has it.
 	workedOnFor = 4 * time.Minute
 
@@ -30,12 +34,14 @@ const (
 // that has to wait for long is brought back the way check-ins are: by a timer, and by
 // maintenance when that got lost.
 type CalendarWorkRepository interface {
-	// Queue notes that a message for work is about to be sent. It reports false when
-	// there is no need: one is waiting already, on the queue or for its timer, or a
-	// worker is at it, who learns from End that there is more.
-	Queue(ctx context.Context, work *models.Checkin, now time.Time) (bool, error)
-	// Unqueue takes that back.
-	Unqueue(ctx context.Context, work *models.Checkin) error
+	// Queue notes that a message for work is about to be sent, and returns the row,
+	// for Queued. It returns nil when there is no need: a worker is at it, who learns
+	// from End that there is more, or, unless always is set, one is waiting already, on
+	// the queue or for its timer.
+	Queue(ctx context.Context, work *models.Checkin, now time.Time, always bool) (*models.Checkin, error)
+	// Queued notes that the message was sent. Until then the row keeps nobody else
+	// from sending one.
+	Queued(ctx context.Context, queued *models.Checkin) error
 	// Begin gives work to one worker, and returns the row. It returns nil when another
 	// one is at it, who learns from End that there is more.
 	Begin(ctx context.Context, work *models.Checkin, now time.Time) (*models.Checkin, error)
@@ -72,8 +78,12 @@ func enter(
 	now time.Time,
 	may func(*gorm.DB) *gorm.DB,
 ) (bool, error) {
+	ingest := models.IngestDone
+	if status == models.CheckinQueued {
+		ingest = models.IngestPending // until Queued
+	}
 	row := *work
-	row.Status, row.AgreedAt, row.DueAt, row.IngestStatus = status, now, now, models.IngestDone
+	row.Status, row.AgreedAt, row.DueAt, row.IngestStatus = status, now, now, ingest
 	// With a version of its own, the row keeps these times.
 	row.Version, row.CreatedAt, row.ModifiedAt = 1, now, now
 	res := db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row)
@@ -82,13 +92,36 @@ func enter(
 	}
 	res = rowOf(db, work).Scopes(may).Updates(map[string]any{
 		columnStatus:       status,
-		columnIngestStatus: models.IngestDone,
+		columnIngestStatus: ingest,
 		columnModifiedAt:   now,
 		columnVersion:      gorm.Expr("version + 1"),
 		// Since when there is something to do.
 		columnAgreedAt: gorm.Expr("CASE WHEN status = ? THEN ? ELSE agreed_at END", models.CheckinCancelled, now),
 	})
 	return res.RowsAffected == 1, res.Error
+}
+
+// take is enter that returns the row, or nil.
+func take(
+	db *gorm.DB,
+	work *models.Checkin,
+	status string,
+	now time.Time,
+	may func(*gorm.DB) *gorm.DB,
+) (*models.Checkin, error) {
+	var row *models.Checkin
+	err := db.Transaction(func(tx *gorm.DB) error {
+		ok, err := enter(tx, work, status, now, may)
+		if err != nil || !ok {
+			return err
+		}
+		row = &models.Checkin{}
+		return rowOf(tx, work).First(row).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return row, nil
 }
 
 // free selects work that no worker is at.
@@ -105,22 +138,36 @@ func tellWorker(db *gorm.DB, work *models.Checkin, now time.Time) (bool, error) 
 	return res.RowsAffected == 1, res.Error
 }
 
-func (r *calendarWorkRepository) Queue(ctx context.Context, work *models.Checkin, now time.Time) (bool, error) {
+func (r *calendarWorkRepository) Queue(
+	ctx context.Context,
+	work *models.Checkin,
+	now time.Time,
+	always bool,
+) (*models.Checkin, error) {
 	db := r.pool.DB(ctx, false)
 	told, err := tellWorker(db, work, now)
 	if err != nil || told {
-		return false, wrapWork("note more calendar work", err)
+		return nil, wrapWork("note more calendar work", err)
 	}
 	// A worker who begins from here on sees what this is about.
-	ok, err := enter(db, work, models.CheckinQueued, now, func(rows *gorm.DB) *gorm.DB {
-		return free(rows, now).Where("status <> ? AND (status <> ? OR modified_at < ?)",
-			models.CheckinScheduled, models.CheckinQueued, now.Add(-queuedFor))
+	row, err := take(db, work, models.CheckinQueued, now, func(rows *gorm.DB) *gorm.DB {
+		rows = free(rows, now)
+		if always {
+			return rows
+		}
+		late := now.Add(-timerLate)
+		return rows.
+			Where("NOT (status = ? AND ingest_status = ? AND modified_at >= ?)",
+				models.CheckinQueued, models.IngestDone, now.Add(-queuedFor)).
+			Where("NOT (status = ? AND ((ingest_status = ? AND due_at > ?) OR (ingest_status = ? AND modified_at > ?)))",
+				models.CheckinScheduled, models.IngestDone, late, models.IngestPending, late)
 	})
-	return ok, wrapWork("note queued calendar work", err)
+	return row, wrapWork("note queued calendar work", err)
 }
 
-func (r *calendarWorkRepository) Unqueue(ctx context.Context, work *models.Checkin) error {
-	return r.end(rowOf(r.pool.DB(ctx, false), work).Where("status = ?", models.CheckinQueued))
+func (r *calendarWorkRepository) Queued(ctx context.Context, queued *models.Checkin) error {
+	return wrapWork("note queued calendar work", r.owned(ctx, queued, models.CheckinQueued).
+		Updates(map[string]any{columnIngestStatus: models.IngestDone}).Error)
 }
 
 func (r *calendarWorkRepository) Begin(
@@ -128,28 +175,16 @@ func (r *calendarWorkRepository) Begin(
 	work *models.Checkin,
 	now time.Time,
 ) (*models.Checkin, error) {
+	db := r.pool.DB(ctx, false)
 	for range workTries {
-		row := &models.Checkin{}
-		begun := false
-		err := r.pool.DB(ctx, false).Transaction(func(tx *gorm.DB) error {
-			var err error
-			begun, err = enter(tx, work, models.CheckinWorking, now, func(rows *gorm.DB) *gorm.DB {
-				return free(rows, now)
-			})
-			if err != nil || !begun {
-				return err
-			}
-			return rowOf(tx, work).First(row).Error
+		row, err := take(db, work, models.CheckinWorking, now, func(rows *gorm.DB) *gorm.DB {
+			return free(rows, now)
 		})
-		if begun && err == nil {
-			return row, nil
+		if err != nil || row != nil {
+			return row, wrapWork("begin calendar work", err)
 		}
-		told := false
-		if err == nil {
-			told, err = tellWorker(r.pool.DB(ctx, false), work, now)
-		}
-		if err != nil || told {
-			return nil, wrapWork("begin calendar work", err)
+		if told, tellErr := tellWorker(db, work, now); tellErr != nil || told {
+			return nil, wrapWork("begin calendar work", tellErr)
 		}
 		// The other worker ended just now.
 	}
@@ -173,31 +208,28 @@ func (r *calendarWorkRepository) CountOthers(
 }
 
 func (r *calendarWorkRepository) End(ctx context.Context, begun *models.Checkin, now time.Time) (bool, error) {
-	if err := r.end(r.begun(ctx, begun).Where("ingest_status <> ?", models.IngestMore)); err != nil {
-		return false, err
+	err := r.owned(ctx, begun, models.CheckinWorking).Where("ingest_status <> ?", models.IngestMore).
+		Updates(map[string]any{columnStatus: models.CheckinCancelled, columnModifiedAt: now}).Error
+	if err != nil {
+		return false, wrapWork("end calendar work", err)
 	}
-	res := r.begun(ctx, begun).Updates(map[string]any{
-		columnStatus: models.CheckinQueued, columnAgreedAt: now, columnModifiedAt: now,
+	// Begun's own message is behind the row until the new one is sent.
+	res := r.owned(ctx, begun, models.CheckinWorking).Updates(map[string]any{
+		columnStatus: models.CheckinQueued, columnIngestStatus: models.IngestDone,
+		columnAgreedAt: now, columnModifiedAt: now,
 	})
 	return res.RowsAffected == 1, wrapWork("end calendar work", res.Error)
 }
 
 func (r *calendarWorkRepository) Return(ctx context.Context, begun *models.Checkin, now time.Time) error {
-	return wrapWork("return calendar work", r.begun(ctx, begun).Updates(map[string]any{
-		columnStatus: models.CheckinQueued, columnModifiedAt: now,
+	return wrapWork("return calendar work", r.owned(ctx, begun, models.CheckinWorking).Updates(map[string]any{
+		columnStatus: models.CheckinQueued, columnIngestStatus: models.IngestDone, columnModifiedAt: now,
 	}).Error)
 }
 
-// begun selects the row of work that a worker began, while it is still that worker's.
-func (r *calendarWorkRepository) begun(ctx context.Context, work *models.Checkin) *gorm.DB {
-	return rowOf(r.pool.DB(ctx, false), work).
-		Where("status = ? AND version = ?", models.CheckinWorking, work.Version)
-}
-
-func (r *calendarWorkRepository) end(rows *gorm.DB) error {
-	return wrapWork("end calendar work", rows.Updates(map[string]any{
-		columnStatus: models.CheckinCancelled, columnModifiedAt: time.Now(),
-	}).Error)
+// owned selects the row of work as it was returned, while nobody has taken it since.
+func (r *calendarWorkRepository) owned(ctx context.Context, work *models.Checkin, status string) *gorm.DB {
+	return rowOf(r.pool.DB(ctx, false), work).Where("status = ? AND version = ?", status, work.Version)
 }
 
 func wrapWork(what string, err error) error {
