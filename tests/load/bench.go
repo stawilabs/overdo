@@ -254,6 +254,7 @@ func (b *bench) talk(ctx context.Context) error {
 		}
 		waiting := b.waiting(ctx)
 		open := b.await(ctx, idsOf(messages))
+		b.drain(ctx)
 		b.report(rate, messages, repeated, waiting)
 		if late > noticeable {
 			fmt.Fprintf(b.out, "note: the load itself ran up to %s behind\n", late.Round(time.Millisecond))
@@ -276,6 +277,15 @@ func (b *bench) talk(ctx context.Context) error {
 		return errors.New("not all of it went well")
 	}
 	return nil
+}
+
+// drain waits for what comes after the last reply: the service noting that it was
+// sent, and the repeats.
+func (b *bench) drain(ctx context.Context) {
+	const look = 200 * time.Millisecond
+	for deadline := time.Now().Add(b.patience); b.waiting(ctx) > 0 && time.Now().Before(deadline); {
+		time.Sleep(look)
+	}
 }
 
 // waiting returns how many inbound messages are not done.
