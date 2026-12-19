@@ -117,17 +117,26 @@ func (s *CalendarService) Finish(ctx context.Context, begun *models.Checkin) err
 	return s.Resume(ctx, begun)
 }
 
+// QueueAgain queues work that was left behind.
+func (s *CalendarService) QueueAgain(ctx context.Context, work *models.Checkin) error {
+	return s.queue(ctx, opOf(work), work)
+}
+
 // Resume queues the work that waited for its time.
 func (s *CalendarService) Resume(ctx context.Context, work *models.Checkin) error {
-	op := CalendarOp{UserID: work.UserID, GoalID: work.GoalID}
-	if work.SlotKey == models.CalendarSlotLink {
-		op.GoalID, op.LinkID = "", work.GoalID
-	}
 	// It stays scheduled until it is begun, so that maintenance sees it if this is lost.
-	if err := s.Queue.Publish(ctx, CalendarQueue, op); err != nil {
+	if err := s.Queue.Publish(ctx, CalendarQueue, opOf(work)); err != nil {
 		return fmt.Errorf("queue calendar work again: %w", err)
 	}
 	return nil
+}
+
+// opOf is the message for work.
+func opOf(work *models.Checkin) CalendarOp {
+	if work.SlotKey == models.CalendarSlotLink {
+		return CalendarOp{UserID: work.UserID, LinkID: work.GoalID}
+	}
+	return CalendarOp{UserID: work.UserID, GoalID: work.GoalID}
 }
 
 // Work is the row that says where the work of op is.

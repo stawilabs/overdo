@@ -127,13 +127,13 @@ func (w *bookingWorker) begin(ctx context.Context, op business.CalendarOp) (*mod
 	if op.LinkID != "" {
 		link, err := w.Calendar.Link(ctx, op.LinkID)
 		if err != nil {
-			return nil, unlessGone(err)
+			return nil, w.unlessGone(ctx, op, err)
 		}
 		op.UserID, of = link.UserID, link.BaseModel
 	} else {
 		goal, err := w.Goals.GetByID(ctx, op.GoalID)
 		if err != nil {
-			return nil, unlessGone(err)
+			return nil, w.unlessGone(ctx, op, err)
 		}
 		op.UserID, of = goal.UserID, goal.BaseModel
 	}
@@ -142,9 +142,11 @@ func (w *bookingWorker) begin(ctx context.Context, op business.CalendarOp) (*mod
 	return w.Calendar.Work.Begin(ctx, work, w.Now())
 }
 
-func unlessGone(err error) error {
+// unlessGone returns err, unless it says that what op is about is gone: then the work
+// is over, so that nothing queues it again.
+func (w *bookingWorker) unlessGone(ctx context.Context, op business.CalendarOp, err error) error {
 	if repository.IsNotFound(err) {
-		return nil
+		return w.Calendar.Work.Drop(ctx, op.Work(), w.Now())
 	}
 	return err
 }

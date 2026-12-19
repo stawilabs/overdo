@@ -858,3 +858,47 @@ func (s *InboundSuite) TestOneMessageWaitsWithoutTimers() {
 		}
 	})
 }
+
+// Work that a message was lost for, or that a worker left behind, is queued again by
+// maintenance, until it is done or there is nothing left that it is for.
+func (s *InboundSuite) TestMaintenanceQueuesLostWork() {
+	s.withCalendar(func(t *testing.T, e *calendarEnv) {
+		e.worker.Planner = e.planner
+		worker := conversation.NewBookingWorker(e.worker)
+		requeued := func() int64 {
+			report, err := conversation.NewMaintainer(conversation.MaintainerDeps{
+				Planner: e.planner, Retention: e.repos.Retention, Workers: e.workers, Calendar: e.cal,
+			}).Run(e.ctx)
+			require.NoError(t, err)
+			return report.Done[conversation.StepRequeue]
+		}
+		// One whose timer came late, and whose message was not sent by the next request.
+		late, _ := e.agreedBy("alice", models.CalendarProviderGoogle, "Late")
+		unsent, err := e.repos.CalendarWork.Queue(e.ctx, e.waiting(late), e.now.Add(11*time.Minute), false)
+		require.NoError(t, err)
+		require.Equal(t, models.IngestPending, unsent.IngestStatus)
+		lost, _ := e.agreedBy("bob", models.CalendarProviderGoogle, "Lost")
+		left, _ := e.agreedBy("carol", models.CalendarProviderGoogle, "Left")
+		_, err = e.repos.CalendarWork.Begin(e.ctx, e.waiting(left), e.now)
+		require.NoError(t, err)
+		gone := business.CalendarOp{UserID: "dave", GoalID: xid.New().String()}
+		_, err = e.repos.CalendarWork.Begin(e.ctx, gone.Work(), e.now)
+		require.NoError(t, err)
+
+		e.now = e.now.Add(9 * time.Minute)
+		require.Zero(t, requeued(), "they may still come")
+		e.now = e.now.Add(13 * time.Minute)
+		require.EqualValues(t, 4, requeued())
+		require.Equal(t, tenantID, e.waiting(lost).TenantID)
+		bodies := e.ops.take()
+		require.Len(t, bodies, 4)
+		for _, body := range bodies {
+			require.NoError(t, worker.Handle(e.ctx, nil, body))
+		}
+		for _, id := range []string{late, lost, left} {
+			require.Equal(t, models.CheckinCancelled, e.waiting(id).Status, "done")
+		}
+		e.now = e.now.Add(11 * time.Minute)
+		require.Zero(t, requeued())
+	})
+}

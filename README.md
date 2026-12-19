@@ -159,7 +159,7 @@ From there Overdo sends the message, sets a later timer, or drops it:
   end. "resume", "quiet until Monday", setting the timezone or opening the conversation plans new ones.
 
 Once an hour Trustage calls `POST /internal/jobs/maintenance`, which queues maintenance: it hands on check-ins that got
-lost, plans those that could not be planned, and deletes messages, finished check-ins and usage counts older than 30 days.
+lost, plans those that could not be planned, queues calendar work that was left behind, and deletes messages, finished check-ins and usage counts older than 30 days.
 Each job does one batch of each, in at most 45 seconds, and queues the next one while there is more, until the next
 hour's run takes over. The metric `overdo_retention_backlog` is what the last batch left, by `step`. It counts to 100,000
 at most, which means at least that many.

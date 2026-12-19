@@ -58,6 +58,13 @@ type CalendarWorkRepository interface {
 	// Wake makes all work of a person that waits for its timer due now, as if it had
 	// not waited yet, and returns it, for messages to be sent.
 	Wake(ctx context.Context, userID string, now time.Time) ([]*models.Checkin, error)
+	// Drop ends work whatever its state, as what it is about is gone.
+	Drop(ctx context.Context, work *models.Checkin, now time.Time) error
+	// Left returns up to limit pieces of work of any user that have been queued or
+	// worked on since before olderThan, oldest first.
+	Left(ctx context.Context, olderThan time.Time, limit int) ([]*models.Checkin, error)
+	// CountLeft returns how many Left has in all, counting up to limit.
+	CountLeft(ctx context.Context, olderThan time.Time, limit int) (int64, error)
 }
 
 type calendarWorkRepository struct{ pool pool.Pool }
@@ -254,6 +261,33 @@ func (r *calendarWorkRepository) Wake(
 	var rows []*models.Checkin
 	err := waiting().Limit(wokenAtMost).Find(&rows).Error
 	return rows, wrapWork("wake calendar work", err)
+}
+
+func (r *calendarWorkRepository) Drop(ctx context.Context, work *models.Checkin, now time.Time) error {
+	return wrapWork("drop calendar work", rowOf(r.pool.DB(ctx, false), work).
+		Updates(map[string]any{columnStatus: models.CheckinCancelled, columnModifiedAt: now}).Error)
+}
+
+func (r *calendarWorkRepository) left(ctx context.Context, olderThan time.Time) *gorm.DB {
+	return r.pool.DB(ctx, false).Table(models.Checkin{}.TableName()).
+		Where("status IN ? AND modified_at < ?",
+			[]string{models.CheckinQueued, models.CheckinWorking}, olderThan).
+		Where("kind = ? AND deleted_at IS NULL", models.CheckinCalendar)
+}
+
+func (r *calendarWorkRepository) Left(
+	ctx context.Context,
+	olderThan time.Time,
+	limit int,
+) ([]*models.Checkin, error) {
+	var rows []*models.Checkin
+	err := r.left(ctx, olderThan).Order("modified_at").Limit(limit).Find(&rows).Error
+	return rows, wrapWork("find calendar work left behind", err)
+}
+
+func (r *calendarWorkRepository) CountLeft(ctx context.Context, olderThan time.Time, limit int) (int64, error) {
+	n, err := countUpTo(r.pool.DB(ctx, false), r.left(ctx, olderThan), limit)
+	return n, wrapWork("count calendar work left behind", err)
 }
 
 // owned selects the row of work as it was returned, while nobody has taken it since.
